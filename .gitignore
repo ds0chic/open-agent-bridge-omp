@@ -35,6 +35,9 @@ dist/
 # Open Agent Bridge runtime state (SQLite registry, session markers)
 .open-agent-bridge/
 .agent-bridge/
+# dsh bridge runtime state (SQLite hub, local installs)
+dsh/*.sqlite*
+dsh/.dsh-open-agent-bridge/
 /doc-investigation/*
 .codegraph/*
 

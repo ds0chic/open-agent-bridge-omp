@@ -1,0 +1,5 @@
+# dsh-open-agent-bridge bundle patch — mount the plugin into the profile's host
+# composition (self-registration). Pointed to by package.json#dsh.bundle.patch.
+- insert:
+    - id: open-agent-bridge
+      name: 'dsh-open-agent-bridge'

@@ -65,6 +65,7 @@ Sessions can be **scoped by `--identity`**: every launcher accepts an identity n
 - [Feature status](#feature-status)
 - [Testing](#testing)
 - [Limitations](#limitations)
+- [DSH bridge (dsh/)](#dsh-bridge-dsh)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -1410,6 +1411,30 @@ Test coverage includes: injection prompt contract (`injection-prompt.test.ts`), 
 - **`ask --stream` flag is a no-op.** The `--stream` option is declared in the CLI but the handler never reads it. Streaming task output is not implemented.
 - **Antigravity push depends on `attach` and an undocumented RPC.** Live delivery starts after agy's agent runs `open-agent-bridge antigravity attach` (the SessionStart hook asks for it on the first turn; agy may ask permission once). Until then, and before agy has a conversation at all, messages wait for the Stop hook at the end of the next turn. `SendUserCascadeMessage` is an internal language-server RPC that may change between `agy` versions (isolated in `antigravity-ls-client.ts`). Identity scoping for agy is not verified.
 - **Identity is a hard wall.** Cross-namespace delegation is intentionally impossible — the sender must run in the same `--identity` as the recipient. A multi-ticket coordinator has to send per namespace. The registry storage remains a global pool; isolation is enforced by inbox/`list_agents` filtering, not at the registry API.
+
+---
+
+## DSH bridge (`dsh/`)
+
+A second, self-contained hub for **DeepSeek Harness** lives in [`dsh/`](dsh/README.md):
+it provides the same four primitives (MCP tools, WebSocket routing, delivery
+receipts, SQLite persistence) for DSH sessions, and makes them work **across
+processes** — the gap `dsh-agent-message` leaves open.
+
+```sh
+cd dsh && pnpm install --ignore-workspace && node --test test/
+dsh plugin --profile web add "$PWD"          # mount the plugin in a profile
+node bin/dsh-bridge.js serve                 # hub on :7517 (the plugin auto-starts it)
+node bin/dsh-bridge.js mcp                   # stdio MCP adapter for Claude Code / OMP / Codex
+```
+
+The plugin registers `bridge_list_agents` / `bridge_send_agent_message` /
+`bridge_inbox` / `bridge_reply` / `bridge_receipts` / `bridge_clear`, delivers
+inbound messages through `agent.followup()` / `agent.steer()` / `agent.inject()`,
+resumes an unloaded target with `agents.resume()` before delivery, and reports
+`queued → routed → accepted → claimed → settled` receipts (the last one from
+`agent.whenIdle()`). It is independent of the TypeScript CLI in `src/` and needs
+only Node 24.
 
 ---
 
