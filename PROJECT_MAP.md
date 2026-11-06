@@ -4,7 +4,7 @@ Memoria operativa rápida para cargar contexto del repo sin releer toda la docum
 
 ## Qué es
 
-`open-agent-bridge` es un hub local para descubrir agentes por proyecto, enviarles tareas por A2A/JSON-RPC, retransmitir eventos en tiempo real y exponer esa red como herramientas MCP para Claude Code, Codex, OpenCode, pi y Antigravity (`agy`).
+`open-agent-bridge` es un hub local para descubrir agentes por proyecto, enviarles tareas por A2A/JSON-RPC, retransmitir eventos en tiempo real y exponer esa red como herramientas MCP para Claude Code, Codex, OpenCode, pi, OMP y Antigravity (`agy`).
 
 Tiene dos superficies principales:
 
@@ -106,7 +106,7 @@ Responsabilidades:
 - registrar meta-tools MCP
 - opcionalmente registrar tools por skill/agente
 - gestionar sesiones cliente por channels
-- resolver perfiles de cliente (Claude Code, Codex, OpenCode, pi, Antigravity)
+- resolver perfiles de cliente (Claude Code, Codex, OpenCode, pi, OMP, Antigravity)
 - entregar cada mensaje como turno nuevo en la sesión viva del cliente (`deliverChannelMessage`)
 
 Hotspots:
@@ -115,7 +115,7 @@ Hotspots:
 - `src/mcp/config.ts`
 - `src/client/claude-inbox-socket.ts` (Claude Code ≥ 2.1.224)
 - `src/client/codex-daemon-socket.ts` (Codex ≥ 0.162, app-server daemon)
-- `src/client/host-inbox-socket.ts` + `src/client/opencode-plugin/` + `src/client/pi-extension/` (OpenCode, pi)
+- `src/client/host-inbox-socket.ts` + `src/client/opencode-plugin/` + `src/client/pi-extension/` + `src/client/omp-extension/` (OpenCode, pi, OMP)
 - `src/client/antigravity-ls-client.ts` + `src/cli/commands/antigravity.ts` (agy: `attach` y hooks)
 - `src/client/channel-client-runtime.ts`
 
@@ -125,7 +125,7 @@ Notas reales:
 - todos los clientes reciben el mensaje como turno nuevo; cambia la pieza que inicia el turno:
   - Claude Code: el socket de inbox que exporta a sus procesos hijos;
   - Codex: el daemon de app-server (`oab codex start` queda para headless o Codex viejo);
-  - OpenCode y pi: su plugin / extensión escucha un socket `inbox-<pid>[-<dirhash>].sock` y el adapter (hijo del agente) escribe ahí;
+  - OpenCode, pi y OMP: su plugin / extensión escucha un socket `inbox-<pid>[-<dirhash>].sock` (named pipe en Windows) y el adapter (hijo del agente) escribe ahí;
   - agy: el agente de agy corre `open-agent-bridge antigravity attach` una vez (el hook SessionStart se lo pide) y el adapter usa el language server con `SendUserCascadeMessage`
 - si la entrega falla en Codex/OpenCode/pi/agy el mensaje queda pendiente y se reintenta
 

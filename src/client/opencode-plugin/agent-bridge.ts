@@ -28,13 +28,21 @@ const MCP_ENTRY = {
   ...(process.env.AGENT_BRIDGE_IDENTITY ? { environment: { AGENT_BRIDGE_IDENTITY: process.env.AGENT_BRIDGE_IDENTITY } } : {}),
 };
 
+const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
+
 // Keep in sync with src/client/host-inbox-socket.ts (this file is installed standalone).
 // One OpenCode server can host several projects, so the socket is scoped by directory.
 function listenHostInbox(directory: string, onMessage: (content: string) => void): Promise<() => void> {
   const scope = createHash("sha256").update(directory).digest("hex").slice(0, 12);
-  const path = join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${process.pid}-${scope}.sock`);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  rmSync(path, { force: true });
+  const path =
+    process.platform === "win32"
+      ? `${WIN_PIPE_PREFIX}open-agent-bridge-inbox-${process.pid}-${scope}`
+      : join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${process.pid}-${scope}.sock`);
+  const isPipe = path.startsWith(WIN_PIPE_PREFIX);
+  if (!isPipe) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    rmSync(path, { force: true });
+  }
   const seen = new Set<string>();
   const server = createServer((conn) => {
     let buf = "";
@@ -65,10 +73,10 @@ function listenHostInbox(directory: string, onMessage: (content: string) => void
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(path, () => {
-      chmodSync(path, 0o600);
+      if (!isPipe) chmodSync(path, 0o600);
       const close = () => {
         server.close();
-        rmSync(path, { force: true });
+        if (!isPipe) rmSync(path, { force: true });
       };
       process.once("exit", close);
       resolve(close);

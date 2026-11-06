@@ -7,9 +7,9 @@
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-5.x-3178c6?style=for-the-badge&logo=typescript" />
 </div>
 
-**Let Claude Code, Codex, OpenCode, pi, and Antigravity (`agy`) talk to each other — over MCP, locally, bidirectionally.**
+**Let Claude Code, Codex, OpenCode, pi, OMP, and Antigravity (`agy`) talk to each other — over MCP, locally, bidirectionally.**
 
-`open-agent-bridge` is a local communication hub for AI agents. It provides service discovery, bidirectional messaging, and MCP tool exposure so that Claude Code, Codex, OpenCode, pi, and Google Antigravity CLI (`agy`) running in separate projects can delegate tasks, exchange context, and coordinate work without leaving the local machine. A message from one agent starts a new turn in the other's live session, and the answer comes back the same way.
+`open-agent-bridge` is a local communication hub for AI agents. It provides service discovery, bidirectional messaging, and MCP tool exposure so that Claude Code, Codex, OpenCode, pi, OMP (`omp`, oh-my-pi), and Google Antigravity CLI (`agy`) running in separate projects can delegate tasks, exchange context, and coordinate work without leaving the local machine. A message from one agent starts a new turn in the other's live session, and the answer comes back the same way.
 
 Sessions can be **scoped by `--identity`**: every launcher accepts an identity namespace, and agents only see channel messages from peers sharing the same namespace (default `global`). This gives each ticket/agent its own private inbox.
 
@@ -32,6 +32,7 @@ Sessions can be **scoped by `--identity`**: every launcher accepts an identity n
   - [OpenCode](#opencode)
   - [Codex](#codex)
   - [pi](#pi)
+  - [OMP (oh-my-pi)](#omp-oh-my-pi)
   - [Antigravity (agy)](#antigravity-agy)
   - [Identity scoping (--identity)](#identity-scoping---identity)
   - [Dashboard](#dashboard-1)
@@ -48,7 +49,7 @@ Sessions can be **scoped by `--identity`**: every launcher accepts an identity n
   - [End-to-end example](#end-to-end-example)
 - [Client bridges](#client-bridges)
   - [Claude Code bridge (native inbox socket)](#claude-code-bridge-native-inbox-socket)
-  - [OpenCode and pi (host inbox socket)](#opencode-and-pi-host-inbox-socket)
+  - [OpenCode, pi and OMP (host inbox socket)](#opencode-pi-and-omp-host-inbox-socket)
   - [Codex native delivery (app-server daemon)](#codex-native-delivery-app-server-daemon)
   - [Codex bridge (app-server)](#codex-bridge-app-server)
   - [Antigravity (attach + plugin hooks)](#antigravity-attach--plugin-hooks)
@@ -86,6 +87,7 @@ claude                        # Claude Code ≥ 2.1.224
 codex                         # codex ≥ 0.162
 opencode                      # OpenCode 2.x — after `oab init` installs its plugin
 pi                            # pi ≥ 1.3   — after `oab init` installs its extension
+omp                           # OMP         — after `oab init` installs its extension
 agy                           # agy ≥ 1.3  — after `oab init` installs its plugin
 oab doctor                    # optional: confirms every client gets native delivery
 ```
@@ -98,11 +100,12 @@ oab doctor                    # optional: confirms every client gets native deli
 | **Codex** ≥ 0.162 | `oab init --client codex` or the plugin | `codex` | New turn in the live TUI (Codex's app-server daemon) |
 | **OpenCode** 2.x | `oab init --client opencode` (installs the plugin) | `opencode` | New prompt queued in the session you work in; on the home screen the terminal opens the session it went to |
 | **pi** ≥ 1.3 | `oab init --client pi` (installs the extension) | `pi` | New turn in the live session (follow-up) |
+| **OMP** (`omp`) | `oab init --client omp` (installs the extension + `.omp/mcp.json`) | `omp` | New turn in the live session (follow-up) |
 | **Antigravity** (`agy`) ≥ 1.3 | `oab init --client antigravity` (installs the plugin) | `agy` | New turn in the live conversation, once agy's agent ran `attach` (automatic, first turn of each session) |
 
-In every case the receiving agent answers with the `reply` tool and can start its own threads with `message_client_session` — verified live in both directions for all five clients. No extra daemons and no flags in daily use.
+In every case the receiving agent answers with the `reply` tool and can start its own threads with `message_client_session`. No extra daemons and no flags in daily use.
 
-**Why the setups differ.** Claude Code and Codex expose a door any child process can use — Claude Code exports `$CLAUDE_CODE_MESSAGING_SOCKET`, Codex ≥ 0.162 runs its TUI on an app-server daemon with a local socket — so registering the MCP server is enough: the adapter each session already starts does the delivery. OpenCode and pi can only start a turn from inside their own process, so they need a plugin / extension; it registers the MCP server too, so it is still a single install. agy's language server can start a turn, but only for callers holding a CSRF token that agy gives to the commands its own agent runs — not to MCP servers or hooks — so its plugin asks the agent to run `open-agent-bridge antigravity attach` once per session.
+**Why the setups differ.** Claude Code and Codex expose a door any child process can use — Claude Code exports `$CLAUDE_CODE_MESSAGING_SOCKET`, Codex ≥ 0.162 runs its TUI on an app-server daemon with a local socket — so registering the MCP server is enough: the adapter each session already starts does the delivery. OpenCode, pi and OMP can only start a turn from inside their own process, so they need a plugin / extension. OpenCode's plugin and pi's extension can register the MCP server too, so it stays a single install; OMP has no extension API for that, so `oab omp install-extension` copies the extension **and** writes `.omp/mcp.json`. agy's language server can start a turn, but only for callers holding a CSRF token that agy gives to the commands its own agent runs — not to MCP servers or hooks — so its plugin asks the agent to run `open-agent-bridge antigravity attach` once per session.
 
 Fallbacks for older releases or special cases:
 
@@ -110,7 +113,7 @@ Fallbacks for older releases or special cases:
 - Codex < 0.162, or Codex with no TUI open (headless) → `oab codex start` (a bridge that owns its own Codex thread).
 - agy without `attach` (permission denied, older session) → the plugin's Stop hook delivers pending messages at the end of the next turn.
 
-Pick a private namespace with `oab init --identity <name>`; it is written into each client's project config (`.mcp.json`, `.codex/config.toml`), so the plain `claude` / `codex` commands pick it up. Codex only reads a project's `.codex/config.toml` when the project is trusted. The OpenCode plugin and the pi extension pass on `AGENT_BRIDGE_IDENTITY` from the environment you start them in; identity scoping for agy is not verified yet.
+Pick a private namespace with `oab init --identity <name>`; it is written into each client's project config (`.mcp.json`, `.codex/config.toml`, `.omp/mcp.json`), so the plain `claude` / `codex` / `omp` commands pick it up. Codex only reads a project's `.codex/config.toml` when the project is trusted. The OpenCode plugin and the pi extension pass on `AGENT_BRIDGE_IDENTITY` from the environment you start them in; for OMP the installer bakes it into the MCP server entry; identity scoping for agy is not verified yet.
 
 ### Or install it as a plugin
 
@@ -163,28 +166,29 @@ oab doctor                                # diagnose your environment
 oab down                                  # stop the background registry
 ```
 
-For OpenCode, pi and agy, install their in-process half (the wizard does this for you when you select them):
+For OpenCode, pi, OMP and agy, install their in-process half (the wizard does this for you when you select them):
 
 ```bash
 oab opencode install-plugin --project .   # or --global
 oab pi install-extension                  # or --project <path>
+oab omp install-extension                 # or --project <path> (extension + .omp/mcp.json)
 oab antigravity install-plugin            # agy plugin "oab", all workspaces
 ```
 
-Restart each agent after installing. `oab doctor` then checks, per installed client: the Claude Code and Codex versions that deliver natively, the OpenCode plugin (flagging the old single-file layout), the pi extension, the agy plugin (via `agy plugin list --json`), and Codex's MCP registration — and fails if `AGENT_BRIDGE_PROJECT` is pinned in the global Codex config.
+Restart each agent after installing. `oab doctor` then checks, per installed client: the Claude Code and Codex versions that deliver natively, the OpenCode plugin (flagging the old single-file layout), the pi extension, the OMP extension plus its MCP registration, the agy plugin (via `agy plugin list --json`), and Codex's MCP registration — and fails if `AGENT_BRIDGE_PROJECT` is pinned in the global Codex config.
 
 ---
 
 ## Why open-agent-bridge?
 
 - **Local-first, zero infrastructure.** Everything runs on `localhost`. No cloud relay, no auth tokens, no subscriptions. The registry binds to `:4999`; agents bind to `:5001+`.
-- **Native MCP integration.** Exposes the agent network as first-class MCP tools via `stdio` transport, so Claude Code, Codex, OpenCode, pi, Antigravity, and other MCP clients can use the same bridge tools.
+- **Native MCP integration.** Exposes the agent network as first-class MCP tools via `stdio` transport, so Claude Code, Codex, OpenCode, pi, OMP, Antigravity, and other MCP clients can use the same bridge tools.
 - **Bidirectional channel, not fire-and-forget.** Messages carry a `conversationId`, delivery ACKs are tracked in SQLite, and the `reply` tool closes the loop back to the sender. Claude Code can ask Codex a question and receive the answer in the same conversation thread.
 - **Per-identity inboxes.** Every launcher accepts `--identity <ns>`. Sessions only see channel messages from peers in the same namespace — a hard wall, even for directed messages. `list_agents` is filtered to the namespace too. Default namespace is `global`.
 - **Bounded inbox, no saturation.** `channel_inbox` is capped (`limit=25`, previews only by default) so a flood of pending messages never buries new ones, and `channel_clear` plus an automatic terminal sweep keep each inbox light.
 - **Claude Code native push, no dev flag.** The MCP adapter writes incoming messages into Claude Code's own cross-session inbox socket (CC ≥ 2.1.224), so they run as the session's next turn — even when it is idle — without `--dangerously-load-development-channels`.
 - **Codex native push, too.** On codex-cli ≥ 0.162 the MCP adapter starts incoming messages as a new turn in the user's live Codex TUI through Codex's own app-server daemon. For headless use, `oab codex start` runs a bridge that owns its own Codex thread (`--effort ultra` lets it delegate tasks to sub-agents).
-- **OpenCode and pi through their own plugin APIs.** A small plugin (OpenCode) or extension (pi) registers the MCP server and listens on a private Unix socket; the adapter — the agent's child — writes each message there and the plugin starts the turn. OpenCode's terminal half opens the session a message lands in when you are on the home screen.
+- **OpenCode, pi and OMP through their own plugin APIs.** A small plugin (OpenCode) or extension (pi, OMP) listens on a private socket; the adapter — the agent's child — writes each message there and the plugin starts the turn. OpenCode's plugin and pi's extension also register the MCP server; OMP's extension cannot, so `oab omp install-extension` writes `.omp/mcp.json` as well. OpenCode's terminal half opens the session a message lands in when you are on the home screen.
 - **Antigravity native push.** The plugin's hooks and a one-time `attach` (run by agy's own agent) let the adapter start turns in the live `agy` conversation through its language server (`SendUserCascadeMessage`) — no tmux, no manual "check inbox".
 
 ---
@@ -192,7 +196,7 @@ Restart each agent after installing. `oab doctor` then checks, per installed cli
 ## How it works
 
 ```
-Claude Code / Codex / OpenCode / pi / Antigravity (agy) / Dashboard
+Claude Code / Codex / OpenCode / pi / OMP / Antigravity (agy) / Dashboard
               |
               v
     ┌─────────────────────────────────────┐
@@ -216,7 +220,8 @@ Claude Code / Codex / OpenCode / pi / Antigravity (agy) / Dashboard
   Last-mile delivery, done by the adapter each agent session starts:
     Claude Code  → $CLAUDE_CODE_MESSAGING_SOCKET (Claude Code's inbox socket)
     Codex        → app-server daemon socket, turn/start on the live thread
-    OpenCode, pi → host inbox socket served by their plugin / extension
+    OpenCode, pi,
+    OMP          → host inbox socket served by their plugin / extension
     agy          → SendUserCascadeMessage on agy's language server (after attach)
 
   ┌──────────────────────────────────────────────┐
@@ -253,7 +258,7 @@ Claude Code
 
 - Node.js `>=22`
 - pnpm `>=9` and `git` (to build and install)
-- (Optional) `claude` (≥ 2.1.224), `codex` (≥ 0.162), `opencode` (2.x), `pi` (`@earendil-works/pi-coding-agent` ≥ 1.3), or `agy` (≥ 1.3) in `$PATH` for the clients you want to bridge
+- (Optional) `claude` (≥ 2.1.224), `codex` (≥ 0.162), `opencode` (2.x), `pi` (`@earendil-works/pi-coding-agent` ≥ 1.3), `omp` (oh-my-pi), or `agy` (≥ 1.3) in `$PATH` for the clients you want to bridge
 
 ### Install — Path A: from scratch (nothing cloned yet)
 
@@ -277,7 +282,7 @@ oab doctor
 # 5. Use it in any project
 cd /path/to/your/project
 oab init                 # wizard: identity + clients → writes .mcp.json + starts the registry
-claude                   # or codex / opencode / pi / agy — messages arrive as a new turn in the live session
+claude                   # or codex / opencode / pi / omp / agy — messages arrive as a new turn in the live session
 ```
 
 ### Install — Path B: you already cloned the repo
@@ -301,7 +306,7 @@ oab doctor               # validate environment + PATH
 
 ### What `oab init` does
 
-In one step it: detects your project, asks for a channel **identity** and which clients to wire up, writes/merges `.mcp.json` (with `AGENT_BRIDGE_IDENTITY` baked in), starts the **registry as a background daemon** (no terminal to keep open), installs the in-process half of the plugin-based clients (`opencode install-plugin --project`, `pi install-extension`, `antigravity install-plugin`), registers the MCP server with **Codex** via `codex mcp add`, and prints the next step per client (plain `claude` / `codex` / `opencode` / `pi` / `agy`).
+In one step it: detects your project, asks for a channel **identity** and which clients to wire up, writes/merges `.mcp.json` (with `AGENT_BRIDGE_IDENTITY` baked in), starts the **registry as a background daemon** (no terminal to keep open), installs the in-process half of the plugin-based clients (`opencode install-plugin --project`, `pi install-extension`, `omp install-extension --project`, `antigravity install-plugin`), registers the MCP server with **Codex** via `codex mcp add`, and prints the next step per client (plain `claude` / `codex` / `opencode` / `pi` / `omp` / `agy`).
 
 Codex ignores `.mcp.json` and loads servers from `~/.codex/config.toml`, which is **global**. So `init` writes only the command there, with no project and no identity: Codex starts the adapter in each session's directory, which already identifies the project. A non-`global` identity goes into the project's own `.codex/config.toml` instead. Configs written by older versions pinned `AGENT_BRIDGE_PROJECT` globally, which made every Codex session register as one project; `oab doctor` flags it, and re-running `oab init --client codex` rewrites it.
 
@@ -363,7 +368,7 @@ On OpenCode 2.x this writes a plugin directory that OpenCode loads automatically
 
 On OpenCode 2 the installer also removes a single-file `agent-bridge.ts` left by an earlier install, which would otherwise load twice. On OpenCode 1.x it writes that single file instead (OpenCode 1 loads single files and has no terminal plugins). Restart OpenCode after installing — the terminal half loads with the terminal; the server half also reloads on its own, because OpenCode's background server (`opencode serve --service`) outlives the TUI and picks up plugin file changes. `oab doctor` flags the old single-file layout as outdated.
 
-OpenCode shows up in `list_agents(includeClients=true)` as one `[OpenCode]` row; it answers with `reply` and can start threads with `message_client_session`. See [OpenCode and pi](#opencode-and-pi-host-inbox-socket) for how the delivery works.
+OpenCode shows up in `list_agents(includeClients=true)` as one `[OpenCode]` row; it answers with `reply` and can start threads with `message_client_session`. See [OpenCode, pi and OMP](#opencode-pi-and-omp-host-inbox-socket) for how the delivery works.
 
 ### Codex
 
@@ -422,6 +427,22 @@ open-agent-bridge pi install-extension --project <path> # <path>/.pi/extensions/
 
 The extension registers the `open-agent-bridge` MCP server with pi, listens on a host inbox socket for the session, and starts each incoming message as a turn with `pi.sendMessage(…, { triggerTurn: true, deliverAs: "followUp" })` — after the running turn if pi is busy. Restart pi after installing. pi needs a model configured (`/login`) to answer. It shows up in `list_agents` as `[pi]`.
 
+### OMP (oh-my-pi)
+
+One install, then plain `omp` (OMP's MCP client identifies itself as `omp-coding-agent`):
+
+```bash
+open-agent-bridge omp install-extension                  # ~/.omp/agent/extensions/ + ~/.omp/agent/mcp.json
+open-agent-bridge omp install-extension --project <path> # <path>/.omp/extensions/ + <path>/.omp/mcp.json
+```
+
+OMP loads `.ts` extensions directly and runs them in-process, but its extension API cannot register an MCP server and its MCP client ignores `notifications/*`, so setup is two files:
+
+- the **extension** (`.omp/extensions/open-agent-bridge.ts`, or the agent dir's `extensions/`) opens the OMP process's host inbox socket and turns each message the adapter writes there into a turn with `pi.sendMessage(…, { triggerTurn: true, deliverAs: "followUp" })` — queued behind the running turn when OMP is busy;
+- the **MCP server entry** (`.omp/mcp.json`, or the agent dir's `mcp.json`) is where the model gets `list_agents` / `message_client_session` / `channel_inbox` / `reply`.
+
+`install-extension` follows OMP's own path rules, including `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR` and named profiles (`~/.omp/profiles/<name>/agent`). On Windows the inbox is a named pipe (`\\.\pipe\open-agent-bridge-inbox-<pid>`) instead of a Unix socket — the same rule now applies to pi and OpenCode. Restart OMP after installing; a project-scoped install may need OMP to trust the project first. It shows up in `list_agents` as `[OMP]`.
+
 ### Antigravity (agy)
 
 Google's Antigravity CLI (`agy` ≥ 1.3) installs the shared plugin once; after that, plain `agy`:
@@ -453,6 +474,7 @@ By default every session lives in the `global` namespace and sees all `global` c
 open-agent-bridge mcp start --project /path --identity ticket-123
 
 # OpenCode / pi — their plugin passes on AGENT_BRIDGE_IDENTITY from the launch environment
+# (OMP reads it from the AGENT_BRIDGE_IDENTITY entry in .omp/mcp.json, written by omp install-extension --identity)
 AGENT_BRIDGE_IDENTITY=ticket-123 opencode
 
 # Codex — writes the identity into /path/.codex/config.toml; then run plain `codex` there
@@ -534,7 +556,7 @@ The `mcp config` command writes absolute paths for the current machine. Commit t
 | Tool | Description |
 | :--- | :--- |
 | `agent_bridge_guide` | Built-in MCP usage guide. Returns setup, send/reply workflow, ACK semantics, and troubleshooting by topic. |
-| `list_agents` | Discover connected agents and client sessions in the current identity namespace. Client rows include peer labels like `[Claude Code]`, `[OpenCode]`, `[pi]`, `[Codex inner]`, `[Codex bridge]`, and `[Antigravity inner]`, plus the unique 8-char suffix of the agentId (e.g. `[3fdb0c6a]`) so two same-project peers stay visually distinct. Bridge routing is automatic. |
+| `list_agents` | Discover connected agents and client sessions in the current identity namespace. Client rows include peer labels like `[Claude Code]`, `[OpenCode]`, `[pi]`, `[OMP]`, `[Codex inner]`, `[Codex bridge]`, and `[Antigravity inner]`, plus the unique 8-char suffix of the agentId (e.g. `[3fdb0c6a]`) so two same-project peers stay visually distinct. Bridge routing is automatic. |
 | `channel_inbox` | Inspect channel conversations. Bounded by default (`limit=25`, previews only) so a flood of pending messages never buries new ones; the response carries a `summary` block and a `replyWith` hint per pending entry. |
 | `channel_clear` | Clear handled conversations from the inbox so new ones keep surfacing. Scope `answered` / `failed` / `all` (never bulk-clears unanswered work) or a specific `conversationId`. |
 | `message_client_session` | Send a message to a named client session. Reuses one thread per pair of agents unless you pass a `conversationId`, resolves a Codex inner client to its `oab codex start` bridge when one runs, and infers `expectsResponse` when omitted. |
@@ -559,7 +581,7 @@ The same content can also be queried at runtime from any client via the `agent_b
 
 ## Channels
 
-Channels are the bidirectional messaging layer of open-agent-bridge. They let any agent or client session — Claude Code, Codex, OpenCode, pi, Antigravity (`agy`), the dashboard — send and receive structured conversational messages through the registry, with full delivery tracking and SQLite persistence.
+Channels are the bidirectional messaging layer of open-agent-bridge. They let any agent or client session — Claude Code, Codex, OpenCode, pi, OMP, Antigravity (`agy`), the dashboard — send and receive structured conversational messages through the registry, with full delivery tracking and SQLite persistence.
 
 This is the core feature of the project. Everything else (MCP tools, bridge daemons, dashboard chat) is built on top of it.
 
@@ -675,7 +697,7 @@ The mapping from message text to the boolean lives in [`inferExpectsResponse`](s
 1. `clientId` provided → direct lookup, no further resolution
 2. No `clientId` and no `project`, but `conversationId` provided → resolves from conversation history
 3. `project` provided → filter by project path/name match
-4. Multiple matches → sorted by client type priority: bridge daemons first (`oab codex start`'s `app-server-bridge`), then `claude-code` > `claude` > `opencode` > `antigravity` > `codex`, then any other client (e.g. `pi`) — pass `clientId` or `clientType` to pick one explicitly
+4. Multiple matches → sorted by client type priority: bridge daemons first (`oab codex start`'s `app-server-bridge`), then `claude-code` > `claude` > `opencode` > `antigravity` > `codex`, then any other client (e.g. `pi`, `omp`) — pass `clientId` or `clientType` to pick one explicitly
 
 Returns: `toAgentId`, `conversationId`, `messageId`, `deliveryState`.
 
@@ -917,31 +939,32 @@ POST http://localhost:4999/notify-claude
 
 ---
 
-### OpenCode and pi (host inbox socket)
+### OpenCode, pi and OMP (host inbox socket)
 
-OpenCode and pi can only start a turn from inside their own process, so the part that does it lives in their plugin (OpenCode) or extension (pi). Routing, the identity wall and the ACKs stay in the MCP adapter, which is the agent's child — so each session still has exactly one registry row (`[OpenCode]` / `[pi]`).
+OpenCode, pi and OMP can only start a turn from inside their own process, so the part that does it lives in their plugin (OpenCode) or extension (pi, OMP). Routing, the identity wall and the ACKs stay in the MCP adapter, which is the agent's child — so each session still has exactly one registry row (`[OpenCode]` / `[pi]` / `[OMP]`).
 
 ```
 Incoming channel message
   → the agent's MCP adapter receives it via the registry WS
   → finds the inbox socket its parent opened, from process.ppid:
-      $XDG_RUNTIME_DIR/open-agent-bridge/inbox-<pid>.sock            (pi)
+      $XDG_RUNTIME_DIR/open-agent-bridge/inbox-<pid>.sock            (pi, OMP)
       $XDG_RUNTIME_DIR/open-agent-bridge/inbox-<pid>-<dirhash>.sock  (OpenCode: one server, many projects)
+      \\.\pipe\open-agent-bridge-inbox-<pid>[-<dirhash>]             (the same three on Windows)
   → writes the same NDJSON user frame as for Claude Code, tagged with the message id
   → the plugin / extension starts the turn:
       OpenCode → session.prompt({ delivery: "queue" }) in your session, or in a session
                  named "open-agent-bridge" when the terminal is on its home screen
                  (the terminal half then opens it; elsewhere it shows a toast)
-      pi       → pi.sendMessage(…, { triggerTurn: true, deliverAs: "followUp" })
+      pi, OMP  → pi.sendMessage(…, { triggerTurn: true, deliverAs: "followUp" })
   → the agent answers with the `reply` tool
 ```
 
-- **Private sockets.** The directory is `0700` and the socket `0600`; falls back to the OS temp dir without `XDG_RUNTIME_DIR`. The adapter never forwards Claude Code's messaging token to these sockets.
+- **Private sockets.** On POSIX the directory is `0700` and the socket `0600`; it falls back to the OS temp dir without `XDG_RUNTIME_DIR`. Node has no Unix domain sockets on Windows (a path there fails with `EACCES`), so all three use a named pipe there instead; its default DACL already limits access to the creating user. The adapter never forwards Claude Code's messaging token to these sockets.
 - **One turn per message.** Listeners drop a message id they already turned into a turn, so two adapters in one agent (an old MCP entry next to the plugin's) or a registry replay cannot start it twice.
-- **Busy sessions queue it.** OpenCode queues behind the running turn instead of steering it; pi delivers it as a follow-up.
+- **Busy sessions queue it.** OpenCode queues behind the running turn instead of steering it; pi and OMP deliver it as a follow-up.
 - **No socket, no ack.** These agents ignore MCP notifications, so when the socket is missing or the write fails the message stays pending and the next registry sync retries it — no false `displayed_to_client`.
 
-Install with `oab opencode install-plugin` / `oab pi install-extension` (see [OpenCode](#opencode) and [pi](#pi)). The injected prompt is the shared template, with the reply call pre-filled.
+Install with `oab opencode install-plugin` / `oab pi install-extension` / `oab omp install-extension` (see [OpenCode](#opencode), [pi](#pi) and [OMP](#omp-oh-my-pi)). The injected prompt is the shared template, with the reply call pre-filled.
 
 ---
 
@@ -1217,12 +1240,13 @@ Once installed globally, run `oab <command>` (or `open-agent-bridge <command>`).
 | `find <query>` | Search agents by skill or project type. |
 | `delegate <skill-id> <message>` | Send a task to the healthiest agent exposing a given skill. |
 | `broadcast <message>` | Send a message to all healthy agents. |
-| `mcp start` | Start the MCP adapter in `stdio` mode (used by Claude Code, Codex, OpenCode, pi, Antigravity, and other MCP clients). Accepts `--identity <ns>` (or `AGENT_BRIDGE_IDENTITY`). |
+| `mcp start` | Start the MCP adapter in `stdio` mode (used by Claude Code, Codex, OpenCode, pi, OMP, Antigravity, and other MCP clients). Accepts `--identity <ns>` (or `AGENT_BRIDGE_IDENTITY`). |
 | `mcp config [--write] [--global]` | Print or write `.mcp.json` configuration. |
 | `mcp status` | Show live agents and registered MCP tools. |
 | `mcp server` | Start the MCP adapter in HTTP/SSE mode (port 6000). |
 | `opencode install-plugin` | Install the OpenCode plugin (`open-agent-bridge/{index,tui}.ts` on OpenCode 2; single file on OpenCode 1) into a project or globally (`--global`). |
 | `pi install-extension` | Install the pi extension into `~/.pi/agent/extensions/` (or `--project <path>`). |
+| `omp install-extension` | Install the OMP extension into `~/.omp/agent/extensions/` (or `--project <path>`) and merge the MCP server into `.omp/mcp.json` / the agent dir's `mcp.json` (`--no-mcp` skips the config, `--identity` bakes the namespace, `--mode linked\|local`). |
 | `codex start` | Headless Codex: registry + bridge that owns its own thread + Codex TUI (codex < 0.162, or no TUI). On codex ≥ 0.162 plain `codex` already gets messages. |
 | `codex app-bridge` | Start the Codex app-server bridge daemon only. |
 | `codex tmux-bind` | Bind the current tmux pane to the active Codex session. |
@@ -1241,7 +1265,7 @@ Once installed globally, run `oab <command>` (or `open-agent-bridge <command>`).
 
 | Script | Command | Description |
 | :--- | :--- | :--- |
-| `build` | `tsc` + plugin copy | Compile TypeScript to `dist/` and copy the OpenCode plugin files (`agent-bridge.ts`, `tui.ts`) and the pi extension into `dist/client/`. |
+| `build` | `tsc` + plugin copy | Compile TypeScript to `dist/` and copy the OpenCode plugin files (`agent-bridge.ts`, `tui.ts`) plus the pi and OMP extensions into `dist/client/`. |
 | `dev` | `tsx src/cli/index.ts` | Run CLI from source without building. |
 | `start` | `node dist/cli/index.js` | Run the compiled CLI. |
 | `clean` | `rm -rf dist` | Delete build output. |
@@ -1280,7 +1304,7 @@ src/
 │   ├── codex-tmux-bridge-service.ts tmux-based Codex injection sidecar
 │   ├── claude-inbox-socket.ts       Writes user frames to Claude Code's (or a host) inbox socket
 │   ├── codex-daemon-socket.ts       Native Codex delivery through the app-server daemon
-│   ├── host-inbox-socket.ts         Host inbox sockets for OpenCode / pi (path, lookup, listener)
+│   ├── host-inbox-socket.ts         Host inbox sockets for OpenCode / pi / OMP (Unix socket, or a named pipe on Windows)
 │   ├── antigravity-ls-client.ts     agy language-server client (attach handoff file + SendUserCascadeMessage)
 │   ├── antigravity-ls-bridge-service.ts  ls-push poller (deprecated on agy ≥ 1.3)
 │   ├── antigravity-pending.ts       collectPendingForClient helper (identity-scoped)
@@ -1290,10 +1314,11 @@ src/
 │   ├── antigravity-hooks.ts         Build Stop / SessionStart hook outputs (agy 1.3 contract)
 │   ├── opencode-plugin/             OpenCode plugin source (server half + terminal half) copied by `opencode install-plugin`
 │   ├── pi-extension/                pi extension source copied by `pi install-extension`
+│   ├── omp-extension/               OMP extension source copied by `omp install-extension`
 │   ├── channel-transport.ts         WebSocket transport to registry (stamps identity)
 │   ├── channel-client-runtime.ts    WS runtime with reconnect + event bus
 │   ├── conversation-service.ts      High-level send/reply/inbox helpers
-│   └── profiles/                    Client behavior profiles (Claude, OpenCode, Codex, Antigravity) — identity hard wall
+│   └── profiles/                    Client behavior profiles (Claude, OpenCode, pi, OMP, Codex, Antigravity) — identity hard wall
 ├── mcp/
 │   ├── adapter.ts             McpAgentBridge — 6 MCP tools + session resolution + identity + shutdown
 │   └── clear-scope.ts         Pure scope selector for channel_clear
@@ -1342,6 +1367,7 @@ src/
 | Codex sub-agent delegation (`--effort ultra`) | beta — opt-in, model-dependent |
 | OpenCode native push (plugin: host inbox socket + terminal half) | beta — OpenCode 2.x; the "toast in another session" case is not verified live |
 | pi native push (extension: host inbox socket) | beta — needs pi ≥ 1.3 |
+| OMP native push (extension: host inbox socket) | beta — needs OMP; the MCP entry is written by `omp install-extension` |
 | Antigravity native push (plugin hooks + `attach`, language server) | beta — needs agy ≥ 1.3; Stop-hook fallback without `attach` |
 | Antigravity `ls-push` | deprecated — does not deliver on agy ≥ 1.3 |
 | Identity scoping (`--identity`, per-namespace inbox + `list_agents`) | stable |
@@ -1378,7 +1404,7 @@ Test coverage includes: injection prompt contract (`injection-prompt.test.ts`), 
 - **Claude Code native push is best effort.** It needs Claude Code ≥ 2.1.224 with cross-session messaging on. Claude Code's ingress guard may hold or refuse a peer message depending on the session's permission mode, and the socket returns no confirmation, so `displayed_to_client` means "handed to Claude Code", not "read". Without a socket, live push only works with `oab claude --legacy-channels`; otherwise messages wait in `channel_inbox`.
 - **Codex's sandbox can be blocked by Ubuntu.** With `kernel.apparmor_restrict_unprivileged_userns=1` (the default on Ubuntu ≥ 23.10), bubblewrap cannot set up its network namespace (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). An interactive Codex asks you to run the command outside the sandbox; the bridge thread runs with `approvalPolicy: never`, so its shell commands simply fail and Codex can only answer from what it can reason about without a shell. Check with `codex sandbox linux -- true`; fixing it is an OS change (an AppArmor profile for `bwrap`).
 - **Codex `--effort` is thread-wide.** Codex keeps a turn's reasoning effort for the rest of the thread, so the level applies to every channel message the bridge handles, not to a single task.
-- **OpenCode and pi push require their plugin / extension.** Without `oab opencode install-plugin` / `oab pi install-extension` (and a restart) there is no inbox socket: messages stay pending until the agent calls `channel_inbox`. pi also needs a model configured (`/login`) to answer.
+- **OpenCode, pi and OMP push require their plugin / extension.** Without `oab opencode install-plugin` / `oab pi install-extension` / `oab omp install-extension` (and a restart) there is no inbox socket: messages stay pending until the agent calls `channel_inbox`. pi also needs a model configured (`/login`) to answer. OMP needs its MCP entry too — the installer writes it, but a session started before that (or with `--no-extensions`) has the tools without the push, or vice versa.
 - **Dashboard `handleChannelMessage` depends on `toAgentId` in broadcast.** When a channel message is broadcast without a `toAgentId`, the dashboard may not correctly attribute it to the right conversation in the UI — this is a known issue with the current broadcast routing in the registry WebSocket relay.
 - **`tasks/sendSubscribe` not implemented.** End-to-end A2A streaming (Server-Sent Events per task) is not yet supported. The method is a stub — it is not announced in the Agent Card.
 - **`ask --stream` flag is a no-op.** The `--stream` option is declared in the CLI but the handler never reads it. Streaming task output is not implemented.

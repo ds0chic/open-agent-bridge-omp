@@ -41,7 +41,7 @@ import { parentHostInboxSocket } from "../client/host-inbox-socket.js";
 import { readAgyConversation, sendUserCascadeMessage } from "../client/antigravity-ls-client.js";
 
 /** Clients whose in-process component (plugin / extension) opens a host inbox socket. */
-const HOST_INBOX_CLIENTS = new Set(["opencode", "pi"]);
+const HOST_INBOX_CLIENTS = new Set(["opencode", "pi", "omp"]);
 import { selectConversationsToClear } from "./clear-scope.js";
 import { RegistryServer } from "../registry/server.js";
 import type { RegistryEntry, AgentMessage, ChannelMessage, AgentRegistration } from "../types/messages.js";
@@ -110,6 +110,7 @@ export type PeerType =
   | "opencode-code"
   | "opencode-bridge"
   | "pi-code"
+  | "omp-code"
   | "dashboard-ui"
   | "unknown";
 
@@ -133,6 +134,8 @@ export function getPeerType(entry: RegistryEntry): PeerType {
   if (clientName.includes("codex")) return "codex-inner";
   if (clientName.includes("antigravity") || clientName === "agy") return "antigravity-inner";
   if (clientName === "pi") return "pi-code";
+  // OMP's MCP client identifies itself as `omp-coding-agent`.
+  if (clientName === "omp" || clientName.startsWith("omp-") || clientName.includes("oh-my-pi")) return "omp-code";
   return "unknown";
 }
 
@@ -154,6 +157,8 @@ export function getPeerTypeLabel(entry: RegistryEntry): string {
       return "Antigravity inner";
     case "pi-code":
       return "pi";
+    case "omp-code":
+      return "OMP";
     case "dashboard-ui":
       return "Dashboard UI";
     default:
@@ -212,16 +217,16 @@ function buildAgentBridgeGuide(topic: AgentBridgeGuideTopic): string {
     overview: [
       "# open-agent-bridge MCP guide",
       "",
-      "Use this MCP server to send channel messages between Claude Code, Codex, OpenCode, pi, and Antigravity (`agy`) sessions.",
+      "Use this MCP server to send channel messages between Claude Code, Codex, OpenCode, pi, OMP, and Antigravity (`agy`) sessions.",
       "",
       "Tools:",
       "- `agent_bridge_guide(topic?)`: read this usage guide.",
-      "- `list_agents(includeClients=true)`: discover peers. Client rows include labels such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[pi]`, `[Antigravity inner]`.",
+      "- `list_agents(includeClients=true)`: discover peers. Client rows include labels such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[pi]`, `[OMP]`, `[Antigravity inner]`.",
       "- `message_client_session(...)`: proactively send a message to another client session.",
       "- `channel_inbox(pendingOnly=true)`: inspect inbound pending conversations and get `replyWith` values.",
       "- `reply(...)`: respond to an inbound pending message using `replyWith` verbatim.",
       "",
-      "Every client receives a message as a new turn in its live session: Claude Code (≥ 2.1.224) through its inbox socket, Codex (≥ 0.162) through its app-server daemon, OpenCode 2 and pi through their plugin / extension, and `agy` through its language server once the session is attached. The receiver answers with `reply`. A Codex session started with `oab codex start` also registers a bridge daemon; routing then auto-redirects its inner client to the bridge. OpenCode sessions auto-create channels with all visible peers on startup.",
+      "Every client receives a message as a new turn in its live session: Claude Code (≥ 2.1.224) through its inbox socket, Codex (≥ 0.162) through its app-server daemon, OpenCode 2, pi and OMP through their plugin / extension, and `agy` through its language server once the session is attached. The receiver answers with `reply`. A Codex session started with `oab codex start` also registers a bridge daemon; routing then auto-redirects its inner client to the bridge. OpenCode sessions auto-create channels with all visible peers on startup.",
     ].join("\n"),
     setup: [
       "# Setup",
@@ -237,6 +242,10 @@ function buildAgentBridgeGuide(topic: AgentBridgeGuideTopic): string {
       "pi:",
       "- Install the extension once: `open-agent-bridge pi install-extension` (`--project` for `.pi/extensions/`). It registers the MCP server itself.",
       "- Restart pi (or `/reload`); messages arrive as a new turn.",
+      "",
+      "OMP (`omp`):",
+      "- Install once: `open-agent-bridge omp install-extension` (`--project` for `.omp/extensions/` plus `.omp/mcp.json`). It copies the extension and writes the MCP server entry, since OMP cannot register an MCP server from an extension.",
+      "- Restart `omp`; messages arrive as a new turn, queued behind the running turn when it is busy.",
       "",
       "Codex:",
       "- Run `open-agent-bridge init --client codex` once (registers the MCP server in ~/.codex/config.toml), or install the `oab` plugin.",
@@ -432,7 +441,7 @@ export class McpAgentBridge {
           "Tools:\n" +
           "  • agent_bridge_guide(topic='all') — usage guide for setup, sending, replies, ACK states, and troubleshooting.\n" +
           "  • list_agents(includeClients=true) — discover peers; client-session rows include a peer-type label " +
-          "such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[pi]`, or `[Antigravity inner]`.\n" +
+          "such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[pi]`, `[OMP]`, or `[Antigravity inner]`.\n" +
           "  • message_client_session(clientId | project, message) — message a peer (one thread per pair of agents). " +
           "Routing is automatic; for a Codex session pass any agentId from its pair (it registers two — both work).\n" +
           "  • channel_inbox(pendingOnly=true) — list pending conversations; each entry has a `replyWith` block.\n" +
@@ -681,7 +690,7 @@ export class McpAgentBridge {
       return;
     }
 
-    // OpenCode and pi can only start a turn from inside their own process
+    // OpenCode, pi and OMP can only start a turn from inside their own process
     // (plugin / extension). That component listens on an inbox socket named
     // after the agent's pid, and this adapter is the agent's child. Same frames
     // as Claude Code; these agents ignore MCP notifications, so a miss stays
@@ -1211,14 +1220,14 @@ export class McpAgentBridge {
       {
         description:
           "List all agents and client sessions connected to open-agent-bridge. " +
-          "Returns agentId, project path, health, skills, and client peer labels such as [Claude Code], [Codex inner], [OpenCode], [pi], [Antigravity inner]. " +
+          "Returns agentId, project path, health, skills, and client peer labels such as [Claude Code], [Codex inner], [OpenCode], [pi], [OMP], [Antigravity inner]. " +
           "WORKFLOW: call this first to discover targets before using message_client_session. " +
-          "Pass includeClients=true to see Claude Code/Codex/OpenCode/pi/Antigravity client sessions; bridge daemons are internal and routing to them is automatic.",
+          "Pass includeClients=true to see Claude Code/Codex/OpenCode/pi/OMP/Antigravity client sessions; bridge daemons are internal and routing to them is automatic.",
         inputSchema: {
           skill: z.string().optional().describe("Filter agents with this skill (e.g. 'endpoint-find')"),
           project: z.string().optional().describe("Filter by project name or path substring"),
           healthyOnly: z.boolean().optional().describe("Only show healthy agents (default: true)"),
-          includeClients: z.boolean().optional().describe("Include client sessions (Claude Code, Codex, OpenCode, pi, Antigravity) that have no HTTP skills (default: false). Set true when looking for a session to message."),
+          includeClients: z.boolean().optional().describe("Include client sessions (Claude Code, Codex, OpenCode, pi, OMP, Antigravity) that have no HTTP skills (default: false). Set true when looking for a session to message."),
         },
       },
       async ({ skill, project, healthyOnly = true, includeClients = false }) => {
@@ -1483,7 +1492,7 @@ export class McpAgentBridge {
       "message_client_session",
       {
         description:
-          "Send a message to a client session (Claude Code, Codex, OpenCode, pi, Antigravity). " +
+          "Send a message to a client session (Claude Code, Codex, OpenCode, pi, OMP, Antigravity). " +
           "Each pair of agents shares one thread: a new message continues it. " +
           "USE THIS when you want to proactively send a message or task to another agent. " +
           "DO NOT USE THIS to reply to a pending inbound message — use the reply tool for that instead. " +
@@ -1497,8 +1506,9 @@ export class McpAgentBridge {
           "\n  • Codex        → through the app-server daemon into the live TUI (codex ≥ 0.162), or by the `oab codex start` bridge into its own thread." +
           "\n  • OpenCode     → the plugin queues it in the session in use (OpenCode 2 opens it from the home screen)." +
           "\n  • pi           → the extension starts a follow-up turn." +
+          "\n  • OMP          → the extension starts a follow-up turn." +
           "\n  • Antigravity  → through agy's language server once the session ran `open-agent-bridge antigravity attach` (the plugin asks for it); before that, the Stop hook delivers it at the end of the next turn." +
-          "\n  A delivery that fails on Codex/OpenCode/pi/Antigravity stays pending and is retried." +
+          "\n  A delivery that fails on Codex/OpenCode/pi/OMP/Antigravity stays pending and is retried." +
           "\n\nRESPONSE SEMANTICS: set expectsResponse=true only when you need a reply; set false for FYI/fire-and-forget. " +
           "If omitted, the adapter infers it from the message text." +
           "\n\nROUTING (you do NOT need to know which agentId is the bridge): if you pass an inner " +
@@ -1510,7 +1520,7 @@ export class McpAgentBridge {
         inputSchema: {
           clientId: z.string().optional().describe("Exact agentId of the target client session (from list_agents). Most reliable — use this whenever possible."),
           project: z.string().optional().describe("Project name or path substring to resolve the target session. Use when you don't have the exact agentId."),
-          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', or 'antigravity'. Ignored when clientId is set."),
+          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', 'pi', 'omp', or 'antigravity'. Ignored when clientId is set."),
           message: z.string().describe("Message text to send to the target session"),
           conversationId: z.string().optional().describe("Thread to continue. Leave blank to use the thread this pair of agents already shares (it is created on first use)."),
           replyTo: z.string().optional().describe("messageId to thread this message as a reply to (optional, for in-thread continuations)"),

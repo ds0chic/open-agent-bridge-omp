@@ -66,7 +66,7 @@ describe("host inbox socket", () => {
     expect(lines.join("")).toContain('"type":"user"');
   });
 
-  it("is private to the user and found from the adapter's parent pid", async () => {
+  it.skipIf(process.platform === "win32")("is private to the user and found from the adapter's parent pid", async () => {
     close = await listenHostInbox(process.ppid, () => {}, env);
     const path = hostInboxSocketPath(process.ppid, env);
     expect(statSync(path).mode & 0o777).toBe(0o600);

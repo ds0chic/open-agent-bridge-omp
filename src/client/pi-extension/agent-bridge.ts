@@ -32,11 +32,21 @@ interface PiExtensionApi {
   ): void;
 }
 
+const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
+
 // Keep in sync with src/client/host-inbox-socket.ts (this file is installed standalone).
+function hostInboxSocketPath(hostPid: number): string {
+  if (process.platform === "win32") return `${WIN_PIPE_PREFIX}open-agent-bridge-inbox-${hostPid}`;
+  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${hostPid}.sock`);
+}
+
 function listenHostInbox(hostPid: number, onMessage: (content: string) => void): Promise<() => void> {
-  const path = join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${hostPid}.sock`);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  rmSync(path, { force: true });
+  const path = hostInboxSocketPath(hostPid);
+  const isPipe = path.startsWith(WIN_PIPE_PREFIX);
+  if (!isPipe) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    rmSync(path, { force: true });
+  }
   const seen = new Set<string>();
   const server = createServer((conn) => {
     let buf = "";
@@ -67,10 +77,10 @@ function listenHostInbox(hostPid: number, onMessage: (content: string) => void):
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(path, () => {
-      chmodSync(path, 0o600);
+      if (!isPipe) chmodSync(path, 0o600);
       resolve(() => {
         server.close();
-        rmSync(path, { force: true });
+        if (!isPipe) rmSync(path, { force: true });
       });
     });
   });

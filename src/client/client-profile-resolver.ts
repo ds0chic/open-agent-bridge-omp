@@ -3,6 +3,7 @@ import { AntigravityClientProfile } from "./profiles/antigravity-client-profile.
 import { ClaudeClientProfile } from "./profiles/claude-client-profile.js";
 import { CodexClientProfile } from "./profiles/codex-client-profile.js";
 import { OpenCodeClientProfile, PiClientProfile } from "./profiles/opencode-client-profile.js";
+import { OmpClientProfile } from "./profiles/omp-client-profile.js";
 
 export interface ClientNotificationEnvelope {
   method: string;
@@ -58,6 +59,7 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
   private readonly antigravityProfile = new AntigravityClientProfile();
   private readonly opencodeProfile = new OpenCodeClientProfile();
   private readonly piProfile = new PiClientProfile();
+  private readonly ompProfile = new OmpClientProfile();
 
   resolve(input: ResolveClientProfileInput): ClientBehaviorProfile {
     const normalized = input.clientName.toLowerCase();
@@ -86,6 +88,11 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
     // pi's built-in MCP client identifies itself as plain "pi".
     if (normalized === "pi") {
       return this.piProfile;
+    }
+
+    // OMP's MCP client identifies itself as "omp-coding-agent".
+    if (normalized === "omp" || normalized.startsWith("omp-") || normalized.includes("oh-my-pi")) {
+      return this.ompProfile;
     }
 
     return this.codexProfile;

@@ -10,6 +10,7 @@ import type { Command } from "commander";
 import chalk from "chalk";
 import { isRegistryUp, whichBinary, DEFAULT_REGISTRY_URL } from "../lib/runtime.js";
 import { MCP_SERVER_NAME } from "../lib/mcp-config.js";
+import { ompExtensionPath, ompMcpConfigPath } from "../lib/omp-config.js";
 import { claudeSupportsInboxSocket } from "../../client/claude-inbox-socket.js";
 import { codexSupportsDaemon } from "../../client/codex-daemon-socket.js";
 import { loadPromptTemplate, promptTemplatePath, promptTemplateWarnings } from "../../client/prompt-template.js";
@@ -91,7 +92,7 @@ export function registerDoctorCommand(program: Command): void {
 
       // Client CLIs (optional). Claude Code and Codex also report whether their
       // version gets messages as a new turn in the live session.
-      for (const bin of ["claude", "codex", "opencode", "agy", "pi"]) {
+      for (const bin of ["claude", "codex", "opencode", "agy", "pi", "omp"]) {
         const path = whichBinary(bin);
         if (!path || (bin !== "claude" && bin !== "codex")) {
           checks.push({ name: `client: ${bin}`, ok: path !== null, detail: path ?? "not in PATH (optional)", optional: true });
@@ -131,6 +132,12 @@ export function registerDoctorCommand(program: Command): void {
           fix: "oab pi install-extension",
         },
         {
+          bin: "omp",
+          name: "OMP extension",
+          files: [ompExtensionPath(resolve(".")), ompExtensionPath()],
+          fix: "oab omp install-extension",
+        },
+        {
           bin: "agy",
           name: "agy plugin (MCP + hooks)",
           files: [],
@@ -149,6 +156,26 @@ export function registerDoctorCommand(program: Command): void {
           name: `${c.name} (native push)`,
           ok: Boolean(found) && !outdated,
           detail: !found ? `missing — run: ${c.fix}` : outdated ? `outdated — run: ${c.fix}` : found,
+          optional: true,
+        });
+      }
+
+      // OMP cannot register an MCP server from an extension, so its MCP entry is a
+      // separate file: check it next to the extension.
+      if (whichBinary("omp")) {
+        const candidates = [ompMcpConfigPath(resolve(".")), ompMcpConfigPath()];
+        const found = candidates.find((p) => {
+          try {
+            const cfg = JSON.parse(readFileSync(p, "utf-8")) as { mcpServers?: Record<string, unknown> };
+            return Boolean(cfg.mcpServers?.[MCP_SERVER_NAME]);
+          } catch {
+            return false;
+          }
+        });
+        checks.push({
+          name: "OMP MCP registered",
+          ok: Boolean(found),
+          detail: found ?? `missing — run: oab omp install-extension (${candidates.join(" or ")})`,
           optional: true,
         });
       }

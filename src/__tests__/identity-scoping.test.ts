@@ -3,6 +3,7 @@ import { AntigravityClientProfile } from "../client/profiles/antigravity-client-
 import { ClaudeClientProfile } from "../client/profiles/claude-client-profile.js";
 import { CodexClientProfile } from "../client/profiles/codex-client-profile.js";
 import { OpenCodeClientProfile } from "../client/profiles/opencode-client-profile.js";
+import { OmpClientProfile } from "../client/profiles/omp-client-profile.js";
 import type { ClientBehaviorProfile } from "../client/client-profile-resolver.js";
 import type { ChannelMessage } from "../types/messages.js";
 
@@ -32,6 +33,7 @@ const profiles: Array<[string, ClientBehaviorProfile]> = [
   ["claude", new ClaudeClientProfile()],
   ["codex", new CodexClientProfile()],
   ["opencode", new OpenCodeClientProfile()],
+  ["omp", new OmpClientProfile()],
 ];
 
 describe.each(profiles)("%s profile — identity hard wall", (_name, profile) => {
