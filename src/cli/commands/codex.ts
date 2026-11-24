@@ -42,10 +42,10 @@ export function registerCodexCommand(program: Command): void {
   codex
     .command("start")
     .description(
-      "Headless Codex bridge: a bridge that owns its own Codex thread answers channel " +
-      "messages even with no TUI open (also the path for codex < 0.162). Starts the " +
-      "registry if needed, spawns the app-server bridge, then a Codex TUI attached to it. " +
-      "On codex ≥ 0.162, plain `codex` already gets messages in the live TUI."
+      "Codex bridge with an exact native thread binding: starts the registry if needed, " +
+      "spawns `codex app-server --listen ws://…`, launches the Codex TUI on it and adopts " +
+      "the thread the TUI creates/resumes, publishing its exact id + endpoint to the MCP " +
+      "adapter. Works on codex-cli 0.142 on Windows; without a bound thread messages fail closed."
     )
     .option("--project <path>", "Project path", process.cwd())
     .option("--app-server-port <number>", "Starting port for the codex app-server (auto-increments if busy)", "4500")
@@ -61,6 +61,10 @@ export function registerCodexCommand(program: Command): void {
         console.log(chalk.yellow(`  Port ${requestedPort} busy → using ${appServerPort}`));
       }
       const appServerWsUrl = `ws://127.0.0.1:${appServerPort}`;
+      // Complete MCP stdio entry for the app-server (command+args+env). An
+      // env-only override creates an entry with no transport and Codex exits.
+      const mcpEntry = buildMcpServerEntry({ projectPath, identity: options.identity });
+      mcpEntry.args = [...mcpEntry.args, "--registry-url", registryUrl];
 
       console.log(chalk.bold("\n[open-agent-bridge] codex start\n"));
       console.log(`  Project:    ${projectPath}`);
@@ -103,6 +107,10 @@ export function registerCodexCommand(program: Command): void {
         appServerPort,
         identity: options.identity,
         effort: options.effort,
+        // The user's TUI creates/resumes the native thread. Do not create a
+        // hidden ephemeral thread that the TUI never sees.
+        ownThread: false,
+        mcpServer: mcpEntry,
       });
 
       try {
@@ -124,7 +132,8 @@ export function registerCodexCommand(program: Command): void {
       }) as typeof process.stderr.write;
       console.log(chalk.dim(`  Logs: ${logFile}\n`));
 
-      // 4. Spawn codex TUI directly to the app-server (no proxy).
+      // 4. Spawn the TUI through the bridge's WS proxy. Its own
+      //    thread/start|resume|fork responses are the exact switch signal.
       //    Identity rides in the environment exactly as `oab claude` does: a
       //    Codex session registers TWO entries — this bridge and the MCP client
       //    running inside Codex — and `--identity` only reached the bridge.
@@ -134,11 +143,18 @@ export function registerCodexCommand(program: Command): void {
       const tuiEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_BRIDGE_PROJECT: projectPath };
       if (options.identity) tuiEnv.AGENT_BRIDGE_IDENTITY = options.identity;
 
-      const tui = spawn("codex", ["--remote", appServerWsUrl], {
-        stdio: "inherit",
-        cwd: projectPath,
-        env: tuiEnv,
-      });
+      // Normal TUI start through the proxy. The bridge stays unbound until the
+      // TUI's own thread/start|resume|fork RESPONSE names the exact thread.
+      const tuiWsUrl = bridge.status.tuiWsUrl ?? appServerWsUrl;
+      const tui = spawn(
+        "codex",
+        ["--remote", tuiWsUrl],
+        {
+          stdio: "inherit",
+          cwd: projectPath,
+          env: tuiEnv,
+        },
+      );
 
       const cleanup = async () => {
         process.stderr.write = originalStderrWrite;
@@ -181,12 +197,15 @@ export function registerCodexCommand(program: Command): void {
         console.log(chalk.yellow(`  Port ${requestedPort} busy → using ${appServerPort}`));
       }
 
+      const mcpEntry = buildMcpServerEntry({ projectPath, identity: options.identity });
+      mcpEntry.args = [...mcpEntry.args, "--registry-url", options.registryUrl];
       const bridge = new CodexAppServerBridge({
         registryUrl: options.registryUrl,
         projectPath,
         appServerPort,
         identity: options.identity,
         effort: options.effort,
+        mcpServer: mcpEntry,
       });
 
       console.log(chalk.bold("\n[open-agent-bridge] Codex app-server bridge\n"));

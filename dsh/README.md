@@ -38,7 +38,10 @@ dsh plugin --profile web add /path/to/open-agent-bridge/dsh
 
 The plugin self-registers through `cordis.patch.yml`. It starts the hub on first
 use (`127.0.0.1:7517`) unless one is already healthy, then every live session
-joins automatically. Restart the profile after installing.
+joins automatically. A hub it starts is owned by that profile: the plugin stops
+and reaps it when the plugin is disposed (profile exit), while an already-healthy
+external/standalone hub is never stopped. With `autoStart: false` the plugin
+never spawns one. Restart the profile after installing.
 
 Settings (`Settings → Plugin configuration`) or environment variables:
 
@@ -48,6 +51,18 @@ Settings (`Settings → Plugin configuration`) or environment variables:
 | `identity` | `DSH_BRIDGE_IDENTITY` | `global` |
 | `autoStart` | — | `true` (spawn the hub when it is down) |
 | `autoResumeOffline` | — | `true` (resume an unloaded target before delivery) |
+
+### Hub isolation (operational consequence)
+
+`dsh-bridge` runs its **own** hub, separate from the root `open-agent-bridge`
+registry: default `http://127.0.0.1:7517` (override with `--registry-url` /
+`DSH_BRIDGE_URL` or the plugin's `registryUrl` setting) and SQLite at
+`~/.dsh-open-agent-bridge/bridge.sqlite` (override `serve --db <path>`). The root
+hub's `:4999` registry, identities, agent lists and channel receipts are **not
+shared** with this one, and messages do not cross between them. Point every peer
+— DSH plugins, MCP clients and the CLI — at the same service, and never run two
+hubs against one database. There is no silent dual-registry or pretend
+interoperability: configure the bridge you intend to use.
 
 ### MCP client config
 

@@ -17,7 +17,7 @@ import { createUserMessage, freezeMessage } from "@deepseek-ai/dsh-llm/message";
 import { installSettingsSection } from "@deepseek-ai/dsh-settings";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import z from "@deepseek-ai/schemastery";
-import { deliverToAgent, reconcileReceipt } from "./delivery.js";
+import { deliverToAgent, findNativeDelivery, reconcileReceipt } from "./delivery.js";
 
 export const name = "dsh-open-agent-bridge";
 export const inject = ["agents", "tools", "sessionQuery"];
@@ -36,24 +36,77 @@ const jsonOutput = { schema: { type: "json" }, render: (_args, value) => text(va
 
 export function apply(ctx) {
 	const agents = ctx.agents;
-	let config = { registryUrl: process.env.DSH_BRIDGE_URL ?? "http://127.0.0.1:7517", identity: process.env.DSH_BRIDGE_IDENTITY ?? "global", autoStart: true, autoResumeOffline: true };
+	const defaultConfig = {
+		registryUrl: process.env.DSH_BRIDGE_URL ?? "http://127.0.0.1:7517",
+		identity: process.env.DSH_BRIDGE_IDENTITY ?? "global",
+		autoStart: true,
+		autoResumeOffline: true,
+	};
+	let config = defaultConfig;
+	let settingsStarted = false;
+	// installSettingsSection hands back a getter, not a value: keep it and read
+	// the current section whenever the host reports a change.
+	let readSettings = () => defaultConfig;
+	function adoptSettings() {
+		const previous = config;
+		config = readSettings() ?? defaultConfig;
+		if (!settingsStarted) return; // install-time callbacks run before wiring
+		if (stopped()) return;
+		const endpointChanged = previous.registryUrl !== config.registryUrl || previous.identity !== config.identity;
+		if (endpointChanged) {
+			const old = socket;
+			socket = null;
+			clearTimeout(reconnectTimer);
+			reconnectTimer = null;
+			try {
+				old?.close();
+			} catch {
+				/* ignore */
+			}
+			void reapOwnedDaemon();
+			recoveryDelay = 1_000;
+		}
+		void recoverConnection();
+		void flushAcks();
+	}
 	if (typeof ctx.inject === "function") {
-		installSettingsSection(ctx, SETTINGS_NAMESPACE, SETTINGS_SCHEMA, config, {
-			setSource(source) {
-				config = source;
+		installSettingsSection(ctx, SETTINGS_NAMESPACE, SETTINGS_SCHEMA, defaultConfig, {
+			setSource(getSource) {
+				readSettings = typeof getSource === "function" ? getSource : () => getSource;
+				adoptSettings();
 			},
-			onChange() {},
+			onChange() {
+				adoptSettings();
+			},
 		});
 	}
 
 	const resumed = new Map();
 	const reconcilers = new Map();
+	const knownAccepted = new Map();
+	const inflight = new Map();
+	/** Terminal/native receipts waiting for the hub to accept the POST. */
+	const pendingAcks = new Map();
+	const confirmedAcks = new Set();
+	const shutdownController = new AbortController();
 	let socket = null;
 	let reconnectTimer = null;
 	let catalogTimer = null;
 	let reconnectDelay = 1_000;
+	let recoveryTimer = null;
+	let recoveryDelay = 1_000;
+	let recovering = false;
+	let ackTimer = null;
+	let ackDelay = 1_000;
+	let flushingAcks = false;
 	let stopping = false;
 	let starting = null;
+	/** The hub child this plugin spawned (never an externally managed hub). */
+	let ownedDaemon = null;
+	let stopPromise = null;
+
+	const stopped = () => stopping || shutdownController.signal.aborted;
+	const stoppedError = () => new Error("plugin stopped");
 
 	const sessionQuery = () => ctx.get("sessionQuery");
 	const titleOf = (agent) => {
@@ -68,42 +121,109 @@ export function apply(ctx) {
 	// ── HTTP helpers ──────────────────────────────────────────────────────────
 
 	function base() {
-		return config.registryUrl.replace(/\/+$/, "");
+		const registryUrl = config.registryUrl ?? defaultConfig.registryUrl;
+		return registryUrl.replace(/\/+$/, "");
+	}
+
+	function healthSignal() {
+		const timeout = AbortSignal.timeout(1_500);
+		return typeof AbortSignal.any === "function" ? AbortSignal.any([timeout, shutdownController.signal]) : timeout;
 	}
 
 	async function healthy() {
 		try {
-			const response = await fetch(`${base()}/health`, { signal: AbortSignal.timeout(1_500) });
+			const response = await fetch(`${base()}/health`, { signal: healthSignal() });
 			return response.ok;
 		} catch {
 			return false;
 		}
 	}
 
+	/** Stop only the hub child this plugin started; external healthy hubs are
+	 *  never touched. Bounded: kill, wait for exit, then force if needed. */
+	async function reapOwnedDaemon() {
+		const child = ownedDaemon;
+		ownedDaemon = null;
+		if (!child || child.exitCode !== null || child.signalCode !== null) return;
+		let resolveExit;
+		const exited = new Promise((resolve) => {
+			resolveExit = resolve;
+			child.once("exit", resolve);
+		});
+		const timer = setTimeout(resolveExit, 3_000);
+		timer.unref?.();
+		try {
+			child.kill();
+		} catch {
+			/* already gone */
+		}
+		const forced = new Promise((resolve) => {
+			const fallback = setTimeout(resolve, 3_000);
+			fallback.unref?.();
+		});
+		await Promise.race([exited, forced]);
+		clearTimeout(timer);
+		if (child.exitCode === null && child.signalCode === null) {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				/* already gone */
+			}
+		}
+	}
+
 	async function ensureDaemon() {
-		if (await healthy()) return;
+		if (stopped()) throw stoppedError();
+		if (await healthy()) {
+			if (stopped()) throw stoppedError();
+			return;
+		}
+		if (stopped()) throw stoppedError();
 		if (!config.autoStart) throw new Error(`bridge daemon is not reachable at ${base()}`);
 		if (!starting) {
 			const url = new URL(base());
 			const port = url.port || "7517";
+			if (stopped()) throw stoppedError();
+			// A settings endpoint change must not strand the previous owned hub.
+			await reapOwnedDaemon();
+			if (stopped()) throw stoppedError();
 			const child = spawn(process.execPath, [BIN, "serve", "--host", url.hostname, "--port", port], {
-				detached: true,
 				stdio: "ignore",
 				env: { ...process.env, DSH_BRIDGE_IDENTITY: config.identity },
 			});
-			child.unref();
+			ownedDaemon = child;
+			const clearOwned = () => {
+				if (ownedDaemon === child) ownedDaemon = null;
+			};
+			child.once("exit", clearOwned);
+			child.once("error", clearOwned);
 			starting = (async () => {
 				const deadline = Date.now() + 10_000;
-				while (Date.now() < deadline) {
-					if (await healthy()) return;
-					await new Promise((r) => setTimeout(r, 200));
+				try {
+					while (Date.now() < deadline) {
+						if (stopped()) throw stoppedError();
+						if (await healthy()) {
+							if (stopped()) throw stoppedError();
+							return;
+						}
+						await new Promise((r) => setTimeout(r, 200));
+					}
+					throw new Error(`could not start the bridge daemon at ${base()}`);
+				} catch (error) {
+					await reapOwnedDaemon();
+					throw error;
 				}
-				throw new Error(`could not start the bridge daemon at ${base()}`);
 			})().finally(() => {
 				starting = null;
 			});
 		}
 		await starting;
+		if (stopped()) throw stoppedError();
+	}
+
+	function callSignal() {
+		const timeout = AbortSignal.timeout(15_000);
+		return typeof AbortSignal.any === "function" ? AbortSignal.any([timeout, shutdownController.signal]) : timeout;
 	}
 
 	async function call(path, init = {}) {
@@ -111,13 +231,15 @@ export function apply(ctx) {
 			fetch(`${base()}${path}`, {
 				...init,
 				headers: { "content-type": "application/json", ...(init.headers ?? {}) },
-				signal: AbortSignal.timeout(15_000),
+				signal: callSignal(),
 			});
 		let response;
 		try {
 			response = await request();
 		} catch {
+			if (stopped()) throw stoppedError();
 			await ensureDaemon();
+			if (stopped()) throw stoppedError();
 			response = await request();
 		}
 		const body = await response.json().catch(() => ({}));
@@ -125,14 +247,78 @@ export function apply(ctx) {
 		return body;
 	}
 
-	async function sendAck(messageId, state, detail = "", actorId = "") {
+	/** Queue one receipt and try to land it; the queue coalesces by message+state
+	 *  and survives hub outages until it is acknowledged or the plugin stops. */
+	function queueAck(messageId, state, detail = "", actorId = "") {
+		if (stopping || !messageId) return;
+		const key = `${messageId}|${state}`;
+		if (confirmedAcks.has(key)) return;
+		pendingAcks.set(key, { messageId, state, detail, actorId });
+		void flushAcks();
+	}
+
+	/** A receipt that already exists at the hub must not be appended again
+	 *  (queued flush after reconnect/restart may replay an already-landed ACK). */
+	async function ackAlreadyRecorded(ack) {
 		try {
-			await call("/channel/acks", {
-				method: "POST",
-				body: JSON.stringify({ messageId, state, actorId, actorType: "client", detail }),
-			});
-		} catch (error) {
-			ctx.logger?.warn?.(`[open-agent-bridge] ack ${state} for ${messageId} failed: ${String(error?.message ?? error)}`);
+			const body = await call(`/channel/messages/${encodeURIComponent(ack.messageId)}/receipts`);
+			return (body?.receipts ?? []).some((receipt) => receipt.state === ack.state && receipt.actorId === ack.actorId);
+		} catch {
+			return false;
+		}
+	}
+
+	function scheduleAckFlush() {
+		if (stopping || ackTimer || pendingAcks.size === 0) return;
+		ackTimer = setTimeout(() => {
+			ackTimer = null;
+			void flushAcks();
+		}, ackDelay);
+		ackTimer.unref?.();
+		ackDelay = Math.min(ackDelay * 2, 30_000);
+	}
+
+	async function flushAcks() {
+		if (stopping || flushingAcks || pendingAcks.size === 0) return;
+		if (ackTimer) {
+			clearTimeout(ackTimer);
+			ackTimer = null;
+		}
+		flushingAcks = true;
+		try {
+			for (const [key, ack] of [...pendingAcks]) {
+				if (stopping) return;
+				if (await ackAlreadyRecorded(ack)) {
+					if (pendingAcks.get(key) === ack) pendingAcks.delete(key);
+					confirmedAcks.add(key);
+					continue;
+				}
+				try {
+					await call("/channel/acks", {
+						method: "POST",
+						body: JSON.stringify({
+							messageId: ack.messageId,
+							state: ack.state,
+							actorId: ack.actorId,
+							actorType: "client",
+							detail: ack.detail,
+						}),
+					});
+					if (pendingAcks.get(key) === ack) pendingAcks.delete(key);
+					confirmedAcks.add(key);
+					ackDelay = 1_000;
+				} catch (error) {
+					if (stopping) return;
+					ctx.logger?.warn?.(
+						`[open-agent-bridge] ack ${ack.state} for ${ack.messageId} failed (queued): ${String(error?.message ?? error)}`,
+					);
+					scheduleAckFlush();
+					return;
+				}
+			}
+		} finally {
+			flushingAcks = false;
+			if (!stopping && pendingAcks.size > 0 && !ackTimer) void flushAcks();
 		}
 	}
 
@@ -190,44 +376,108 @@ export function apply(ctx) {
 		return freezeMessage(identified);
 	};
 
+	function startReconcile(agent, messageId, nativeMessageId, sessionId) {
+		if (stopping || reconcilers.has(messageId)) return;
+		const abort = new AbortController();
+		reconcilers.set(messageId, abort);
+		reconcileReceipt({
+			agent,
+			messageId: nativeMessageId ?? messageId,
+			onState: (state) => queueAck(messageId, state, "inbox transition observed", sessionId),
+			signal: abort.signal,
+		})
+			.catch((error) => {
+				ctx.logger?.warn?.(
+					`[open-agent-bridge] receipt reconciliation failed for ${messageId}: ${String(error?.message ?? error)}`,
+				);
+			})
+			.finally(() => reconcilers.delete(messageId));
+	}
+
 	async function deliver(frame) {
 		const message = frame.message;
 		const sessionId = String(frame.sessionId ?? message?.toAgentId ?? "");
-		if (!message || !sessionId) return;
+		if (stopping || !message || !sessionId || !message.messageId) return;
+
+		const pending = inflight.get(message.messageId);
+		if (pending) {
+			// A concurrent duplicate frame shares this attempt; the first one ACKs.
+			await pending.catch(() => {});
+			return;
+		}
+		const task = runDelivery(message, sessionId);
+		inflight.set(message.messageId, task);
+		try {
+			await task;
+		} catch (error) {
+			ctx.logger?.warn?.(
+				`[open-agent-bridge] delivery ${message.messageId} failed: ${String(error?.message ?? error)}`,
+			);
+		} finally {
+			if (inflight.get(message.messageId) === task) inflight.delete(message.messageId);
+		}
+	}
+
+	async function runDelivery(message, sessionId) {
+		const messageId = message.messageId;
+		const known = knownAccepted.get(messageId);
+		if (known) {
+			// ACK loss/replay: the native turn already exists for this message.
+			queueAck(
+				messageId,
+				"accepted",
+				`already accepted${known.nativeMessageId ? `, native ${known.nativeMessageId}` : ""}`,
+				sessionId,
+			);
+			startReconcile(known.agent, messageId, known.nativeMessageId, sessionId);
+			return;
+		}
 
 		let agent;
 		try {
-			agent = agents.get(sessionId) ?? (await resumeAgent(sessionId));
+			agent = agents.get(sessionId);
+			if (!agent) {
+				if (!config.autoResumeOffline) {
+					queueAck(messageId, "failed", "target is offline and autoResumeOffline is disabled", sessionId);
+					return;
+				}
+				agent = await resumeAgent(sessionId);
+			}
 		} catch (error) {
-			await sendAck(message.messageId, "failed", `could not resolve session: ${String(error?.message ?? error)}`);
+			queueAck(messageId, "failed", `could not resolve session: ${String(error?.message ?? error)}`, sessionId);
 			return;
 		}
+		if (stopping) return;
 
 		let result;
 		try {
 			result = deliverToAgent(agent, message, { createMessage });
 		} catch (error) {
-			await sendAck(message.messageId, "failed", `native delivery rejected: ${String(error?.message ?? error)}`);
+			queueAck(messageId, "failed", `native delivery rejected: ${String(error?.message ?? error)}`, sessionId);
 			return;
 		}
 
-		await sendAck(
-			message.messageId,
+		if (result.acceptance) {
+			try {
+				await result.acceptance;
+			} catch (error) {
+				queueAck(messageId, "failed", `native delivery rejected: ${String(error?.message ?? error)}`, sessionId);
+				return;
+			}
+			if (stopping) return;
+		}
+
+		const stored = findNativeDelivery(agent, messageId);
+		const nativeMessageId = stored?.id ?? result.nativeMessageId;
+		knownAccepted.set(messageId, { nativeMessageId, agent });
+		const modeDetail = `${result.mode}${result.downgradedFrom ? ` (downgraded from ${result.downgradedFrom}: target not running)` : ""}`;
+		queueAck(
+			messageId,
 			"accepted",
-			`${result.mode}${result.downgradedFrom ? ` (downgraded from ${result.downgradedFrom}: target not running)` : ""}${result.nativeMessageId ? `, native ${result.nativeMessageId}` : ""}`,
+			`${result.alreadyAccepted ? "already accepted" : modeDetail}${nativeMessageId ? `, native ${nativeMessageId}` : ""}`,
 			sessionId,
 		);
-
-		const abort = new AbortController();
-		reconcilers.set(message.messageId, abort);
-		reconcileReceipt({
-			agent,
-			messageId: result.nativeMessageId ?? message.messageId,
-			onState: (state) => sendAck(message.messageId, state, "inbox transition observed", sessionId),
-			signal: abort.signal,
-		})
-			.catch(() => {})
-			.finally(() => reconcilers.delete(message.messageId));
+		startReconcile(agent, messageId, nativeMessageId, sessionId);
 	}
 
 	// ── Catalog + socket ──────────────────────────────────────────────────────
@@ -281,6 +531,7 @@ export function apply(ctx) {
 
 	function connect() {
 		if (stopping) return;
+		if (socket && (socket.readyState === 0 || socket.readyState === 1)) return;
 		const url = new URL(base());
 		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 		url.pathname = "/ws";
@@ -295,7 +546,9 @@ export function apply(ctx) {
 		socket = ws;
 		ws.addEventListener("open", () => {
 			reconnectDelay = 1_000;
+			recoveryDelay = 1_000;
 			void sendHello();
+			void flushAcks();
 		});
 		ws.addEventListener("message", (event) => {
 			let frame;
@@ -306,6 +559,8 @@ export function apply(ctx) {
 			}
 			if (frame.type === "deliver") {
 				void deliver(frame);
+			} else if (frame.type === "welcome") {
+				void flushAcks();
 			} else if (frame.type === "ping") {
 				try {
 					ws.send(JSON.stringify({ type: "pong" }));
@@ -316,6 +571,9 @@ export function apply(ctx) {
 		});
 		ws.addEventListener("close", () => {
 			if (socket === ws) socket = null;
+			// The hub socket may have dropped while its HTTP API is still up
+			// (process/network flap); retry queued receipts immediately.
+			void flushAcks();
 			scheduleReconnect();
 		});
 		ws.addEventListener("error", () => {
@@ -331,14 +589,45 @@ export function apply(ctx) {
 		if (stopping || reconnectTimer) return;
 		reconnectTimer = setTimeout(async () => {
 			reconnectTimer = null;
+			if (stopped()) return;
 			if (await healthy()) {
+				if (stopped()) return;
 				connect();
-			} else {
+			} else if (!stopped()) {
 				scheduleReconnect();
 			}
 		}, reconnectDelay);
 		reconnectTimer.unref?.();
 		reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
+	}
+
+	function scheduleRecovery() {
+		if (stopping || recoveryTimer) return;
+		recoveryTimer = setTimeout(() => {
+			recoveryTimer = null;
+			void recoverConnection();
+		}, recoveryDelay);
+		recoveryTimer.unref?.();
+		recoveryDelay = Math.min(recoveryDelay * 2, 30_000);
+	}
+
+	/** Initial/ongoing hub recovery: a hub that is absent at plugin start (or
+	 *  that later goes away) is retried indefinitely until shutdown. */
+	async function recoverConnection() {
+		if (stopped() || recovering) return;
+		recovering = true;
+		try {
+			await ensureDaemon();
+			if (stopped()) return;
+			if (!socket || socket.readyState > 1) connect();
+			if (socket?.readyState === 1) void flushAcks();
+		} catch (error) {
+			if (stopped()) return;
+			ctx.logger?.warn?.(`[open-agent-bridge] daemon unavailable: ${String(error?.message ?? error)}`);
+			scheduleRecovery();
+		} finally {
+			recovering = false;
+		}
 	}
 
 	// ── Tools ─────────────────────────────────────────────────────────────────
@@ -493,17 +782,31 @@ export function apply(ctx) {
 	ctx.on?.("agent/created", () => scheduleCatalogSync());
 	ctx.on?.("agent/disposed", () => scheduleCatalogSync());
 
-	ensureDaemon()
-		.then(() => connect())
-		.catch((error) => ctx.logger?.warn?.(`[open-agent-bridge] daemon unavailable: ${String(error?.message ?? error)}`));
+	settingsStarted = true;
+	void recoverConnection();
 
-	ctx.effect(
-		() => async () => {
-			stopping = true;
-			clearTimeout(reconnectTimer);
-			clearTimeout(catalogTimer);
+	function stopLifecycle() {
+		if (stopPromise) return stopPromise;
+		stopping = true;
+		shutdownController.abort();
+		clearTimeout(reconnectTimer);
+		clearTimeout(catalogTimer);
+		clearTimeout(recoveryTimer);
+		clearTimeout(ackTimer);
+		reconnectTimer = null;
+		catalogTimer = null;
+		recoveryTimer = null;
+		ackTimer = null;
+		stopPromise = (async () => {
+			// Reap the hub this plugin started before releasing sockets/receipts.
+			// A pending ensureDaemon sees the abort/stopping flag and cannot spawn.
+			await reapOwnedDaemon();
+			pendingAcks.clear();
+			confirmedAcks.clear();
 			for (const abort of reconcilers.values()) abort.abort();
 			reconcilers.clear();
+			inflight.clear();
+			knownAccepted.clear();
 			try {
 				socket?.close();
 			} catch {
@@ -518,6 +821,13 @@ export function apply(ctx) {
 					await (handle?.dispose?.() ?? handle?.agent?.dispose?.());
 				}),
 			);
+		})();
+		return stopPromise;
+	}
+
+	ctx.effect(
+		() => async () => {
+			await stopLifecycle();
 		},
 		"dsh-open-agent-bridge: socket, receipts and resumed sessions",
 	);

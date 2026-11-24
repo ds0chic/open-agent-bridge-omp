@@ -14,6 +14,10 @@ export const ACK_STATES = ["queued", "routed", "accepted", "claimed", "settled",
 
 const RANK = { queued: 0, routed: 1, accepted: 2, claimed: 3, settled: 4, read: 4, failed: 5, discarded: 5 };
 const TERMINAL = new Set(["failed", "discarded"]);
+/** Receipts that describe a native/host outcome. A retried POST after a lost
+ *  response must not duplicate them; transport history (queued/routed) stays
+ *  append-only because each hop is real routing evidence. */
+const NATIVE_RECEIPTS = new Set(["accepted", "claimed", "settled", "read", "failed", "discarded"]);
 
 export function defaultDbPath(env = process.env) {
 	return join(env.DSH_OPEN_AGENT_BRIDGE_DIR ?? join(homedir(), ".dsh-open-agent-bridge"), "bridge.sqlite");
@@ -116,9 +120,27 @@ export function openStore(options = {}) {
 		queuedTargeted: db.prepare(
 			"SELECT * FROM messages WHERE state = 'queued' AND to_agent_id = ? ORDER BY created_at ASC LIMIT ?",
 		),
+		replayable: db.prepare(`
+			SELECT * FROM messages m
+			WHERE (m.state = 'queued' OR (m.state = 'routed' AND m.to_agent_id IS NOT NULL))
+			  AND NOT EXISTS (
+				SELECT 1 FROM acks a
+				WHERE a.message_id = m.id
+				  AND a.state IN ('accepted', 'claimed', 'settled', 'read', 'failed', 'discarded')
+			  )
+			ORDER BY m.created_at ASC
+			LIMIT ?
+		`),
 		insertAck: db.prepare(
 			"INSERT INTO acks (message_id, state, actor_id, actor_type, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
 		),
+		insertNativeAckIfAbsent: db.prepare(`
+			INSERT INTO acks (message_id, state, actor_id, actor_type, detail, at)
+			SELECT ?, ?, ?, ?, ?, ?
+			WHERE NOT EXISTS (
+				SELECT 1 FROM acks WHERE message_id = ? AND state = ? AND actor_id = ? AND actor_type = ?
+			)
+		`),
 		listAcks: db.prepare("SELECT * FROM acks WHERE message_id = ? ORDER BY at ASC, id ASC"),
 		hasAck: db.prepare("SELECT 1 AS found FROM acks WHERE message_id = ? AND state = ? AND actor_id = ? LIMIT 1"),
 		counts: db.prepare("SELECT (SELECT COUNT(*) FROM messages) AS messages, (SELECT COUNT(*) FROM sessions) AS sessions"),
@@ -264,13 +286,37 @@ export function openStore(options = {}) {
 			return stmt.listConversationMessages.all(conversationId).map(parseMessage);
 		},
 
-		/** Append a receipt; the message row advances only forward. */
+		/** Append a receipt; the message row advances only forward. Native/host
+		 *  receipts are idempotent per (message, state, actor): a retried POST
+		 *  after a lost response keeps one semantic row. Transport receipts
+		 *  (queued/routed) remain append-only hop evidence. */
 		addAck({ messageId, state, actorId = "", actorType = "bridge", detail = "" }) {
 			if (!ACK_STATES.includes(state)) throw new Error(`unknown ack state: ${state}`);
 			const message = api.getMessage(messageId);
 			if (!message) throw new Error(`unknown message: ${messageId}`);
 			const at = now();
-			stmt.insertAck.run(messageId, state, actorId, actorType, detail, at);
+			if (NATIVE_RECEIPTS.has(state)) {
+				const result = stmt.insertNativeAckIfAbsent.run(
+					messageId,
+					state,
+					actorId,
+					actorType,
+					detail,
+					at,
+					messageId,
+					state,
+					actorId,
+					actorType,
+				);
+				if (Number(result.changes ?? 0) === 0) {
+					const existing = api
+						.listAcks(messageId)
+						.find((ack) => ack.state === state && ack.actorId === actorId && ack.actorType === actorType);
+					return existing ?? { messageId, state, actorId, actorType, detail, at };
+				}
+			} else {
+				stmt.insertAck.run(messageId, state, actorId, actorType, detail, at);
+			}
 			const current = RANK[message.state] ?? 0;
 			if (TERMINAL.has(state) || RANK[state] > current) {
 				stmt.setMessageState.run(TERMINAL.has(state) ? state : state, messageId);
@@ -292,6 +338,15 @@ export function openStore(options = {}) {
 				? stmt.queuedTargeted.all(toAgentId, limit)
 				: stmt.queuedFor.all(limit);
 			return rows.map(parseMessage);
+		},
+
+		/** Messages still awaiting native acceptance: queued rows plus targeted
+		 *  rows that were routed to a process that disconnected before ACK.
+		 *  accepted/claimed/settled/read/failed/discarded receipts exclude a row,
+		 *  so a host-accepted message is never replayed. Broadcast rows are not
+		 *  replayed after routing (they reached every live session already). */
+		replayable(limit = 100) {
+			return stmt.replayable.all(limit).map(parseMessage);
 		},
 
 		/** Inbox view for one session: unread messages grouped by conversation. */

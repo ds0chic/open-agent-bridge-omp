@@ -1,12 +1,10 @@
-// `oab omp install-extension` — install the open-agent-bridge extension for OMP
-// (oh-my-pi coding agent) and wire the MCP server.
+// `oab omp install-extension` — install the OMP extension and configure its
+// extension-owned MCP connection.
 //
-// Unlike pi, OMP has no extension API to register an MCP server and its MCP
-// client ignores notifications, so setup has two halves:
-//   1. copy the extension (in-process turn delivery) into .omp/extensions/;
-//   2. merge the MCP server entry into .omp/mcp.json (or the agent dir's mcp.json).
-// Both are single files OMP reads directly; there is no build step for the
-// extension and no global install required in `local` mode.
+// OMP's MCP manager is lazy and cannot be controlled through ExtensionAPI.
+// The extension starts the configured MCP child during session_start, so OMP's
+// own copy stays disabled to avoid registering two adapters for one session.
+// The host inbox remains a separate in-process socket.
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,7 +28,7 @@ export function registerOmpCommand(program: Command): void {
   omp
     .command("install-extension")
     .description(
-      "Install the open-agent-bridge extension for OMP and register the MCP server: " +
+      "Install the OMP extension and configure its session-start MCP connection: " +
         "channel messages then arrive as a new turn in the live OMP session",
     )
     .option("--project <path>", "Install into <path>/.omp/extensions/ + <path>/.omp/mcp.json (user agent dir without it)")
@@ -56,12 +54,12 @@ export function registerOmpCommand(program: Command): void {
       copyFileSync(source, extensionPath);
       console.log(chalk.green("✓") + ` OMP extension installed at ${extensionPath}`);
 
-      // 2. MCP server entry — OMP cannot register it from the extension.
+      // 2. Store the command for the extension-owned MCP connection, but prevent OMP's lazy manager from launching a duplicate.
       if (options.mcp === false) {
         console.log(chalk.yellow("⚠") + " Skipped the MCP server entry (--no-mcp); the bridge tools need it.");
       } else {
         const mcpPath = ompMcpConfigPath(projectPath);
-        const entry = buildMcpServerEntry({ projectPath: projectPath ?? process.cwd(), identity: options.identity, mode });
+        const entry = buildMcpServerEntry({ projectPath: projectPath ?? process.cwd(), identity: options.identity, mode, enabled: false });
         const { merged } = writeMcpConfig(mcpPath, entry);
         console.log(
           chalk.green("✓") +

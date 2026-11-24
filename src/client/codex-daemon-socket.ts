@@ -1,17 +1,15 @@
 /**
- * Codex native delivery through the app-server daemon (codex-cli ≥ 0.162).
+ * Codex native delivery through an explicit app-server endpoint.
  *
- * The interactive `codex` TUI no longer runs its own engine: it attaches to a
- * shared app-server daemon listening on a Unix socket (WebSocket over UDS) at
- * `$CODEX_HOME/app-server-control/app-server-control.sock`. The MCP adapter is
- * one of that daemon's MCP servers (one per thread), so it can open the same
- * socket, find its own thread and start a turn there. The message shows up
- * in the user's live TUI as a new turn and Codex answers it in place, calling
- * the `reply` tool like any other MCP tool — the Codex counterpart of the
- * Claude Code inbox socket (verified against codex-cli 0.162.1).
+ * Delivery is addressed by the host-assigned *thread id*: the launch wrapper
+ * (`oab codex start`) knows the thread it created, writes it to a binding file
+ * keyed by the explicit WS endpoint, and the adapter reads that file. There is
+ * no project-directory matching and no creation-time heuristic here — either
+ * the exact thread answers `thread/read`, or delivery fails visibly.
  *
- * A busy thread is not interrupted: we wait for its `thread/status/changed`
- * to `idle` and take the next turn, the same queueing Claude Code applies.
+ * Codex 0.142 / 0.142.5 exposes `codex app-server --listen ws://IP:PORT` and
+ * `codex --remote ws://…`, which works on Windows. The upstream daemon-control
+ * socket assumes Unix (`ws+unix://`) and is deliberately not used.
  */
 
 import { existsSync } from "node:fs";
@@ -24,35 +22,38 @@ interface RpcMessage {
   method?: string;
   params?: Record<string, unknown>;
   result?: Record<string, unknown>;
-  error?: unknown;
+  error?: { message?: string };
 }
 
 interface ThreadSummary {
   id: string;
-  cwd?: string;
   status?: { type?: string };
 }
 
-export interface CodexDaemonOptions {
-  /** Project directory; the target is a loaded thread whose cwd matches it. */
-  cwd: string;
-  socketPath?: string | null;
-  /** How long to wait for a busy thread to go idle before giving up. */
+export interface CodexThreadDeliveryOptions {
+  /** Explicit app-server WebSocket endpoint, e.g. ws://127.0.0.1:4500. */
+  wsUrl: string;
+  /** Host-assigned Codex thread id. Never guessed. */
+  threadId: string;
+  /** How long to wait for a busy thread to become idle. Default 60 s. */
   idleWaitMs?: number;
-  /** How long connecting + finding the thread may take. Default 10 s. */
+  /** How long the app-server gets to answer discovery. Default 10 s. */
   discoveryTimeoutMs?: number;
-  /** When this adapter process started (ms epoch). Default: from process.uptime(). */
-  startedAt?: number;
 }
 
-/** Thread ids are UUIDv7: the first 48 bits are the creation time in ms. */
-function uuidV7Time(id: string): number {
-  return Number.parseInt(id.replace(/-/g, "").slice(0, 12), 16);
+export interface CodexDeliveryResult {
+  ok: boolean;
+  detail: string;
+  /** `accepted` = turn/start response received. `pre_native` = provably not
+   *  submitted (discovery/rejection). `unknown` = submitted but the response
+   *  was lost; the session may have received it. */
+  kind: "accepted" | "pre_native" | "unknown";
 }
 
 /**
- * True when `codex --version` output names a release whose TUI runs on the
- * shared app-server daemon (≥ 0.162), i.e. one this module can deliver into.
+ * True when `codex --version` output names a release whose TUI can attach to a
+ * standalone app-server daemon (≥ 0.162). Kept for diagnostics; exact delivery
+ * through an explicit WS endpoint does not depend on it.
  */
 export function codexSupportsDaemon(versionOutput: string | null | undefined): boolean {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOutput ?? "");
@@ -62,7 +63,8 @@ export function codexSupportsDaemon(versionOutput: string | null | undefined): b
   return major * 1e6 + minor * 1e3 + patch >= 162_000;
 }
 
-/** The daemon's control socket, or null when no Codex daemon is running. */
+/** The daemon-control socket, or null when no Codex daemon is running. Kept
+ *  for diagnostics only — Windows cannot use ws+unix. */
 export function codexDaemonSocketPath(env: NodeJS.ProcessEnv = process.env): string | null {
   const home = env.CODEX_HOME ?? join(homedir(), ".codex");
   const path = join(home, "app-server-control", "app-server-control.sock");
@@ -70,41 +72,48 @@ export function codexDaemonSocketPath(env: NodeJS.ProcessEnv = process.env): str
 }
 
 /**
- * Start a turn with `content` on the live Codex thread for `cwd`. Resolves
- * `true` once the daemon accepted the turn; `false` when there is no daemon,
- * no loaded thread for the project, a newer session owns the project, the
- * thread stayed busy past `idleWaitMs`, or anything failed — so the caller can
- * leave the message pending and retry later. Never throws.
+ * Start a turn with `content` on the exact Codex thread.
+ *
+ * Resolves `ok:false` with a human-readable reason when the endpoint is
+ * unreachable, the thread is not loaded there, the thread stayed busy past
+ * `idleWaitMs`, or `turn/start` was refused. Never throws. The caller must turn
+ * a failure into an explicit delivery failure — not a pending reply.
  */
-export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptions): Promise<boolean> {
-  const socketPath = options.socketPath === undefined ? codexDaemonSocketPath() : options.socketPath;
-  if (!socketPath) return Promise.resolve(false);
-
+export function deliverViaCodexThread(
+  content: string,
+  options: CodexThreadDeliveryOptions,
+): Promise<CodexDeliveryResult> {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws+unix://${socketPath}:/`);
+    const ws = new WebSocket(options.wsUrl);
     const pending = new Map<number, (msg: RpcMessage) => void>();
-    /** Latest status per thread, including changes that land mid-discovery. */
-    const statusOf = new Map<string, string>();
     let nextId = 0;
-    let threadId: string | null = null;
     let started = false;
+    let turnSubmitted = false;
     let settled = false;
+    let discoveryTimer: NodeJS.Timeout | null = null;
 
-    const done = (ok: boolean) => {
+    const done = (ok: boolean, detail: string, kind: CodexDeliveryResult["kind"]) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      clearTimeout(discoveryTimer);
-      ws.close();
-      resolve(ok);
+      if (discoveryTimer) clearTimeout(discoveryTimer);
+      clearTimeout(idleTimer);
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+      resolve({ ok, detail, kind });
     };
-    // ponytail: one flat budget covers connect + waiting for idle; a thread busy
-    // longer than this stays pending for the next registry sync instead of
-    // holding a socket open.
-    const timer = setTimeout(() => done(false), options.idleWaitMs ?? 5 * 60_000);
-    // A daemon that accepts the connection but never answers must not hold the
-    // message for the whole idle budget.
-    const discoveryTimer = setTimeout(() => threadId || done(false), options.discoveryTimeoutMs ?? 10_000);
+
+    const idleTimer = setTimeout(
+      () =>
+        done(
+          false,
+          `Codex thread ${options.threadId} stayed busy past ${options.idleWaitMs ?? 60_000}ms`,
+          turnSubmitted ? "unknown" : "pre_native",
+        ),
+      options.idleWaitMs ?? 60_000,
+    );
 
     const call = (method: string, params: Record<string, unknown>) =>
       new Promise<RpcMessage>((res) => {
@@ -114,10 +123,26 @@ export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptio
       });
 
     const startTurn = async () => {
-      if (started || !threadId) return;
+      if (started || settled) return;
       started = true;
-      const res = await call("turn/start", { threadId, input: [{ type: "text", text: content }] });
-      done(!res.error);
+      turnSubmitted = true;
+      try {
+        const response = await call("turn/start", {
+          threadId: options.threadId,
+          input: [{ type: "text", text: content }],
+        });
+        if (response.error) {
+          done(
+            false,
+            `turn/start on thread ${options.threadId} was rejected: ${response.error.message ?? "unknown error"}`,
+            "pre_native",
+          );
+        } else {
+          done(true, `turn started on Codex thread ${options.threadId}`, "accepted");
+        }
+      } catch (err) {
+        done(false, `turn/start failed: ${err instanceof Error ? err.message : String(err)}`, "unknown");
+      }
     };
 
     ws.on("message", (raw) => {
@@ -132,44 +157,53 @@ export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptio
         pending.delete(msg.id);
         return;
       }
-      const status = msg.params?.status as { type?: string } | undefined;
       const changed = msg.params?.threadId;
-      if (msg.method === "thread/status/changed" && typeof changed === "string" && status?.type) {
-        statusOf.set(changed, status.type);
-        if (changed === threadId && status.type === "idle") void startTurn();
+      const status = (msg.params?.status as { type?: string } | undefined)?.type;
+      if (msg.method === "thread/status/changed" && changed === options.threadId && status === "idle") {
+        void startTurn();
       }
     });
-    ws.on("error", () => done(false));
-    ws.on("close", () => done(false));
+    ws.on("error", (err) =>
+      done(false, `Codex app-server ${options.wsUrl} error: ${err.message}`, turnSubmitted ? "unknown" : "pre_native"),
+    );
+    ws.on("close", () =>
+      done(
+        false,
+        `Codex app-server ${options.wsUrl} closed before the turn/start response`,
+        turnSubmitted ? "unknown" : "pre_native",
+      ),
+    );
     ws.on("open", async () => {
+      discoveryTimer = setTimeout(
+        () => done(false, `Codex app-server ${options.wsUrl} did not answer discovery within ${options.discoveryTimeoutMs ?? 10_000}ms`, "pre_native"),
+        options.discoveryTimeoutMs ?? 10_000,
+      );
       try {
         await call("initialize", { clientInfo: { name: "open-agent-bridge", version: "0.1.0" } });
         ws.send(JSON.stringify({ method: "initialized" }));
-        // thread/read, not thread/list: a thread with no turns yet is not listed.
-        const loaded = ((await call("thread/loaded/list", {})).result?.data as string[]) ?? [];
-        const candidates: ThreadSummary[] = [];
-        for (const id of loaded) {
-          const read = (await call("thread/read", { threadId: id })).result;
-          const thread = (read?.thread ?? read) as ThreadSummary | undefined;
-          if (thread?.cwd === options.cwd) candidates.push({ ...thread, id });
+        // `thread/read` on the exact id: a thread that is not loaded here cannot
+        // receive the message, so the failure is reported instead of guessed.
+        const read = await call("thread/read", { threadId: options.threadId });
+        if (read.error) {
+          done(
+            false,
+            `Codex thread ${options.threadId} is not available on ${options.wsUrl}: ${read.error.message ?? "not found"}`,
+            "pre_native",
+          );
+          return;
         }
-        // The daemon keeps threads loaded after their TUI closes, so the cwd alone
-        // is ambiguous. It starts one MCP adapter per thread right as the thread is
-        // created, so ours is the one born closest to this process.
-        // ponytail: a resumed old thread spawns a fresh adapter but keeps its old
-        // id; that only misroutes when another thread is live in the same project.
-        const startedAt = options.startedAt ?? Date.now() - process.uptime() * 1000;
-        const thread = candidates.sort(
-          (a, b) => Math.abs(uuidV7Time(a.id) - startedAt) - Math.abs(uuidV7Time(b.id) - startedAt),
-        )[0];
-        if (!thread) return done(false);
-        // Adapters of closed TUIs stay alive with the same agentId and would each
-        // answer from their dead thread. Only the newest session delivers.
-        if (candidates.some((c) => uuidV7Time(c.id) > uuidV7Time(thread.id))) return done(false);
-        threadId = thread.id;
-        if ((statusOf.get(thread.id) ?? thread.status?.type) === "idle") await startTurn();
-      } catch {
-        done(false);
+        if (discoveryTimer) {
+          clearTimeout(discoveryTimer);
+          discoveryTimer = null;
+        }
+        const thread = (read.result?.thread ?? read.result) as ThreadSummary | undefined;
+        const status = thread?.status?.type;
+        if (status === "idle") await startTurn();
+        // active → wait for thread/status/changed idle (the idle timer bounds it).
+        // Unknown status → attempt the turn; turn/start decides.
+        else if (status !== "active") await startTurn();
+      } catch (err) {
+        done(false, `Codex discovery failed: ${err instanceof Error ? err.message : String(err)}`, "pre_native");
       }
     });
   });

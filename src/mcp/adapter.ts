@@ -18,10 +18,13 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { Server as HttpServer } from "node:http";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { detectProjectType } from "../agent/project-detector.js";
 import { RegistryClient } from "../client/registry-client.js";
@@ -35,16 +38,60 @@ import { loadPromptTemplate } from "../client/prompt-template.js";
 import {
   claudeInboxSocketAvailable,
   deliverViaClaudeInboxSocket,
+  sameClaudeInboxSocket,
 } from "../client/claude-inbox-socket.js";
-import { codexDaemonSocketPath, deliverViaCodexDaemon } from "../client/codex-daemon-socket.js";
-import { parentHostInboxSocket } from "../client/host-inbox-socket.js";
+import { deliverViaCodexThread } from "../client/codex-daemon-socket.js";
+import {
+  DELIVERY_UNKNOWN,
+  POST_ACCEPT_FAILURE,
+  PRE_NATIVE_FAILURE,
+} from "../client/delivery-status.js";
+import { classifyMessageStatus } from "../client/message-status.js";
+import { deliverViaHostInbox, parentHostInboxSocket } from "../client/host-inbox-socket.js";
+import {
+  EXACT_SESSION_CLIENTS,
+  type ResolvedSessionBinding,
+  type SessionBinding,
+  resolveHostSessionBinding,
+  sameNativeSession,
+} from "../client/native-session.js";
 import { readAgyConversation, sendUserCascadeMessage } from "../client/antigravity-ls-client.js";
 
 /** Clients whose in-process component (plugin / extension) opens a host inbox socket. */
-const HOST_INBOX_CLIENTS = new Set(["opencode", "pi", "omp"]);
+const HOST_INBOX_CLIENTS = new Set(["opencode", "omp"]);
+
+/** Terminal ACK recovery: fast retries, then an in-memory pending queue with
+ *  slow retries and replay on the next WS identify. */
+const ACK_FAST_ATTEMPTS = 30;
+const ACK_FAST_RETRY_MS = 2_000;
+const ACK_SLOW_RETRY_MS = 10_000;
+const REGISTRY_START_RACE_TIMEOUT_MS = 10_000;
+const REGISTRY_START_RACE_RETRY_MS = 200;
+
+interface ChannelAckRequest {
+  conversationId: string;
+  messageId: string;
+  state: "queued" | "delivered_to_bridge" | "displayed_to_client" | "answered" | "failed";
+  actorId: string;
+  actorType: "registry" | "bridge" | "client" | "agent";
+  detail?: string;
+  attemptCount?: number;
+}
+
+interface PendingTerminalAck {
+  ack: ChannelAckRequest;
+  timer: NodeJS.Timeout | null;
+  retrying: boolean;
+}
 import { selectConversationsToClear } from "./clear-scope.js";
 import { RegistryServer } from "../registry/server.js";
-import type { RegistryEntry, AgentMessage, ChannelMessage, AgentRegistration } from "../types/messages.js";
+import type {
+  RegistryEntry,
+  AgentMessage,
+  ChannelMessage,
+  ChannelConversationSnapshot,
+  AgentRegistration,
+} from "../types/messages.js";
 
 export interface McpAdapterOptions {
   registryUrl?: string;
@@ -87,18 +134,20 @@ export interface ClientCapabilitiesSnapshot {
   [key: string]: unknown;
 }
 
-/** Build the stable agentId for a client session. Encodes (clientName,
- *  projectPath, identity) so distinct `--identity` namespaces in the same
- *  project register as separate agents. Omitting identity == "global". Pure. */
+/** Build a stable address from (clientName, identity, nativeSessionId).
+ *  Resuming the same native session keeps its address across directories;
+ *  /new, /clear, fork and switching to another session change it.
+ *  Clients without a native id retain project-scoped addresses. */
 export function buildStableClientAgentId(
   clientName: string,
   projectPath: string,
   identity = "global",
+  nativeSessionId?: string,
 ): string {
-  const digest = createHash("sha1")
-    .update(`${clientName}\n${projectPath}\n${identity}`)
-    .digest("hex")
-    .slice(0, 12);
+  const subject = nativeSessionId
+    ? `${clientName}\n${identity}\n${nativeSessionId}`
+    : `${clientName}\n${projectPath}\n${identity}`;
+  const digest = createHash("sha1").update(subject).digest("hex").slice(0, 12);
   return `client-${clientName}-${digest}`;
 }
 
@@ -109,7 +158,6 @@ export type PeerType =
   | "antigravity-inner"
   | "opencode-code"
   | "opencode-bridge"
-  | "pi-code"
   | "omp-code"
   | "dashboard-ui"
   | "unknown";
@@ -133,7 +181,6 @@ export function getPeerType(entry: RegistryEntry): PeerType {
   if (clientVersion === "app-server-bridge") return "codex-bridge";
   if (clientName.includes("codex")) return "codex-inner";
   if (clientName.includes("antigravity") || clientName === "agy") return "antigravity-inner";
-  if (clientName === "pi") return "pi-code";
   // OMP's MCP client identifies itself as `omp-coding-agent`.
   if (clientName === "omp" || clientName.startsWith("omp-") || clientName.includes("oh-my-pi")) return "omp-code";
   return "unknown";
@@ -155,8 +202,6 @@ export function getPeerTypeLabel(entry: RegistryEntry): string {
       return "Codex inner";
     case "antigravity-inner":
       return "Antigravity inner";
-    case "pi-code":
-      return "pi";
     case "omp-code":
       return "OMP";
     case "dashboard-ui":
@@ -217,16 +262,16 @@ function buildAgentBridgeGuide(topic: AgentBridgeGuideTopic): string {
     overview: [
       "# open-agent-bridge MCP guide",
       "",
-      "Use this MCP server to send channel messages between Claude Code, Codex, OpenCode, pi, OMP, and Antigravity (`agy`) sessions.",
+      "Use this MCP server to send channel messages between Claude Code, Codex, OpenCode, OMP, and Antigravity (`agy`) sessions.",
       "",
       "Tools:",
       "- `agent_bridge_guide(topic?)`: read this usage guide.",
-      "- `list_agents(includeClients=true)`: discover peers. Client rows include labels such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[pi]`, `[OMP]`, `[Antigravity inner]`.",
+      "- `list_agents(includeClients=true)`: discover peers. Client rows include labels such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[OMP]`, `[Antigravity inner]`.",
       "- `message_client_session(...)`: proactively send a message to another client session.",
       "- `channel_inbox(pendingOnly=true)`: inspect inbound pending conversations and get `replyWith` values.",
       "- `reply(...)`: respond to an inbound pending message using `replyWith` verbatim.",
       "",
-      "Every client receives a message as a new turn in its live session: Claude Code (≥ 2.1.224) through its inbox socket, Codex (≥ 0.162) through its app-server daemon, OpenCode 2, pi and OMP through their plugin / extension, and `agy` through its language server once the session is attached. The receiver answers with `reply`. A Codex session started with `oab codex start` also registers a bridge daemon; routing then auto-redirects its inner client to the bridge. OpenCode sessions auto-create channels with all visible peers on startup.",
+      "Every client receives a message as a new turn in its live session: Claude Code (≥ 2.1.224) through its inbox socket, Codex (≥ 0.162) through its app-server daemon, OpenCode 2 and OMP through their plugin / extension, and `agy` through its language server once the session is attached. The receiver answers with `reply`. A Codex session started with `oab codex start` also registers a bridge daemon; routing then auto-redirects its inner client to the bridge. OpenCode sessions auto-create channels with all visible peers on startup.",
     ].join("\n"),
     setup: [
       "# Setup",
@@ -239,9 +284,6 @@ function buildAgentBridgeGuide(topic: AgentBridgeGuideTopic): string {
       "- Install the plugin once: `open-agent-bridge opencode install-plugin` (project) or `--global`. It registers the MCP server itself; no `opencode.json` edit.",
       "- Restart OpenCode. On OpenCode 2 the plugin is `<plugins>/open-agent-bridge/{index.ts,tui.ts}`: the server half queues each message in the session you are working in (or in an `open-agent-bridge` session when none is open), and the terminal half opens that session from the home screen or shows a toast when you are in another one.",
       "",
-      "pi:",
-      "- Install the extension once: `open-agent-bridge pi install-extension` (`--project` for `.pi/extensions/`). It registers the MCP server itself.",
-      "- Restart pi (or `/reload`); messages arrive as a new turn.",
       "",
       "OMP (`omp`):",
       "- Install once: `open-agent-bridge omp install-extension` (`--project` for `.omp/extensions/` plus `.omp/mcp.json`). It copies the extension and writes the MCP server entry, since OMP cannot register an MCP server from an extension.",
@@ -250,7 +292,7 @@ function buildAgentBridgeGuide(topic: AgentBridgeGuideTopic): string {
       "Codex:",
       "- Run `open-agent-bridge init --client codex` once (registers the MCP server in ~/.codex/config.toml), or install the `oab` plugin.",
       "- Start `codex` normally: codex ≥ 0.162 gets messages as a new turn in the live TUI through its app-server daemon.",
-      "- Headless or codex < 0.162: `open-agent-bridge codex start --project <path>` runs a bridge that owns its own Codex thread.",
+      "- Exact thread binding: `open-agent-bridge codex start --project <path>` owns the native Codex thread and publishes its exact id + WS endpoint; a harness can set `AGENT_BRIDGE_CODEX_THREAD_ID` and `AGENT_BRIDGE_CODEX_WS_URL` per MCP entry.",
       "",
       "Antigravity (`agy`):",
       "- Run `open-agent-bridge antigravity install-plugin` once (agy ≥ 1.3: installs the `oab` plugin — MCP server, SessionStart/Stop hooks, skill), then restart `agy`.",
@@ -365,13 +407,24 @@ function formatAgentsSummary(agents: RegistryEntry[]): string {
       `  Project: ${a.projectPath}`,
       `  Client:  ${a.clientInfo?.clientName ?? "unknown"} ${a.clientInfo?.clientVersion ?? ""}`.trimEnd(),
       `  Status:  ${a.healthy ? "healthy" : "unhealthy"}`,
-      "  Use:     message_client_session (routing to the bridge is automatic)",
+      a.session?.id
+        ? `  Session: ${a.session.client}:${a.session.id}${a.session.name ? `  (${a.session.name})` : ""}`
+        : "  Session: (unbound — not addressable; finish the client's launch path)",
+      "  Use:     message_client_session(clientId | sessionId) — exact; no directory routing",
     ].join("\n")),
   ].join("\n");
 }
 
 export class McpAgentBridge {
   private server: McpServer;
+  /** Tool groups already registered on this server instance. */
+  private readonly registeredToolGroups = new Set<string>();
+  private closed = false;
+  private httpListener: HttpServer | null = null;
+  private ppidWatchdogTimer: NodeJS.Timeout | null = null;
+  private readonly signalHandlers: Array<{ signal: NodeJS.Signals; handler: () => void }> = [];
+  private stdioPipeClosed: (() => void) | null = null;
+  private stdioTransport: StdioServerTransport | null = null;
   private registry: RegistryClient;
   private channelTransport: ChannelTransport;
   private channelRuntime: ChannelClientRuntime;
@@ -381,12 +434,29 @@ export class McpAgentBridge {
   private options: Required<McpAdapterOptions>;
   private clientAgentId: string | null = null;
   private clientActivating = false;
-  /** MCP capabilities the connected client declared at initialize. Used to
-   *  decide whether server→client push is possible (sampling/elicitation) for
-   *  non-Claude clients like Antigravity. Empty until oninitialized runs. */
-  private clientCapabilities: ClientCapabilitiesSnapshot = {};
+  /** True once the first registration succeeded. Distinguishes the pre-init
+   *  buffer from a later unbind (which must deregister, not buffer). */
+  private clientActivated = false;
+  private sessionWatchTimer: NodeJS.Timeout | null = null;
+  /** Exact native identity for Claude/Codex/OMP. Null means unbound: the
+   *  session is registered but NOT addressable (fail closed). */
+  private nativeSession: SessionBinding | null = null;
+  private sessionSourcePath: string | null = null;
+  private sessionRebindInFlight = false;
+  /** Ids this adapter used before a rebind. A message addressed to one of them
+   *  is rejected explicitly instead of being retargeted to the new session. */
+  private retiredAgentIds = new Set<string>();
+  /** Registration fields captured at initialize, reused when a session rebinds. */
+  private detectedClientName = "";
+  private detectedClientVersion = "";
+  private detectedProjectName = "";
+  private detectedProjectType = "unknown";
   private embeddedRegistry: RegistryServer | null = null;
   private surfacedInboxMessageIds = new BoundedIdSet(5_000);
+  /** Terminal ACKs whose fast retry budget expired; coalesced by semantic
+   *  identity and replayed after the next WS identify. Process-local only. */
+  private readonly pendingTerminalAcks = new Map<string, PendingTerminalAck>();
+  private readonly ackRetryWaiters = new Set<() => void>();
   /** Tail of the Codex daemon deliveries, which run one at a time (never rejects). */
   private codexDeliveries: Promise<boolean> = Promise.resolve(true);
   private pendingPreInitMessages: ChannelMessage[] = [];
@@ -441,7 +511,7 @@ export class McpAgentBridge {
           "Tools:\n" +
           "  • agent_bridge_guide(topic='all') — usage guide for setup, sending, replies, ACK states, and troubleshooting.\n" +
           "  • list_agents(includeClients=true) — discover peers; client-session rows include a peer-type label " +
-          "such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[pi]`, `[OMP]`, or `[Antigravity inner]`.\n" +
+          "such as `[Claude Code]`, `[Codex inner]`, `[OpenCode]`, `[OMP]`, or `[Antigravity inner]`.\n" +
           "  • message_client_session(clientId | project, message) — message a peer (one thread per pair of agents). " +
           "Routing is automatic; for a Codex session pass any agentId from its pair (it registers two — both work).\n" +
           "  • channel_inbox(pendingOnly=true) — list pending conversations; each entry has a `replyWith` block.\n" +
@@ -455,6 +525,55 @@ export class McpAgentBridge {
     this.setupChannelRuntime();
   }
 
+  /** Connect this MCP server to a transport. The tool surface is registered
+   *  once, so every production path (stdio, SSE) and an embedded test client
+   *  reach the same tools without accessing the private server. */
+  async connect(transport: Transport): Promise<void> {
+    this.registerMetaTools();
+    await this.server.connect(transport);
+  }
+
+  /** Close the MCP server and its transport. Idempotent. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearSyncTimers();
+    this.clearPendingAcks();
+    if (this.ppidWatchdogTimer) {
+      clearInterval(this.ppidWatchdogTimer);
+      this.ppidWatchdogTimer = null;
+    }
+    for (const { signal, handler } of this.signalHandlers.splice(0)) {
+      process.removeListener(signal, handler);
+    }
+    if (this.stdioPipeClosed) {
+      process.stdin.removeListener("end", this.stdioPipeClosed);
+      process.stdin.removeListener("close", this.stdioPipeClosed);
+      this.stdioPipeClosed = null;
+    }
+    if (this.stdioTransport) {
+      this.stdioTransport.onclose = undefined;
+      this.stdioTransport = null;
+    }
+    if (this.httpListener) {
+      const listener = this.httpListener;
+      this.httpListener = null;
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+    try {
+      // Stops heartbeat, reconnect and activation timers, closes the WS, and
+      // clears queued work; a closed bridge must never come back to life.
+      await this.channelRuntime.destroyRuntime();
+    } catch {
+      // Best effort: the runtime may already be destroyed.
+    }
+    try {
+      await this.server.close();
+    } catch {
+      // The transport may already be gone (stdio EOF / host shutdown).
+    }
+  }
+
   async start(transport: "stdio" | "http" = "stdio", httpPort = 6000): Promise<void> {
     // ── 1. Ensure registry is running ─────────────────────────────────────
     await this.ensureInfrastructure();
@@ -464,11 +583,13 @@ export class McpAgentBridge {
     // immediately (instead of lingering until the heartbeat times out), then
     // stop any embedded registry. Guarded so it runs at most once.
     let shuttingDown = false;
-    let ppidWatchdog: NodeJS.Timeout | null = null;
     const shutdown = async () => {
       if (shuttingDown) return;
       shuttingDown = true;
-      if (ppidWatchdog) { clearInterval(ppidWatchdog); ppidWatchdog = null; }
+      if (this.ppidWatchdogTimer) {
+        clearInterval(this.ppidWatchdogTimer);
+        this.ppidWatchdogTimer = null;
+      }
       this.clearSyncTimers();
       // deactivateClient stops the heartbeat AND deregisters from the registry,
       // so the client's row disappears at once instead of lingering until the
@@ -478,10 +599,13 @@ export class McpAgentBridge {
         try { await this.embeddedRegistry.stop(); } catch { /* ignore */ }
         this.embeddedRegistry = null;
       }
+      await this.close();
     };
-    process.once("SIGINT", () => void shutdown().then(() => process.exit(0)));
-    process.once("SIGTERM", () => void shutdown().then(() => process.exit(0)));
-    process.once("SIGHUP", () => void shutdown().then(() => process.exit(0)));
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      const handler = () => void shutdown().then(() => process.exit(0));
+      process.once(signal, handler);
+      this.signalHandlers.push({ signal, handler });
+    }
 
     // ── 1b-ii. Parent-death watchdog ──────────────────────────────────────
     // When the spawning host (claude / agy / an IDE ACP runtime) dies, the OS
@@ -491,14 +615,14 @@ export class McpAgentBridge {
     // only fire when the host closes the pipe cleanly, which a crashed or
     // detached host does not). Poll ppid and self-deregister on reparent.
     const initialPpid = process.ppid;
-    ppidWatchdog = setInterval(() => {
+    this.ppidWatchdogTimer = setInterval(() => {
       const ppid = process.ppid;
       if (ppid !== initialPpid || ppid === 1) {
         console.error(`[MCP] Parent process gone (ppid ${initialPpid} → ${ppid}); deregistering and exiting.`);
         void shutdown().then(() => process.exit(0));
       }
     }, 10_000);
-    ppidWatchdog.unref?.();
+    this.ppidWatchdogTimer.unref?.();
 
     // ── 1c. Connect WS to registry for channel events ─────────────────────
     this.channelRuntime.connect();
@@ -521,9 +645,11 @@ export class McpAgentBridge {
       // a raw stdin EOF as a belt-and-suspenders signal.
       const onPipeClosed = () => void shutdown().then(() => process.exit(0));
       stdioTransport.onclose = onPipeClosed;
+      this.stdioTransport = stdioTransport;
+      this.stdioPipeClosed = onPipeClosed;
       process.stdin.once("end", onPipeClosed);
       process.stdin.once("close", onPipeClosed);
-      await this.server.connect(stdioTransport);
+      await this.connect(stdioTransport);
       console.error("[MCP] open-agent-bridge ready.");
     } else {
       await this.startHttpTransport(httpPort);
@@ -535,22 +661,71 @@ export class McpAgentBridge {
   private setupChannelRuntime(): void {
     this.channelRuntime.on("ws.open", () => {
       console.error("[MCP] WebSocket connected to registry");
-      // Refresh local store on every reconnect so channel_inbox stays accurate
-      void this.syncRegistryToLocalStore();
+      // A restarted registry has neither our row nor our WS mapping. Re-announce
+      // immediately instead of waiting for the next 30s heartbeat.
+      void this.channelRuntime
+        .refreshRegistration()
+        .finally(() => this.syncRegistryToLocalStore());
     });
 
     this.channelRuntime.on("ws.close", () => {
       // nothing to clear — runtime manages its own WS state
     });
 
+    // A slow activation probe heals a client whose fast registration budget
+    // expired; finish the same post-registration work the initial path does.
+    this.channelRuntime.on("activation.recovered", () => {
+      this.clientActivating = false;
+      this.clientActivated = true;
+      console.error("[MCP] Client activation recovered; syncing and draining buffered messages.");
+      void this.syncRegistryToLocalStore().finally(() => this.drainPendingPreInitMessages());
+    });
+
+    // A confirmed identify means the registry can accept acks again; replay
+    // terminal acks that exhausted their fast retry budget.
+    this.channelRuntime.on("ws.identified", () => {
+      this.replayPendingTerminalAcks();
+    });
+
     this.channelRuntime.on("channel.message", (channelMessage) => {
-      if (this.clientAgentId === null && channelMessage.toAgentId) {
+      if (!this.clientActivated && this.clientAgentId === null && channelMessage.toAgentId) {
         if (this.pendingPreInitMessages.length >= 100) {
           const dropped = this.pendingPreInitMessages.shift();
           console.error(`[MCP] Pre-init buffer full, dropping oldest message: ${dropped?.messageId}`);
         }
         this.pendingPreInitMessages.push(channelMessage);
         return;
+      }
+      if (EXACT_SESSION_CLIENTS.has(this.clientProfile.id)) {
+        // Global broadcasts include other sessions and the sibling Codex
+        // bridge. Only an address owned here may refresh or fail delivery.
+        if (
+          channelMessage.toAgentId &&
+          channelMessage.toAgentId !== this.clientAgentId &&
+          !this.retiredAgentIds.has(channelMessage.toAgentId)
+        ) return;
+        // A message addressed to the id this adapter used before a /new,
+        // /clear or resume is rejected at the delivery boundary — never
+        // silently retargeted to whatever session now occupies the directory.
+        if (channelMessage.toAgentId && this.retiredAgentIds.has(channelMessage.toAgentId)) {
+          this.failExactDelivery(
+            channelMessage,
+            `target session ${channelMessage.toAgentId} is offline (native session changed); retarget the live session`,
+          );
+          return;
+        }
+        const changed = this.refreshNativeSession();
+        if (changed) {
+          if (!channelMessage.toAgentId || channelMessage.toAgentId !== this.clientAgentId) {
+            if (channelMessage.toAgentId) {
+              this.failExactDelivery(
+                channelMessage,
+                `native session changed from ${this.clientAgentId}; this message was addressed to the previous session`,
+              );
+            }
+            return;
+          }
+        }
       }
       // Broadcast messages (no toAgentId) are accepted by all profiles even with null selfAgentId
       if (
@@ -582,7 +757,16 @@ export class McpAgentBridge {
   private deliverChannelMessage(channelMessage: ChannelMessage): void {
     // The live WS handler and the registry sync both land here; without this a
     // reconnect replay during an in-flight delivery surfaces the message twice.
-    if (this.surfacedInboxMessageIds.has(channelMessage.messageId)) return;
+    const deliveryKey = this.inboxMessageKey(channelMessage);
+    if (this.surfacedInboxMessageIds.has(deliveryKey)) return;
+
+    // Claude Code / Codex / OMP are addressed by exact native session. Their
+    // delivery path is deliberately separate: no notification fallback, no
+    // pending/replay, and a failure is reported as `failed`.
+    if (this.isExactSessionClient()) {
+      this.deliverExactChannelMessage(channelMessage);
+      return;
+    }
 
     const isPassiveInnerClientMirror =
       (this.clientProfile.id === "codex" || this.clientProfile.id === "antigravity") &&
@@ -593,6 +777,7 @@ export class McpAgentBridge {
       void this.postChannelAck({
         conversationId: channelMessage.conversationId,
         messageId: channelMessage.messageId,
+        attemptCount: channelMessage.attemptCount,
         state: "delivered_to_bridge",
         actorId: this.clientAgentId ?? "mcp-adapter",
         actorType: "bridge",
@@ -617,7 +802,7 @@ export class McpAgentBridge {
       detail: string,
       { notifyOnFailure = true }: { notifyOnFailure?: boolean } = {},
     ) => {
-      this.surfacedInboxMessageIds.add(channelMessage.messageId);
+      this.surfacedInboxMessageIds.add(deliveryKey);
       const prompt = buildInjectionPrompt(channelMessage, {
         replyTool: "reply (open-agent-bridge MCP tool)",
         template: loadPromptTemplate(),
@@ -630,6 +815,7 @@ export class McpAgentBridge {
           void this.postChannelAck({
             conversationId: channelMessage.conversationId,
             messageId: channelMessage.messageId,
+            attemptCount: channelMessage.attemptCount,
             state: "displayed_to_client",
             actorId: this.clientAgentId ?? "mcp-adapter",
             actorType: "bridge",
@@ -639,40 +825,10 @@ export class McpAgentBridge {
       });
     };
 
-    if (this.clientProfile.id === "claude" && claudeInboxSocketAvailable()) {
-      // "Written", not "accepted": Claude Code sends nothing back on that socket,
-      // so a stale token or a refused peer message cannot be told apart from success.
-      injectTurn((prompt) => deliverViaClaudeInboxSocket(prompt), "Message written to the Claude Code inbox socket");
-      return;
-    }
-
-    // Codex native push (codex-cli ≥ 0.162): the TUI runs on a shared app-server
-    // daemon and this adapter is one of its MCP servers, so starting a turn on
-    // the daemon's thread for this project lands in the user's live TUI. A
-    // sibling bridge (`oab codex start`) already owns its messages and any
-    // broadcast, so a passive mirror stays passive.
+    // Claude and Codex are handled by deliverExactChannelMessage above; nothing
+    // here may fall back to a directory/creation-time target.
     const ownedBySiblingBridge =
       isPassiveInnerClientMirror || (!channelMessage.toAgentId && this.siblingBridgeAgentIds.size > 0);
-    if (this.clientProfile.id === "codex" && !ownedBySiblingBridge && codexDaemonSocketPath()) {
-      injectTurn(
-        (prompt) => {
-          // One at a time: two messages waiting on the same busy thread would
-          // both see it go idle and race for the same turn.
-          const delivery = this.codexDeliveries.then(() =>
-            deliverViaCodexDaemon(prompt, { cwd: this.resolvedProjectPath }),
-          );
-          this.codexDeliveries = delivery;
-          return delivery;
-        },
-        "Message injected into the live Codex session via the app-server daemon",
-        // Codex ignores MCP notifications: a fallback push would only ack a message
-        // nobody saw and stop the registry sync from retrying it. Leaving it
-        // pending also covers the adapter of a closed TUI, which defers to the
-        // live session's adapter.
-        { notifyOnFailure: false },
-      );
-      return;
-    }
 
     // Antigravity: the plugin's hooks leave agy's language server and live
     // conversation for this adapter (agy's child), and SendUserCascadeMessage
@@ -690,7 +846,7 @@ export class McpAgentBridge {
       return;
     }
 
-    // OpenCode, pi and OMP can only start a turn from inside their own process
+    // OpenCode and OMP can only start a turn from inside their own process
     // (plugin / extension). That component listens on an inbox socket named
     // after the agent's pid, and this adapter is the agent's child. Same frames
     // as Claude Code; these agents ignore MCP notifications, so a miss stays
@@ -698,11 +854,38 @@ export class McpAgentBridge {
     const hostInbox =
       HOST_INBOX_CLIENTS.has(this.clientProfile.id) && !ownedBySiblingBridge ? parentHostInboxSocket(process.env, this.resolvedProjectPath) : null;
     if (hostInbox) {
-      injectTurn(
-        (prompt) => deliverViaClaudeInboxSocket(prompt, { socketPath: hostInbox, id: channelMessage.messageId }),
-        `Message written to the ${this.clientProfile.id} session inbox socket`,
-        { notifyOnFailure: false },
-      );
+      this.surfacedInboxMessageIds.add(deliveryKey);
+      const prompt = buildInjectionPrompt(channelMessage, {
+        replyTool: "reply (open-agent-bridge MCP tool)",
+        template: loadPromptTemplate(),
+      });
+      // Wait for the in-host component to accept the turn. A write alone proves
+      // nothing: the reviewed sessions answered "displayed" while the prompt
+      // call had failed. A rejected or unconfirmed frame stays pending.
+      void deliverViaHostInbox(prompt, {
+        socketPath: hostInbox,
+        id: channelMessage.messageId,
+        timeoutMs: 5_000,
+      }).then((result) => {
+        if (!result.ok) {
+          this.surfacedInboxMessageIds.delete(deliveryKey);
+          console.error(
+            `[MCP] ${this.clientProfile.id} host session did not accept message ${channelMessage.messageId}: ${result.detail}`,
+          );
+          return;
+        }
+        if (!isPassiveInnerClientMirror) {
+          void this.postChannelAck({
+            conversationId: channelMessage.conversationId,
+            messageId: channelMessage.messageId,
+            attemptCount: channelMessage.attemptCount,
+            state: "displayed_to_client",
+            actorId: this.clientAgentId ?? "mcp-adapter",
+            actorType: "bridge",
+            detail: `Message accepted by the ${this.clientProfile.id} session inbox socket`,
+          });
+        }
+      });
       return;
     }
 
@@ -710,7 +893,300 @@ export class McpAgentBridge {
     // ack here would hide the message from the Stop hook. Leave it pending.
     if (this.clientProfile.id === "antigravity" && !ownedBySiblingBridge) return;
 
+    // OpenCode and OMP read no MCP notifications: without a host socket there is
+    // no way to start a turn, so an ack here would claim a delivery that never
+    // happened. Leave it pending for the registry sync.
+    if (HOST_INBOX_CLIENTS.has(this.clientProfile.id)) return;
+
     this.pushNotificationAndAck(notification, channelMessage, isPassiveInnerClientMirror);
+  }
+
+  private isExactSessionClient(): boolean {
+    return EXACT_SESSION_CLIENTS.has(this.clientProfile.id);
+  }
+
+  private currentHostSessionBinding(): ResolvedSessionBinding | null {
+    return resolveHostSessionBinding(this.clientProfile.id, {
+      env: process.env,
+      hostPid: process.ppid,
+    });
+  }
+
+  /** Resolve the host sidecar on demand and await any rebind. Used by the
+   *  discovery/send surfaces so a /new is visible without an inbound delivery. */
+  private async refreshHostBindingOnDemand(): Promise<void> {
+    if (!this.isExactSessionClient()) return;
+    const next = this.currentHostSessionBinding();
+    const changed = next
+      ? !this.nativeSession || !sameNativeSession(this.nativeSession, next.binding)
+      : Boolean(this.nativeSession);
+    if (changed) await this.rebindNativeSession(next);
+  }
+
+  /**
+   * Compare the host's live session id with the bound one. Returns true when
+   * they differ; the registry rebind is scheduled and the caller MUST NOT
+   * deliver the current message to the old address. This is the delivery-
+   * boundary check that catches /clear, /resume, /new, branch and switch.
+   */
+  private refreshNativeSession(): boolean {
+    if (!this.isExactSessionClient()) return false;
+    if (this.sessionRebindInFlight) return true;
+    const next = this.currentHostSessionBinding();
+    if (!next) {
+      // The host stopped publishing an id: remove the row instead of leaving a
+      // session advertised as online that cannot receive anything.
+      if (this.nativeSession || this.clientAgentId) {
+        void this.rebindNativeSession(null);
+        return true;
+      }
+      return false;
+    }
+    if (!this.nativeSession || !sameNativeSession(this.nativeSession, next.binding)) {
+      void this.rebindNativeSession(next);
+      return true;
+    }
+    // Same session: update human metadata and the advertised socket from the
+    // record without re-registering.
+    this.nativeSession = {
+      ...this.nativeSession,
+      ...(next.binding.name ? { name: next.binding.name } : {}),
+      ...(next.binding.remarks ? { remarks: next.binding.remarks } : {}),
+      ...(next.binding.transport?.endpoint ? { transport: next.binding.transport } : {}),
+    };
+    return false;
+  }
+
+  /** Switch the registration to a new native session id. The old agentId is
+   *  retired (and rejected explicitly) rather than silently redirected. */
+  private async rebindNativeSession(next: ResolvedSessionBinding | null): Promise<void> {
+    if (this.sessionRebindInFlight) return;
+    this.sessionRebindInFlight = true;
+    const previousId = this.clientAgentId;
+    try {
+      this.nativeSession = next?.binding ?? null;
+      this.sessionSourcePath = next?.sourcePath ?? null;
+      if (previousId) {
+        this.retiredAgentIds.add(previousId);
+        if (this.retiredAgentIds.size > 100) {
+          this.retiredAgentIds.delete(this.retiredAgentIds.values().next().value as string);
+        }
+      }
+      if (!this.nativeSession) {
+        // No host id at all: remove the row instead of advertising an
+        // unaddressable session. A later sidecar reappears through the watcher.
+        this.clientAgentId = null;
+        console.error(`[MCP] Native session ${previousId ?? "(none)"} unbound — deregistering the client`);
+        this.clearPendingAcks();
+        await this.channelRuntime.deactivateClient();
+        return;
+      }
+      this.clientAgentId = buildStableClientAgentId(
+        this.detectedClientName,
+        this.resolvedProjectPath,
+        this.options.identity,
+        this.nativeSession.id,
+      );
+      // Resuming a previously retired session makes its address live again.
+      this.retiredAgentIds.delete(this.clientAgentId);
+      console.error(
+        `[MCP] Native session rebind: ${previousId} → ${this.clientAgentId} ` +
+          `(${this.clientProfile.id}:${this.nativeSession.id})`,
+      );
+      this.clearPendingAcks();
+      await this.channelRuntime.deactivateClient();
+      await this.channelRuntime.activateClient(this.buildClientRegistration());
+      await this.syncRegistryToLocalStore();
+    } catch (err) {
+      console.error("[MCP] Native session rebind failed:", err instanceof Error ? err.message : err);
+    } finally {
+      this.sessionRebindInFlight = false;
+    }
+  }
+
+  /** Dedup key: a manual resend (attemptCount > 1) is a new attempt. */
+  private inboxMessageKey(channelMessage: ChannelMessage): string {
+    return this.isExactSessionClient()
+      ? `${channelMessage.messageId}:${channelMessage.attemptCount ?? 1}`
+      : channelMessage.messageId;
+  }
+
+  /** Report an exact-session delivery failure. The message is never stored for
+   *  replay: the sender sees `failed` and must retarget the live session. */
+  private failExactDelivery(channelMessage: ChannelMessage, reason: string): void {
+    const key = this.inboxMessageKey(channelMessage);
+    if (this.surfacedInboxMessageIds.has(key)) return;
+    this.surfacedInboxMessageIds.add(key);
+    void this.postChannelAck({
+      conversationId: channelMessage.conversationId,
+      messageId: channelMessage.messageId,
+      attemptCount: channelMessage.attemptCount,
+      state: "failed",
+      actorId: this.clientAgentId ?? "mcp-adapter",
+      actorType: "bridge",
+      detail: `${PRE_NATIVE_FAILURE} ${reason}`,
+    });
+  }
+
+  private deliverExactChannelMessage(channelMessage: ChannelMessage): void {
+    // The sibling bridge owns injection and acknowledgements. This inner MCP
+    // adapter only observes its messages, including during pre-init drain.
+    if (
+      this.clientProfile.id === "codex" &&
+      channelMessage.toAgentId &&
+      this.siblingBridgeAgentIds.has(channelMessage.toAgentId)
+    ) return;
+    if (this.refreshNativeSession()) {
+      // An in-flight rebind already published the current id; a message
+      // addressed to it is deliverable. Only retired/not-current ids fail.
+      if (!channelMessage.toAgentId || channelMessage.toAgentId !== this.clientAgentId) {
+        this.failExactDelivery(
+          channelMessage,
+          `native session changed; this message was addressed to ${channelMessage.toAgentId ?? "the previous session"}`,
+        );
+        return;
+      }
+    }
+    // Direct guard for callers that bypass the live-event handler (pre-init
+    // drain, any future replay): only the CURRENT exact address is deliverable.
+    if (channelMessage.toAgentId && this.retiredAgentIds.has(channelMessage.toAgentId)) {
+      this.failExactDelivery(
+        channelMessage,
+        `target session ${channelMessage.toAgentId} is offline (native session changed)`,
+      );
+      return;
+    }
+    if (channelMessage.toAgentId && channelMessage.toAgentId !== this.clientAgentId) {
+      this.failExactDelivery(
+        channelMessage,
+        `target session ${channelMessage.toAgentId} is not this live session (${this.clientAgentId})`,
+      );
+      return;
+    }
+    const binding = this.nativeSession;
+    if (!binding) {
+      this.failExactDelivery(
+        channelMessage,
+        `${this.clientProfile.id} has no bound native session id; delivery was not attempted and the message was not queued`,
+      );
+      return;
+    }
+    const notification = this.clientProfile.mapChannelMessage(channelMessage);
+    if (!notification) return;
+
+    void this.postChannelAck({
+      conversationId: channelMessage.conversationId,
+      messageId: channelMessage.messageId,
+      attemptCount: channelMessage.attemptCount,
+      state: "delivered_to_bridge",
+      actorId: this.clientAgentId ?? "mcp-adapter",
+      actorType: "bridge",
+      detail: "Message received by MCP bridge",
+    });
+
+    const prompt = buildInjectionPrompt(channelMessage, {
+      replyTool: "reply (open-agent-bridge MCP tool)",
+      template: loadPromptTemplate(),
+    });
+    const exactKey = this.inboxMessageKey(channelMessage);
+    this.surfacedInboxMessageIds.add(exactKey);
+
+    type DeliverKind = "accepted" | "pre_native" | "unknown";
+    const deliver = async (): Promise<{ ok: boolean; detail: string; kind: DeliverKind }> => {
+      if (binding.client === "claude") {
+        if (!claudeInboxSocketAvailable()) {
+          return {
+            ok: false,
+            kind: "pre_native",
+            detail: "Claude Code inbox socket is not available for this process (CC < 2.1.224 or cross-session messaging off)",
+          };
+        }
+        // The native record names this session's own inbox socket. When both
+        // sides advertise one, a mismatch means the inherited socket belongs to
+        // a different session (stale env after a restart); writing there would
+        // inject the turn into the wrong conversation.
+        const advertised = binding.transport?.kind === "socket" ? binding.transport.endpoint : undefined;
+        const inherited = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
+        if (advertised && inherited && !sameClaudeInboxSocket(advertised, inherited)) {
+          return {
+            ok: false,
+            kind: "pre_native",
+            detail: `Claude inbox socket ${inherited} does not belong to native session ${binding.id} (record advertises ${advertised})`,
+          };
+        }
+        const ok = await deliverViaClaudeInboxSocket(prompt);
+        return {
+          ok,
+          kind: ok ? "accepted" : "pre_native",
+          detail: ok ? "written to the live Claude Code session" : "Claude Code refused or closed its inbox socket",
+        };
+      }
+      if (binding.client === "omp") {
+        const socketPath = parentHostInboxSocket(process.env, this.resolvedProjectPath);
+        if (!socketPath)
+          return { ok: false, kind: "pre_native", detail: "no live OMP host inbox socket for this process" };
+        return deliverViaHostInbox(prompt, {
+          socketPath,
+          id: channelMessage.messageId,
+          sessionId: binding.id,
+          timeoutMs: 5_000,
+        });
+      }
+      // Codex: exact thread id over the explicit app-server WS endpoint.
+      if (binding.transport?.kind !== "ws" || !binding.transport.endpoint) {
+        return {
+          ok: false,
+          kind: "pre_native",
+          detail:
+            `Codex thread ${binding.id} has no usable WS transport bound; ` +
+            "launch with `oab codex start` or attach an explicit endpoint",
+        };
+      }
+      return deliverViaCodexThread(prompt, {
+        wsUrl: binding.transport.endpoint,
+        threadId: binding.id,
+      });
+    };
+
+    const run = async () => {
+      let result: { ok: boolean; detail: string; kind: DeliverKind };
+      if (binding.client === "codex") {
+        const chained = this.codexDeliveries.then(deliver, deliver);
+        this.codexDeliveries = chained.then((r) => r.ok, () => false);
+        result = await chained;
+      } else {
+        result = await deliver();
+      }
+      if (result.ok) {
+        void this.postChannelAck({
+          conversationId: channelMessage.conversationId,
+          messageId: channelMessage.messageId,
+          attemptCount: channelMessage.attemptCount,
+          state: "displayed_to_client",
+          actorId: this.clientAgentId ?? "mcp-adapter",
+          actorType: "bridge",
+          detail: result.detail,
+        });
+        return;
+      }
+      this.surfacedInboxMessageIds.delete(exactKey);
+      void this.postChannelAck({
+        conversationId: channelMessage.conversationId,
+        messageId: channelMessage.messageId,
+        attemptCount: channelMessage.attemptCount,
+        state: "failed",
+        actorId: this.clientAgentId ?? "mcp-adapter",
+        actorType: "bridge",
+        detail:
+          (result.kind === "pre_native"
+            ? PRE_NATIVE_FAILURE
+            : result.kind === "unknown"
+              ? DELIVERY_UNKNOWN
+              : POST_ACCEPT_FAILURE) +
+          ` ${result.detail}. Message NOT queued for replay; retarget the live session.`,
+      });
+    };
+    void run();
   }
 
   /** Push a channel message as a log-style MCP notification and, on success,
@@ -726,11 +1202,12 @@ export class McpAgentBridge {
         // Mark surfaced ONLY after the push succeeded — otherwise a permanent push
         // failure would silently swallow the message (sync would skip it as "surfaced"
         // and the client would never see it).
-        this.surfacedInboxMessageIds.add(channelMessage.messageId);
+        this.surfacedInboxMessageIds.add(this.inboxMessageKey(channelMessage));
         if (!isPassiveInnerClientMirror) {
           void this.postChannelAck({
             conversationId: channelMessage.conversationId,
             messageId: channelMessage.messageId,
+            attemptCount: channelMessage.attemptCount,
             state: "displayed_to_client",
             actorId: this.clientAgentId ?? "mcp-adapter",
             actorType: "bridge",
@@ -795,6 +1272,10 @@ export class McpAgentBridge {
   }
 
   private clearSyncTimers(): void {
+    if (this.sessionWatchTimer) {
+      clearInterval(this.sessionWatchTimer);
+      this.sessionWatchTimer = null;
+    }
     if (this.periodicSyncTimer) {
       clearInterval(this.periodicSyncTimer);
       this.periodicSyncTimer = null;
@@ -833,10 +1314,18 @@ export class McpAgentBridge {
       const next = new Set<string>();
       for (const e of all) {
         if (e.entryType !== "client") continue;
-        if (e.projectPath !== projectPath) continue;
         if (e.agentId === this.clientAgentId) continue; // exclude self
         const cv = e.clientInfo?.clientVersion ?? "";
-        if (cv === "app-server-bridge" || cv === "acp-bridge" || cv === "opencode-plugin-bridge") {
+        const isBridge = cv === "app-server-bridge" || cv === "acp-bridge" || cv === "opencode-plugin-bridge";
+        if (!isBridge) continue;
+        if (this.nativeSession) {
+          // Exact pairing: the bridge and the inner client of ONE Codex session
+          // share the native thread id. A bridge in the same directory that
+          // belongs to another session is not this session's sibling.
+          if (e.session?.client === this.nativeSession.client && e.session?.id === this.nativeSession.id) {
+            next.add(e.agentId);
+          }
+        } else if (e.projectPath === projectPath) {
           next.add(e.agentId);
         }
       }
@@ -856,6 +1345,8 @@ export class McpAgentBridge {
    *  for it in a terminal state (`displayed_to_client`, `answered`, `failed`). Without
    *  this check, restarting the client would re-surface every prior message because
    *  `surfacedInboxMessageIds` is in-memory and lost across process restarts. */
+  private lastSyncedConversationCount: number | null = null;
+
   private async syncRegistryToLocalStore(): Promise<void> {
     if (this.syncInFlight) return;
     this.syncInFlight = true;
@@ -905,8 +1396,15 @@ export class McpAgentBridge {
           unsurfacedMessages.push(msg);
         }
       }
-      console.error(`[MCP] Synced ${entries.length} conversation(s) from registry to local store`);
-      if (this.clientAgentId && this.clientProfile.deliveryMode === "push") {
+      // Tool calls sync on every invocation; log only when the count changes.
+      if (entries.length !== this.lastSyncedConversationCount) {
+        this.lastSyncedConversationCount = entries.length;
+        console.error(`[MCP] Synced ${entries.length} conversation(s) from registry to local store`);
+      }
+      // Exact-bound sessions have no mailbox: a message that missed the live
+      // delivery window is not replayed. The registry keeps it visible for
+      // channel_inbox, and senders get `failed` instead of a false ack.
+      if (this.clientAgentId && this.clientProfile.deliveryMode === "push" && !this.isExactSessionClient()) {
         for (const msg of unsurfacedMessages) {
           this.deliverChannelMessage(msg);
         }
@@ -921,26 +1419,167 @@ export class McpAgentBridge {
     }
   }
 
-  private async postChannelAck(ack: {
-    conversationId: string;
-    messageId: string;
-    state: "queued" | "delivered_to_bridge" | "displayed_to_client" | "answered" | "failed";
-    actorId: string;
-    actorType: "registry" | "bridge" | "client" | "agent";
-    detail?: string;
-  }): Promise<void> {
-    try {
-      await this.channelRuntime.acknowledgeMessage({
-        conversationId: ack.conversationId,
-        messageId: ack.messageId,
-        state: ack.state,
-        actorId: ack.actorId,
-        actorType: ack.actorType,
-        detail: ack.detail,
-      });
-    } catch (err: unknown) {
-      console.error("[MCP] channel ack failed:", err instanceof Error ? err.message : err);
+  /** Endpoints whose conversations belong in this session's inbox: self plus
+   *  the exact same-native-session bridge (never a same-directory peer). */
+  private isConversationInInboxScope(snapshot: { messages: ChannelMessage[] }): boolean {
+    const identity = this.options.identity ?? "global";
+    const endpoints = new Set<string>();
+    if (this.clientAgentId) endpoints.add(this.clientAgentId);
+    if (this.nativeSession) {
+      for (const id of this.siblingBridgeAgentIds) endpoints.add(id);
     }
+    return snapshot.messages.some(
+      (message) =>
+        (message.identity ?? "global") === identity &&
+        (endpoints.has(message.fromAgentId) ||
+          (message.toAgentId !== undefined && endpoints.has(message.toAgentId))),
+    );
+  }
+
+  private async postChannelAck(ack: ChannelAckRequest): Promise<void> {
+    if (this.closed) return;
+    // A lost terminal ack leaves the message `unknown` and non-resendable.
+    // Fast retries cover a short outage; after that the ack is kept in memory
+    // and retried slowly / replayed when the WS identifies again. Intermediate
+    // acks still keep one try.
+    const terminal =
+      ack.state === "answered" || ack.state === "displayed_to_client" || ack.state === "failed";
+    const key = terminal ? this.terminalAckKey(ack) : null;
+    for (let attempt = 1; ; attempt++) {
+      if (this.closed) return;
+      try {
+        await this.deliverAck(ack);
+        if (key) this.pendingTerminalAcks.delete(key);
+        return;
+      } catch (err: unknown) {
+        if (this.closed) return;
+        if (!terminal) {
+          console.error("[MCP] channel ack failed:", err instanceof Error ? err.message : err);
+          return;
+        }
+        if (attempt >= ACK_FAST_ATTEMPTS) {
+          console.error(
+            `[MCP] channel ack failed after ${attempt} fast attempts; queued for slow retry/re-identify:`,
+            err instanceof Error ? err.message : err,
+          );
+          this.enqueueTerminalAck(key as string, ack);
+          return;
+        }
+        await this.waitForAckRetry(ACK_FAST_RETRY_MS);
+      }
+    }
+  }
+
+  private async deliverAck(ack: ChannelAckRequest): Promise<void> {
+    await this.channelRuntime.acknowledgeMessage({
+      conversationId: ack.conversationId,
+      messageId: ack.messageId,
+      state: ack.state,
+      attemptCount: ack.attemptCount,
+      actorId: ack.actorId,
+      actorType: ack.actorType,
+      detail: ack.detail,
+    });
+  }
+
+  /** Semantic ACK identity: a repeated terminal ack for the same message,
+   *  state, attempt and actor coalesces instead of starting another retry. */
+  private terminalAckKey(ack: ChannelAckRequest): string {
+    return [ack.messageId, ack.state, ack.attemptCount ?? 1, ack.actorId, ack.actorType, ack.conversationId].join("|");
+  }
+
+  private enqueueTerminalAck(key: string, ack: ChannelAckRequest): void {
+    const existing = this.pendingTerminalAcks.get(key);
+    if (existing) {
+      existing.ack = ack;
+      return;
+    }
+    const entry: PendingTerminalAck = { ack, timer: null, retrying: false };
+    this.pendingTerminalAcks.set(key, entry);
+    this.scheduleTerminalAckRetry(key, entry);
+  }
+
+  private scheduleTerminalAckRetry(key: string, entry: PendingTerminalAck): void {
+    if (this.closed || this.pendingTerminalAcks.get(key) !== entry) return;
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      void this.retryTerminalAck(key, entry);
+    }, ACK_SLOW_RETRY_MS);
+    entry.timer.unref?.();
+  }
+
+  /** An ack authored by a session that has since been retired is never replayed
+   *  under the new address; the registry re-surfaces the message instead. With
+   *  no bound session (pre-init/unit boundary) there is nothing to invalidate. */
+  private isCurrentAckActor(ack: ChannelAckRequest): boolean {
+    if (this.clientAgentId === null) return true;
+    return ack.actorId === this.clientAgentId || ack.actorId === "mcp-adapter";
+  }
+
+  private async retryTerminalAck(key: string, entry: PendingTerminalAck): Promise<void> {
+    if (this.closed || this.pendingTerminalAcks.get(key) !== entry) return;
+    if (!this.isCurrentAckActor(entry.ack)) {
+      this.pendingTerminalAcks.delete(key);
+      return;
+    }
+    if (entry.retrying) return;
+    entry.retrying = true;
+    try {
+      await this.deliverAck(entry.ack);
+      if (this.pendingTerminalAcks.get(key) === entry) this.pendingTerminalAcks.delete(key);
+    } catch {
+      if (this.pendingTerminalAcks.get(key) === entry) this.scheduleTerminalAckRetry(key, entry);
+    } finally {
+      entry.retrying = false;
+    }
+  }
+
+  /** WS re-identify is the strongest signal that the registry can accept our
+   *  acks again; replay every queued terminal ack exactly as first written. */
+  private replayPendingTerminalAcks(): void {
+    if (this.closed) return;
+    for (const [key, entry] of [...this.pendingTerminalAcks]) {
+      if (!this.isCurrentAckActor(entry.ack)) {
+        this.pendingTerminalAcks.delete(key);
+        continue;
+      }
+      if (entry.retrying) continue;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      entry.retrying = true;
+      void this.deliverAck(entry.ack)
+        .then(() => {
+          if (this.pendingTerminalAcks.get(key) === entry) this.pendingTerminalAcks.delete(key);
+        })
+        .catch(() => {
+          if (this.pendingTerminalAcks.get(key) === entry) this.scheduleTerminalAckRetry(key, entry);
+        })
+        .finally(() => {
+          entry.retrying = false;
+        });
+    }
+  }
+
+  private waitForAckRetry(ms: number): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const wake = () => {
+      clearTimeout(timer);
+      this.ackRetryWaiters.delete(wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, ms);
+    this.ackRetryWaiters.add(wake);
+    return promise;
+  }
+
+  private clearPendingAcks(): void {
+    for (const entry of this.pendingTerminalAcks.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.pendingTerminalAcks.clear();
+    for (const wake of [...this.ackRetryWaiters]) wake();
   }
 
   // ── Infrastructure bootstrap ───────────────────────────────────────────────
@@ -954,10 +1593,23 @@ export class McpAgentBridge {
         return;
       }
 
-      // Auto-start embedded registry
-      console.error("[MCP] No registry found — starting embedded registry on :4999");
-      this.embeddedRegistry = new RegistryServer();
-      await this.embeddedRegistry.start();
+      // Clients often start together, so several adapters can see no registry
+      // at once. The losers of the bind join the winner instead of exiting.
+      const deadline = Date.now() + REGISTRY_START_RACE_TIMEOUT_MS;
+      for (;;) {
+        console.error("[MCP] No registry found — starting embedded registry on :4999");
+        const candidate = new RegistryServer();
+        try {
+          await candidate.start();
+          this.embeddedRegistry = candidate;
+          return;
+        } catch (err) {
+          try { await candidate.stop(); } catch { /* the bind error is the one to report */ }
+          if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE" || Date.now() >= deadline) throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, REGISTRY_START_RACE_RETRY_MS));
+        if (await this.registry.isAvailable()) return;
+      }
     }
   }
 
@@ -983,7 +1635,21 @@ export class McpAgentBridge {
 
         const clientName: string = clientVersion.name;
         const version: string = clientVersion.version ?? "unknown";
-        this.clientProfile = this.profileResolver.resolve({ clientName });
+        let profile: ClientBehaviorProfile;
+        try {
+          profile = this.profileResolver.resolve({ clientName });
+        } catch (err) {
+          // MCP initialize already completed when oninitialized runs, so the
+          // handshake cannot be rejected. Fail closed instead of registering an
+          // unknown client with a fabricated Codex profile.
+          console.error(
+            `[MCP] Unsupported MCP client "${clientName}" v${version}: ` +
+              `${err instanceof Error ? err.message : String(err)} This session will not be registered.`,
+          );
+          this.clientActivating = false;
+          return;
+        }
+        this.clientProfile = profile;
         if (this.clientProfile.id === "claude" && !claudeInboxSocketAvailable()) {
           console.error(
             "[MCP] No Claude Code inbox socket (CC < 2.1.224 or cross-session messaging off): " +
@@ -998,7 +1664,6 @@ export class McpAgentBridge {
         // push/auto-delegation vectors). Best-effort; never blocks activation.
         try {
           const caps = innerServer.getClientCapabilities?.() ?? {};
-          this.clientCapabilities = caps as ClientCapabilitiesSnapshot;
           const summary = {
             clientName,
             version,
@@ -1030,7 +1695,10 @@ export class McpAgentBridge {
             if (rootsResult.roots?.length > 0) {
               const firstRoot = rootsResult.roots[0];
               if (firstRoot.uri.startsWith("file://")) {
-                realProjectPath = decodeURIComponent(new URL(firstRoot.uri).pathname);
+                // fileURLToPath (not URL.pathname): on Windows it yields
+                // C:\Users\… instead of /C:/Users/…, so the registered path
+                // matches the host's cwd and the native session sidecar.
+                realProjectPath = fileURLToPath(firstRoot.uri);
                 realProjectName = firstRoot.name || basename(realProjectPath);
               }
             }
@@ -1039,11 +1707,6 @@ export class McpAgentBridge {
           }
         }
 
-        this.clientAgentId = this.buildStableClientAgentId(
-          clientName,
-          realProjectPath,
-          this.options.identity,
-        );
         // Persist the resolved project path so downstream lookups (sibling
         // bridge ids, etc.) match what the client actually identified itself
         // with via the MCP roots protocol, not the cwd-derived constructor
@@ -1051,7 +1714,35 @@ export class McpAgentBridge {
         // constructor argument immutable avoids side-effects in callers that
         // may have captured the original options object.
         this.resolvedProjectPath = realProjectPath;
+        this.detectedClientName = clientName;
+        this.detectedClientVersion = version;
+        this.detectedProjectName = realProjectName;
 
+
+        // Exact native-session binding. Claude/Codex/OMP are addressed by the
+        // host-assigned id, never by directory. No id → register unaddressable
+        // (fail closed) rather than fall back to a same-directory peer.
+        const exactSessionClient = EXACT_SESSION_CLIENTS.has(this.clientProfile.id);
+        if (exactSessionClient) {
+          const resolved = resolveHostSessionBinding(this.clientProfile.id, {
+            env: process.env,
+            hostPid: process.ppid,
+          });
+          if (resolved?.projectPath) {
+            realProjectPath = resolved.projectPath;
+            realProjectName = basename(realProjectPath);
+            this.resolvedProjectPath = realProjectPath;
+            this.detectedProjectName = realProjectName;
+          }
+          this.nativeSession = resolved?.binding ?? null;
+          this.sessionSourcePath = resolved?.sourcePath ?? null;
+          if (!this.nativeSession) {
+            console.error(
+              `[MCP] No exact ${this.clientProfile.id} native session id in host context; ` +
+                "this session registers but is NOT addressable until it is bound.",
+            );
+          }
+        }
         // Detect the real project type (node/python/etc.) instead of
         // registering every client session as "unknown".
         let projectType = "unknown";
@@ -1060,37 +1751,33 @@ export class McpAgentBridge {
         } catch {
           // Unreadable project dir — keep "unknown".
         }
+        this.detectedProjectType = projectType;
 
-        const registration = {
-          agentId: this.clientAgentId,
-          name: realProjectName,
-          url: "",
-          wsUrl: "",
-          port: 0,
-          projectPath: realProjectPath,
-          projectName: realProjectName,
-          projectType,
-          card: {
-            name: realProjectName,
-            description: `AI client: ${clientName} v${version} — ${realProjectName}`,
-            url: "",
-            version,
-            protocolVersion: "0.3.0",
-            capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
-            defaultInputModes: ["text"],
-            defaultOutputModes: ["text"],
-            skills: [],
-          },
-          registeredAt: Date.now(),
-          entryType: "client" as const,
-          identity: this.options.identity,
-          clientInfo: { clientName, clientVersion: version },
-        };
+        const sessionSalt = exactSessionClient
+          ? (this.nativeSession?.id ?? `unbound:${process.pid}`)
+          : undefined;
+        this.clientAgentId = this.buildStableClientAgentId(
+          clientName,
+          realProjectPath,
+          this.options.identity,
+          sessionSalt,
+        );
+        const registration = this.buildClientRegistration();
 
         await this.channelRuntime.activateClient(registration);
+        this.clientActivated = true;
         await this.syncRegistryToLocalStore();
         this.drainPendingPreInitMessages();
         console.error(`[MCP] Registered client: ${realProjectName} (${clientName} v${version})`);
+
+        // Watch native identity independently of the project resolved at startup:
+        // OMP can publish its binding after MCP initialization or switch sessions.
+        if (exactSessionClient && !this.sessionWatchTimer) {
+          this.sessionWatchTimer = setInterval(() => {
+            if (!this.sessionRebindInFlight) this.refreshNativeSession();
+          }, 2_000);
+          this.sessionWatchTimer.unref?.();
+        }
 
         if (this.clientProfile.id === "opencode") {
           await this.autoCreateChannels(registration);
@@ -1098,6 +1785,7 @@ export class McpAgentBridge {
 
         const cleanup = async () => {
           this.clearSyncTimers();
+          this.clearPendingAcks();
           this.surfacedInboxMessageIds.clear();
           await this.channelRuntime.deactivateClient();
           this.clientAgentId = null;
@@ -1121,8 +1809,46 @@ export class McpAgentBridge {
     clientName: string,
     projectPath: string,
     identity?: string,
+    nativeSessionId?: string,
   ): string {
-    return buildStableClientAgentId(clientName, projectPath, identity);
+    return buildStableClientAgentId(clientName, projectPath, identity, nativeSessionId);
+  }
+
+  /** Registration payload rebuilt from the identity captured at initialize.
+   *  Reused verbatim when a session rebinds to a new native id. */
+  private buildClientRegistration(): AgentRegistration {
+    const agentId = this.clientAgentId;
+    if (!agentId) throw new Error("Cannot build a registration before the client identifies itself");
+    return {
+      agentId,
+      name: this.detectedProjectName,
+      url: "",
+      wsUrl: "",
+      port: 0,
+      projectPath: this.resolvedProjectPath,
+      projectName: this.detectedProjectName,
+      projectType: this.detectedProjectType,
+      card: {
+        name: this.detectedProjectName,
+        description: `AI client: ${this.detectedClientName} v${this.detectedClientVersion} — ${this.detectedProjectName}`,
+        url: "",
+        version: this.detectedClientVersion,
+        protocolVersion: "0.3.0",
+        capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+        defaultInputModes: ["text"],
+        defaultOutputModes: ["text"],
+        skills: [],
+      },
+      registeredAt: Date.now(),
+      entryType: "client",
+      identity: this.options.identity,
+      clientInfo: { clientName: this.detectedClientName, clientVersion: this.detectedClientVersion },
+      ...(this.nativeSession
+        ? { session: this.nativeSession }
+        : EXACT_SESSION_CLIENTS.has(this.clientProfile.id)
+          ? { sessionStatus: "unbound" as const }
+          : {}),
+    };
   }
 
   private async autoCreateChannels(registration: AgentRegistration): Promise<void> {
@@ -1185,15 +1911,26 @@ export class McpAgentBridge {
 
   // ── Meta-tools ─────────────────────────────────────────────────────────────
 
+  /** Marks a tool group before registering it, so connect() and callers that
+   *  register selected groups cannot add the same tool name twice. */
+  private markToolGroup(name: string): boolean {
+    if (this.registeredToolGroups.has(name)) return false;
+    this.registeredToolGroups.add(name);
+    return true;
+  }
+
   private registerMetaTools(): void {
     this.registerGuideTools();
+    this.registerSessionTools();
     this.registerDiscoveryTools();
     this.registerConversationManagementTools();
     this.registerChannelMessagingTools();
+    this.registerRecoveryTools();
   }
 
   /** agent_bridge_guide */
   private registerGuideTools(): void {
+    if (!this.markToolGroup("guide")) return;
     this.server.registerTool(
       "agent_bridge_guide",
       {
@@ -1213,25 +1950,121 @@ export class McpAgentBridge {
     );
   }
 
+  /** session_info — exact native identity of THIS session. */
+  private registerSessionTools(): void {
+    if (!this.markToolGroup("session")) return;
+    this.server.registerTool(
+      "session_info",
+      {
+        description:
+          "Show this session's exact native binding: client, native session id, name, remarks and delivery transport. " +
+          "Pass name and/or remarks to set them; they are persisted against the native session identity, so resuming the " +
+          "same session restores them while a new/forked/cleared session starts fresh. Never stores transport credentials.",
+        inputSchema: {
+          name: z.string().optional().describe("Human-readable session name to persist"),
+          remarks: z.string().optional().describe("Free-form remarks to persist for this native session"),
+        },
+      },
+      async ({ name, remarks }) => {
+        // OMP publishes on lifecycle events; resolve the host sidecar on demand
+        // so a /new or a late first publish is reflected without an inbound.
+        await this.refreshHostBindingOnDemand();
+        if (!this.nativeSession) {
+          return {
+            content: [{
+              type: "text" as const,
+              text:
+                `This ${this.clientProfile.id} session has no bound native session id, so it is not addressable. ` +
+                "Finish the client's launch/integration path and restart the session.",
+            }],
+            isError: true,
+          };
+        }
+        try {
+          const { session } = await this.registry.getAgent(this.clientAgentId!);
+          if (session?.client !== this.nativeSession.client || session.id !== this.nativeSession.id) {
+            throw new Error("Registry entry no longer matches this native session");
+          }
+          this.nativeSession = {
+            ...this.nativeSession,
+            name: session.name,
+            remarks: session.remarks,
+          };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const,
+              text: `Cannot load session metadata: ${err instanceof Error ? err.message : String(err)}` }],
+            isError: true,
+          };
+        }
+        if (name !== undefined || remarks !== undefined) {
+          this.nativeSession = {
+            ...this.nativeSession,
+            ...(name !== undefined ? { name } : {}),
+            ...(remarks !== undefined ? { remarks } : {}),
+          };
+          try {
+            await this.registry.setSessionMetadata({
+              client: this.nativeSession.client,
+              sessionId: this.nativeSession.id,
+              identity: this.options.identity,
+              ...(name !== undefined ? { name } : {}),
+              ...(remarks !== undefined ? { remarks } : {}),
+            });
+          } catch (err) {
+            return {
+              content: [{
+                type: "text" as const,
+                text: `Metadata was updated locally but the registry rejected it: ${err instanceof Error ? err.message : String(err)}`,
+              }],
+              isError: true,
+            };
+          }
+        }
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                agentId: this.clientAgentId,
+                client: this.nativeSession.client,
+                sessionId: this.nativeSession.id,
+                name: this.nativeSession.name,
+                remarks: this.nativeSession.remarks,
+                transport: this.nativeSession.transport,
+                identity: this.options.identity,
+                sourcePath: this.sessionSourcePath,
+              },
+              null,
+              2,
+            ),
+          }],
+        };
+      },
+    );
+  }
+
   /** list_agents */
   private registerDiscoveryTools(): void {
+    if (!this.markToolGroup("discovery")) return;
     this.server.registerTool(
       "list_agents",
       {
         description:
           "List all agents and client sessions connected to open-agent-bridge. " +
-          "Returns agentId, project path, health, skills, and client peer labels such as [Claude Code], [Codex inner], [OpenCode], [pi], [OMP], [Antigravity inner]. " +
+          "Returns agentId, project path, health, skills, and client peer labels such as [Claude Code], [Codex inner], [OpenCode], [OMP], [Antigravity inner]. " +
           "WORKFLOW: call this first to discover targets before using message_client_session. " +
-          "Pass includeClients=true to see Claude Code/Codex/OpenCode/pi/OMP/Antigravity client sessions; bridge daemons are internal and routing to them is automatic.",
+          "Pass includeClients=true to see Claude Code/Codex/OpenCode/OMP/Antigravity client sessions; bridge daemons are internal and routing to them is automatic.",
         inputSchema: {
           skill: z.string().optional().describe("Filter agents with this skill (e.g. 'endpoint-find')"),
           project: z.string().optional().describe("Filter by project name or path substring"),
           healthyOnly: z.boolean().optional().describe("Only show healthy agents (default: true)"),
-          includeClients: z.boolean().optional().describe("Include client sessions (Claude Code, Codex, OpenCode, pi, OMP, Antigravity) that have no HTTP skills (default: false). Set true when looking for a session to message."),
+          includeClients: z.boolean().optional().describe("Include client sessions (Claude Code, Codex, OpenCode, OMP, Antigravity) that have no HTTP skills (default: false). Set true when looking for a session to message."),
         },
       },
       async ({ skill, project, healthyOnly = true, includeClients = false }) => {
         try {
+          await this.refreshHostBindingOnDemand();
           let agents = await this.registry.listAgents({
             skill,
             project,
@@ -1259,6 +2092,7 @@ export class McpAgentBridge {
 
   /** channel_inbox */
   private registerConversationManagementTools(): void {
+    if (!this.markToolGroup("conversation")) return;
     this.server.registerTool(
       "channel_inbox",
       {
@@ -1281,11 +2115,12 @@ export class McpAgentBridge {
           // Always sync from registry so inbox shows current state even when WS was interrupted
           await this.syncRegistryToLocalStore();
 
-          const allConversations = expiredOnly
+          const allConversations = (expiredOnly
             ? this.conversationService.listExpiredSnapshots(limit)
             : pendingOnly
               ? this.conversationService.listPendingSnapshots()
-              : this.conversationService.listRecentSnapshots(limit);
+              : this.conversationService.listRecentSnapshots(limit)
+          ).filter((snapshot) => this.isConversationInInboxScope(snapshot));
           // Bound the payload: even with hundreds pending, never flood the agent's
           // context. Newest-first so the most relevant are shown; the rest are
           // summarized as a count with a pointer to channel_clear / global view.
@@ -1304,18 +2139,25 @@ export class McpAgentBridge {
             };
           }
 
-          // Prefetch the agents list once and build a (projectPath → bridge) index so
-          // we can resolve `replyWith.agentId` to the bridge agentId for Codex
-          // peers without doing N HTTP lookups inside the conversation loop.
-          let bridgeByProject = new Map<string, RegistryEntry>();
+          // Prefetch the agents list once. `replyWith.agentId` must resolve to
+          // the bridge that owns the sender's EXACT native session; a bridge in
+          // the same directory may belong to a different CLI thread.
           let agentById = new Map<string, RegistryEntry>();
+          const bridgeBySession = new Map<string, RegistryEntry>();
+          const bridgeVersion = (entry: RegistryEntry): boolean => {
+            const cv = entry.clientInfo?.clientVersion;
+            return (
+              cv === "app-server-bridge" ||
+              cv === "acp-bridge" ||
+              cv === "opencode-plugin-bridge"
+            );
+          };
           try {
             const allAgents = await this.registry.listAgents();
             for (const entry of allAgents) {
               agentById.set(entry.agentId, entry);
-              const cv = entry.clientInfo?.clientVersion;
-              if (cv === "app-server-bridge" || cv === "opencode-plugin-bridge") {
-                bridgeByProject.set(entry.projectPath, entry);
+              if (bridgeVersion(entry) && entry.session?.id) {
+                bridgeBySession.set(`${entry.session.client}:${entry.session.id}`, entry);
               }
             }
           } catch {
@@ -1324,12 +2166,15 @@ export class McpAgentBridge {
           const resolveReplyAgentId = (rawAgentId: string): string => {
             const entry = agentById.get(rawAgentId);
             if (!entry) return rawAgentId;
-            const cv = entry.clientInfo?.clientVersion ?? "";
             const cn = (entry.clientInfo?.clientName ?? "").toLowerCase();
-            const isBridge = cv === "app-server-bridge" || cv === "opencode-plugin-bridge";
+            const isBridge = bridgeVersion(entry);
             const isCodexOrOpenCode = cn.includes("codex") || cn.includes("opencode");
             if (!isCodexOrOpenCode || isBridge) return rawAgentId;
-            return bridgeByProject.get(entry.projectPath)?.agentId ?? rawAgentId;
+            // Exact native pairing only. A legacy sender without a native id
+            // keeps the raw id so the existing paired redirect applies; never
+            // resolve by the shared project directory.
+            if (!entry.session?.id) return rawAgentId;
+            return bridgeBySession.get(`${entry.session.client}:${entry.session.id}`)?.agentId ?? rawAgentId;
           };
 
           const payload = conversations.map((snapshot) => {
@@ -1452,29 +2297,51 @@ export class McpAgentBridge {
           await this.syncRegistryToLocalStore();
           const tracked = this.conversationService
             .listRecentSnapshots(1000)
+            .filter((snapshot) => this.isConversationInInboxScope(snapshot))
             .map((s) => ({ conversationId: s.conversation.conversationId, status: s.status }));
           const ids = selectConversationsToClear(tracked, scope);
 
           let cleared = 0;
+          const suppressFailures: Array<{ id: string; error: string }> = [];
+          const localFailures: Array<{ id: string; error: string }> = [];
           for (const id of ids) {
             try {
               await this.registry.suppressChannelConversation(id);
-            } catch {
-              // best-effort: still drop locally
+            } catch (err) {
+              // The registry is authoritative: keep the local conversation so a
+              // retry can recover instead of hiding a failed suppression.
+              suppressFailures.push({ id, error: err instanceof Error ? err.message : String(err) });
+              continue;
             }
             try {
               this.conversationService.deleteConversation(id);
-            } catch {
-              /* ignore */
+            } catch (err) {
+              localFailures.push({ id, error: err instanceof Error ? err.message : String(err) });
+              continue;
             }
             cleared++;
+          }
+
+          const lines = [`Cleared ${cleared} conversation(s) (scope: ${scope}).`];
+          if (suppressFailures.length > 0) {
+            lines.push(
+              `Failed to suppress ${suppressFailures.length}: ` +
+                suppressFailures.map((failure) => `${failure.id} (${failure.error})`).join("; "),
+            );
+          }
+          if (localFailures.length > 0) {
+            lines.push(
+              `Local removal failed after successful suppress ${localFailures.length}: ` +
+                localFailures.map((failure) => `${failure.id} (${failure.error})`).join("; "),
+            );
           }
 
           return {
             content: [{
               type: "text" as const,
-              text: `Cleared ${cleared} conversation(s) from the inbox (scope: ${scope}).`,
+              text: lines.join("\n"),
             }],
+            ...(suppressFailures.length + localFailures.length > 0 ? { isError: true as const } : {}),
           };
         } catch (err) {
           return {
@@ -1486,13 +2353,169 @@ export class McpAgentBridge {
     );
   }
 
+  /** message_status, resend_message — explicit recovery without a mailbox. */
+  private registerRecoveryTools(): void {
+    if (!this.markToolGroup("recovery")) return;
+    this.server.registerTool(
+      "message_status",
+      {
+        description:
+          "Look up one channel message by messageId and report its delivery state: " +
+          "delivered (displayed_to_client/answered), failed, or unknown (no terminal confirmation), " +
+          "with the last ack detail, target agentId and native session id. Read-only. " +
+          "Use before deciding whether a manual resend is needed.",
+        inputSchema: {
+          messageId: z.string().describe("Exact messageId returned when the message was sent"),
+          conversationId: z.string().optional().describe("Conversation id (optional; speeds the lookup)"),
+        },
+      },
+      async ({ messageId, conversationId }) => {
+        try {
+          const found = await this.findChannelMessage({ messageId, conversationId });
+          if (!found) {
+            return {
+              content: [{ type: "text" as const, text: `Message ${messageId} not found in the registry.` }],
+              isError: true,
+            };
+          }
+          const status = await this.withTargetLiveness(found.snapshot, found.message);
+          return { content: [{ type: "text" as const, text: JSON.stringify(status, null, 2) }] };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
+            isError: true,
+          };
+        }
+      },
+    );
+
+    this.server.registerTool(
+      "resend_message",
+      {
+        description:
+          "Manually resend ONE existing channel message (same messageId) after a failed/unknown delivery. " +
+          "The registry refuses when the message was already delivered, when the original target is offline, " +
+          "or when its native session id changed; it never reroutes to a same-directory peer. " +
+          "Use message_status first to inspect the reason.",
+        inputSchema: {
+          conversationId: z.string().describe("Conversation id of the original message"),
+          messageId: z.string().describe("messageId of the original message to resend"),
+        },
+      },
+      async ({ conversationId, messageId }) => {
+        try {
+          const found = await this.findChannelMessage({ messageId, conversationId });
+          if (!found) {
+            return {
+              content: [{ type: "text" as const, text: `Message ${messageId} not found in the registry.` }],
+              isError: true,
+            };
+          }
+          const status = await this.withTargetLiveness(found.snapshot, found.message);
+          if (!status.resendable) {
+            // The classifier already records why this message may not be resent
+            // (already delivered, unknown outcome, post-accept failure, or the
+            // original target not being live). Surface that reason instead of
+            // guessing "after the native session accepted the turn" for every
+            // failed state — a pre-native failure on a dead target is not that.
+            const reason =
+              status.state === "delivered"
+                ? `already delivered (${status.lastAckState})`
+                : (status.resendBlockReason ??
+                  (status.state === "failed"
+                    ? `failed (${status.lastAckDetail ?? "no ack detail"})`
+                    : "no explicit pre-delivery failure proof (delivery may still be in flight)"));
+            return {
+              content: [{ type: "text" as const, text: `Message ${messageId} not resent: ${reason}${reason.endsWith(".") ? "" : "."}` }],
+              isError: true,
+            };
+          }
+          const result = await this.registry.retryChannelMessage(conversationId, messageId);
+          if (!result.ok) {
+            return {
+              content: [{ type: "text" as const, text: `Resend refused: ${result.error}` }],
+              isError: true,
+            };
+          }
+          return {
+            content: [{
+              type: "text" as const,
+              text: [
+                `Resent ${messageId} to ${result.message.toAgentId ?? "broadcast"} ` +
+                  `(attempt ${result.message.attemptCount ?? "?"}).`,
+                "Delivery is not confirmed; call message_status to check the new state.",
+              ].join("\n"),
+            }],
+          };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
+            isError: true,
+          };
+        }
+      },
+    );
+  }
+
+  /** Find one message; registry is the source of truth (survives restarts). */
+  private async findChannelMessage(params: {
+    messageId: string;
+    conversationId?: string;
+  }): Promise<{
+    snapshot: ChannelConversationSnapshot;
+    message: ChannelMessage;
+  } | null> {
+    const identity = this.options.identity ?? "global";
+    const snapshot = params.conversationId
+      ? await this.registry.getChannelConversation(params.conversationId)
+      : await this.registry.getChannelMessage(params.messageId);
+    if (!snapshot) return null;
+    const message = snapshot.messages.find(
+      (candidate) =>
+        candidate.messageId === params.messageId && (candidate.identity ?? "global") === identity,
+    );
+    return message ? { snapshot, message } : null;
+  }
+
+  /** Mirror the registry's liveness half so the tool advertises the same
+   *  resendable result as the HTTP status route and retry guard. */
+  private async withTargetLiveness(
+    snapshot: NonNullable<Awaited<ReturnType<RegistryClient["getChannelConversation"]>>>,
+    message: ChannelMessage,
+  ): Promise<ReturnType<typeof classifyMessageStatus>> {
+    if (!message.toAgentId) return classifyMessageStatus(snapshot, message);
+    try {
+      const entry = (await this.registry.listAgents()).find((agent) => agent.agentId === message.toAgentId);
+      const originalSessionId =
+        typeof message.meta?.targetSessionId === "string" ? message.meta.targetSessionId : undefined;
+      const live = Boolean(
+        entry &&
+          entry.healthy &&
+          Date.now() - entry.lastHeartbeat <= 60_000 &&
+          entry.wsConnected !== false &&
+          (entry.entryType !== "client" ||
+            (entry.session?.id && (!originalSessionId || entry.session.id === originalSessionId))),
+      );
+      return classifyMessageStatus(snapshot, message, {
+        targetLive: live,
+        targetReason: live ? undefined : `Original target ${message.toAgentId} is not live.`,
+      });
+    } catch {
+      return classifyMessageStatus(snapshot, message, {
+        targetLive: false,
+        targetReason: "Registry unavailable while checking the original target.",
+      });
+    }
+  }
+
   /** message_client_session, reply */
   private registerChannelMessagingTools(): void {
+    if (!this.markToolGroup("messaging")) return;
     this.server.registerTool(
       "message_client_session",
       {
         description:
-          "Send a message to a client session (Claude Code, Codex, OpenCode, pi, OMP, Antigravity). " +
+          "Send a message to a client session (Claude Code, Codex, OpenCode, OMP, Antigravity). " +
           "Each pair of agents shares one thread: a new message continues it. " +
           "USE THIS when you want to proactively send a message or task to another agent. " +
           "DO NOT USE THIS to reply to a pending inbound message — use the reply tool for that instead. " +
@@ -1505,10 +2528,10 @@ export class McpAgentBridge {
           "\n  • Claude Code  → through Claude Code's inbox socket (≥ 2.1.224; fallback: <channel> push event)." +
           "\n  • Codex        → through the app-server daemon into the live TUI (codex ≥ 0.162), or by the `oab codex start` bridge into its own thread." +
           "\n  • OpenCode     → the plugin queues it in the session in use (OpenCode 2 opens it from the home screen)." +
-          "\n  • pi           → the extension starts a follow-up turn." +
-          "\n  • OMP          → the extension starts a follow-up turn." +
-          "\n  • Antigravity  → through agy's language server once the session ran `open-agent-bridge antigravity attach` (the plugin asks for it); before that, the Stop hook delivers it at the end of the next turn." +
-          "\n  A delivery that fails on Codex/OpenCode/pi/OMP/Antigravity stays pending and is retried." +
+          "\\n  • OMP          → the extension starts a follow-up turn." +
+          "\\n  • Antigravity  → through agy's language server once the session ran `open-agent-bridge antigravity attach` (the plugin asks for it); before that, the Stop hook delivers it at the end of the next turn." +
+          "\\n  Claude/Codex/OMP are addressed by their EXACT native session id. A stale, cleared or offline session is rejected explicitly; the message is never queued for replay or redirected to a same-directory peer." +
+          "\\n  A delivery that fails on OpenCode/Antigravity stays pending and is retried." +
           "\n\nRESPONSE SEMANTICS: set expectsResponse=true only when you need a reply; set false for FYI/fire-and-forget. " +
           "If omitted, the adapter infers it from the message text." +
           "\n\nROUTING (you do NOT need to know which agentId is the bridge): if you pass an inner " +
@@ -1519,8 +2542,9 @@ export class McpAgentBridge {
           "gets stuck at `delivered_to_bridge` because it was sent to a passive inner client.",
         inputSchema: {
           clientId: z.string().optional().describe("Exact agentId of the target client session (from list_agents). Most reliable — use this whenever possible."),
-          project: z.string().optional().describe("Project name or path substring to resolve the target session. Use when you don't have the exact agentId."),
-          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', 'pi', 'omp', or 'antigravity'. Ignored when clientId is set."),
+          sessionId: z.string().optional().describe("Native session id of the target (Claude session uuid, Codex thread id, OMP session id). Exact; never resolved by directory."),
+          project: z.string().optional().describe("Project name or path substring. Disabled for Claude/Codex/OMP sessions — those require clientId or sessionId."),
+          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', 'omp', or 'antigravity'. Ignored when clientId is set."),
           message: z.string().describe("Message text to send to the target session"),
           conversationId: z.string().optional().describe("Thread to continue. Leave blank to use the thread this pair of agents already shares (it is created on first use)."),
           replyTo: z.string().optional().describe("messageId to thread this message as a reply to (optional, for in-thread continuations)"),
@@ -1560,6 +2584,7 @@ export class McpAgentBridge {
       },
       async ({ agentId, message, conversationId, replyTo, taskId, skillId }) => {
         try {
+          await this.refreshHostBindingOnDemand();
           // Sync store before reply so resolveReplyContext has fresh data
           await this.syncRegistryToLocalStore();
 
@@ -1570,10 +2595,14 @@ export class McpAgentBridge {
           let routedAgentId = agentId;
           try {
             const target = await this.resolveAgent(agentId);
-            const deliverable = await this.resolveDeliverableTarget(target);
-            routedAgentId = deliverable.agentId;
-          } catch {
-            // best-effort — keep the original agentId if lookup fails
+            if (target.entryType === "client") {
+              this.assertTargetOnline(target);
+              routedAgentId = (await this.resolveDeliverableTarget(target)).agentId;
+            }
+          } catch (err) {
+            // Client-session replies must never be stored for an offline/unknown
+            // target only to discover later that nothing drained the mailbox.
+            if (agentId.startsWith("client-")) throw err;
           }
 
           const replyResult = await this.conversationService.replyAndAcknowledge({
@@ -1659,11 +2688,45 @@ export class McpAgentBridge {
     const clientVersion = target.clientInfo?.clientVersion ?? "";
     const clientName = (target.clientInfo?.clientName ?? "").toLowerCase();
     const isBridge =
-      clientVersion === "app-server-bridge" || clientVersion === "opencode-plugin-bridge";
-    const isCodex = clientName.includes("codex");
-    const isOpenCode = clientName === "opencode" || clientName.includes("opencode");
+      clientVersion === "app-server-bridge" ||
+      clientVersion === "acp-bridge" ||
+      clientVersion === "opencode-plugin-bridge";
+    if (isBridge) return target;
 
-    if ((!isCodex && !isOpenCode) || isBridge) return target;
+    const isBridgeEntry = (e: RegistryEntry) => {
+      const cv = e.clientInfo?.clientVersion ?? "";
+      return cv === "app-server-bridge" || cv === "acp-bridge" || cv === "opencode-plugin-bridge";
+    };
+
+    // Exact Codex pairing: the bridge and the inner MCP client of the SAME
+    // thread share the native session id. Redirect by that id only.
+    if (target.session?.id) {
+      try {
+        const all = await this.registry.listAgents();
+        const bridge = all.find(
+          (e) =>
+            e.entryType === "client" &&
+            e.session?.client === target.session?.client &&
+            e.session?.id === target.session?.id &&
+            isBridgeEntry(e),
+        );
+        if (bridge) {
+          console.error(
+            `[MCP] Auto-redirect ${target.agentId.slice(0, 24)} → ${bridge.agentId.slice(0, 24)} ` +
+              `(bridge for native session ${target.session.id}) — bridge injects the turn into the CLI.`,
+          );
+          return bridge;
+        }
+      } catch {
+        // best-effort — fall through to the original target
+      }
+      return target;
+    }
+
+    // Legacy OpenCode inner client (no native session id): keep the existing
+    // project pairing. Codex never uses this path.
+    const isOpenCode = clientName === "opencode" || clientName.includes("opencode");
+    if (!isOpenCode) return target;
 
     try {
       const all = await this.registry.listAgents();
@@ -1671,9 +2734,7 @@ export class McpAgentBridge {
         (e) =>
           e.entryType === "client" &&
           e.projectPath === target.projectPath &&
-          (e.clientInfo?.clientVersion === "app-server-bridge" ||
-            e.clientInfo?.clientVersion === "acp-bridge" ||
-            e.clientInfo?.clientVersion === "opencode-plugin-bridge"),
+          e.clientInfo?.clientVersion === "opencode-plugin-bridge",
       );
       if (bridge) {
         console.error(
@@ -1693,58 +2754,118 @@ export class McpAgentBridge {
       const entry = await this.registry.getAgent(agentId);
       // If it has a URL (real HTTP server), use it directly
       if (entry.url) return entry;
+      // Client sessions are addressed exactly; the "same project, has a URL"
+      // shortcut would silently pick a peer from the same directory.
+      if (entry.entryType === "client") return entry;
       // No URL — try to find another entry for same project that has a URL
       const all = await this.registry.listAgents();
       const withUrl = all.find((a) => a.url && a.projectPath === entry.projectPath);
       if (withUrl) return withUrl;
       return entry;
     } catch {
+      // No project-substring or agentId-prefix fallback: that guessed a peer.
       const all = await this.registry.listAgents();
-      const isMatch = (a: RegistryEntry) =>
-        a.name.toLowerCase() === agentId.toLowerCase() ||
-        a.agentId.startsWith(agentId) ||
-        a.projectPath.toLowerCase().includes(agentId.toLowerCase());
-      // Prefer entries with a URL (real agents with HTTP servers)
-      const matchWithUrl = all.find((a) => a.url && isMatch(a));
-      if (matchWithUrl) return matchWithUrl;
-      // Fall back to any match (including client entries)
-      const anyMatch = all.find(isMatch);
-      if (!anyMatch) throw new Error(`Agent "${agentId}" not found. Use list_agents to see available agents.`);
-      return anyMatch;
+      const byId = all.find((a) => a.agentId === agentId);
+      if (byId) return byId;
+      const byName = all.filter((a) => a.name.toLowerCase() === agentId.toLowerCase());
+      if (byName.length === 1) return byName[0]!;
+      throw new Error(`Agent "${agentId}" not found. Use list_agents to see available agents.`);
     }
   }
 
-  private async resolveClientSession(params: { clientId?: string; project?: string; clientType?: string; conversationId?: string }): Promise<RegistryEntry> {
+  /** True for entries whose client family is addressed by a native session id. */
+  private isExactClientEntry(entry: RegistryEntry): boolean {
+    try {
+      return EXACT_SESSION_CLIENTS.has(
+        this.profileResolver.resolve({ clientName: entry.clientInfo?.clientName ?? "" }).id,
+      );
+    } catch {
+      // Unknown foreign peer: not an exact-session family, never Codex by default.
+      return false;
+    }
+  }
+
+  /** Reject a target that is offline or has no bound native session. Called
+   *  before a message is stored, so an offline session is a visible error
+   *  instead of a reply that waits for a mailbox nobody drains. */
+  private assertTargetOnline(entry: RegistryEntry): void {
+    if (!entry.healthy || Date.now() - entry.lastHeartbeat > 60_000) {
+      throw new Error(
+        `Client session ${entry.agentId} is offline. Start or resume that exact session and retry — ` +
+          "the message was not queued.",
+      );
+    }
+    if (this.isExactClientEntry(entry) && !entry.session?.id) {
+      throw new Error(
+        `Client session ${entry.agentId} has no bound native session id, so it is not addressable. ` +
+          "Finish the client's launch/integration path (or attach the exact session id) and retry.",
+      );
+    }
+  }
+
+  private async resolveClientSession(params: {
+    clientId?: string;
+    sessionId?: string;
+    project?: string;
+    clientType?: string;
+    conversationId?: string;
+  }): Promise<RegistryEntry> {
     const all = await this.registry.listAgents();
     // Exclude infrastructure entries: dashboard UI and bridge daemons are never valid send targets
     // (bridges are preferred internally via getPriority, but the dashboard should never receive channel messages)
+    // Identity is a hard wall, including for an exact id supplied by the
+    // caller: a session in another namespace is not a valid target.
+    const selfIdentity = this.options.identity ?? "global";
     const clients = all.filter(
       (entry) =>
         entry.entryType === "client" &&
-        entry.agentId !== "client-dashboard-ui",
+        entry.agentId !== "client-dashboard-ui" &&
+        (entry.identity ?? "global") === selfIdentity,
     );
 
-    // 1. Direct clientId lookup (most specific — always wins)
+    // 1. Direct clientId lookup — EXACT agentId only. A prefix/name fallback
+    //    silently retargeted a dead session to a peer in the same directory.
     if (params.clientId) {
-      const clientId = params.clientId;
-      const entry = clients.find((entry) => entry.agentId === clientId || entry.agentId.startsWith(clientId));
-      if (entry) return entry;
-
-      // Exact ID not found — client may have restarted with a new ID.
-      // Fall back to matching by client name extracted from the agentId prefix (e.g. "codex" from "client-codex-...").
-      const namePart = clientId.replace(/^client-/, "").replace(/-[^-]+$/, "").toLowerCase();
-      const fallback = clients.find((e) =>
-        e.clientInfo?.clientName?.toLowerCase().includes(namePart) ||
-        e.agentId.toLowerCase().includes(namePart)
-      );
-      if (!fallback) {
-        throw new Error(`Client session "${params.clientId}" not found. Use list_agents with includeClients=true.`);
+      const entry = clients.find((candidate) => candidate.agentId === params.clientId);
+      if (!entry) {
+        throw new Error(
+          `Client session "${params.clientId}" is offline or unknown. Use list_agents with includeClients=true ` +
+            "and pass the exact agentId; no same-directory fallback is used.",
+        );
       }
-      console.error(`[MCP] Client "${params.clientId}" not found; using fallback match: ${fallback.agentId}`);
-      return fallback;
+      this.assertTargetOnline(entry);
+      return entry;
     }
 
-    // 2. No clientId/project — try to resolve from an existing conversationId
+    // 2. Exact native session id. When a Codex session registers both a bridge
+    //    and an inner MCP client, they share the same native id; the bridge
+    //    wins because it is the one that injects a turn.
+    if (params.sessionId) {
+      let matches = clients.filter((entry) => entry.session?.id === params.sessionId);
+      if (params.clientType) {
+        matches = matches.filter((e) =>
+          e.clientInfo?.clientName?.toLowerCase().includes(params.clientType!.toLowerCase()),
+        );
+      }
+      if (matches.length === 0) {
+        throw new Error(
+          `No live client session is bound to native session "${params.sessionId}". ` +
+            "It may have been cleared, forked or closed; it was not stored for replay.",
+        );
+      }
+      if (matches.length > 1) {
+        const bridge = matches.find((e) =>
+          e.clientInfo?.clientVersion === "app-server-bridge" ||
+          e.clientInfo?.clientVersion === "opencode-plugin-bridge",
+        );
+        if (bridge) matches = [bridge, ...matches.filter((e) => e !== bridge)];
+      }
+      const chosen = matches[0]!;
+      this.assertTargetOnline(chosen);
+      return chosen;
+    }
+
+    // 3. No clientId/sessionId — try to resolve from an existing conversationId
     if (!params.project && params.conversationId) {
       const messages = this.channelRuntime.listConversationMessages(params.conversationId);
       // Find the other party: a message not from us
@@ -1762,14 +2883,25 @@ export class McpAgentBridge {
     }
 
     if (!params.project) {
-      throw new Error("Either clientId or project is required. Use list_agents with includeClients=true to see available clients.");
+      throw new Error("Either clientId, sessionId or project is required. Use list_agents with includeClients=true to see available clients.");
     }
 
-    // 3. Project name/path matching
+    // 4. Project matching is retained only for clients that are not
+    //    session-bound. Claude/Codex/OMP MUST be addressed exactly: matching a
+    //    directory is how a message ended up in a same-directory peer.
     const project = params.project.toLowerCase();
-    let matches = clients.filter((entry) =>
-      entry.projectPath.toLowerCase().includes(project) || entry.projectName.toLowerCase().includes(project)
+    const matches = clients.filter(
+      (entry) =>
+        entry.projectPath.toLowerCase().includes(project) ||
+        entry.projectName.toLowerCase().includes(project),
     );
+
+    if (matches.some((entry) => this.isExactClientEntry(entry))) {
+      throw new Error(
+        `Project "${params.project}" contains a Claude/Codex/OMP session, which must be addressed exactly. ` +
+          "Pass clientId or sessionId from list_agents; same-directory resolution is disabled.",
+      );
+    }
 
     if (matches.length === 0) {
       throw new Error(
@@ -1777,38 +2909,42 @@ export class McpAgentBridge {
       );
     }
 
-    // 4. Optionally filter by clientType (e.g. "claude-code", "codex", "antigravity")
+    let legacyMatches = matches;
     if (params.clientType) {
-      const typeFiltered = matches.filter((e) =>
-        e.clientInfo?.clientName?.toLowerCase().includes(params.clientType!.toLowerCase())
+      const typeFiltered = legacyMatches.filter((e) =>
+        e.clientInfo?.clientName?.toLowerCase().includes(params.clientType!.toLowerCase()),
       );
-      if (typeFiltered.length > 0) matches = typeFiltered;
+      if (typeFiltered.length > 0) legacyMatches = typeFiltered;
     }
 
-    // 5. Multiple matches → prefer by priority instead of throwing an error
-    if (matches.length > 1) {
-      const CLIENT_PRIORITY = ["claude-code", "claude", "opencode", "antigravity", "agy", "codex-cli", "codex"];
+    if (legacyMatches.length > 1) {
+      const CLIENT_PRIORITY = ["opencode", "antigravity", "agy", "claude-code", "claude", "codex-cli", "codex"];
       const getPriority = (e: RegistryEntry) => {
-        // App-server bridge daemons always win — they inject messages as turns into the
-        // running app-server, which is exactly what we want when multiple Codex sessions
-        // coexist (e.g. bridge + TUI MCP client both registered for the same project).
         const cv = e.clientInfo?.clientVersion ?? "";
-        if (cv === "app-server-bridge" || cv === "opencode-plugin-bridge") return -1;
+        if (cv === "opencode-plugin-bridge") return -1;
         const name = e.clientInfo?.clientName?.toLowerCase() ?? "";
         const idx = CLIENT_PRIORITY.findIndex((p) => name.includes(p));
         return idx === -1 ? CLIENT_PRIORITY.length : idx;
       };
-      matches = [...matches].sort((a, b) => getPriority(a) - getPriority(b));
-      const chosen = matches[0]!;
-      const all_ids = matches.map((e) => `${e.agentId.slice(0, 16)} (${e.clientInfo?.clientName ?? "unknown"})`).join(", ");
-      console.error(`[MCP] Multiple clients match "${params.project}": [${all_ids}]. Using: ${chosen.agentId} (${chosen.clientInfo?.clientName}). Use clientId or clientType to be explicit.`);
+      legacyMatches = [...legacyMatches].sort((a, b) => getPriority(a) - getPriority(b));
+      const chosen = legacyMatches[0]!;
+      const all_ids = legacyMatches
+        .map((e) => `${e.agentId.slice(0, 16)} (${e.clientInfo?.clientName ?? "unknown"})`)
+        .join(", ");
+      console.error(
+        `[MCP] Multiple legacy clients match "${params.project}": [${all_ids}]. Using: ${chosen.agentId} ` +
+          `(${chosen.clientInfo?.clientName}). Use clientId or clientType to be explicit.`,
+      );
     }
 
-    return matches[0]!;
+    const chosen = legacyMatches[0]!;
+    this.assertTargetOnline(chosen);
+    return chosen;
   }
 
   private async handleMessageClientSession(params: {
     clientId?: string;
+    sessionId?: string;
     project?: string;
     clientType?: string;
     message: string;
@@ -1819,8 +2955,10 @@ export class McpAgentBridge {
     timeoutMs?: number;
   }): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
     try {
+      await this.refreshHostBindingOnDemand();
       const resolved = await this.resolveClientSession({
         clientId: params.clientId,
+        sessionId: params.sessionId,
         project: params.project,
         clientType: params.clientType,
         conversationId: params.conversationId,
@@ -1849,6 +2987,7 @@ export class McpAgentBridge {
             expiresAt,
             meta: {
               targetClientId: client.agentId,
+              targetSessionId: client.session?.id,
               targetProject: client.projectPath,
               targetClientName: client.clientInfo?.clientName,
             },
@@ -1864,6 +3003,7 @@ export class McpAgentBridge {
             conversationId: resolvedConversationId,
             meta: {
               targetClientId: client.agentId,
+              targetSessionId: client.session?.id,
               targetProject: client.projectPath,
               targetClientName: client.clientInfo?.clientName,
             },
@@ -1879,10 +3019,14 @@ export class McpAgentBridge {
       //   agent does NOT react to it once the tool call has returned. The only way to
       //   surface the reply is in-band while the tool is still running, so we keep
       //   waiting for "answered".
+      // An exact-bound target always receives the message as a turn in its live
+      // session (or fails visibly), so the sender must not block for an inline
+      // reply. Legacy targets keep the old sender-profile approximation.
+      const targetIsExact = Boolean(client.session?.id);
       const isPushClient =
+        targetIsExact ||
         this.clientProfile.id === "claude" ||
         this.clientProfile.id === "opencode" ||
-        (this.clientProfile.id === "codex" && codexDaemonSocketPath() !== null) ||
         (HOST_INBOX_CLIENTS.has(this.clientProfile.id) && parentHostInboxSocket(process.env, this.resolvedProjectPath) !== null) ||
         (this.clientProfile.id === "antigravity" && readAgyConversation(process.ppid) !== undefined);
 
@@ -1890,7 +3034,11 @@ export class McpAgentBridge {
       const deliveryAck = await this.conversationService.waitForAcknowledgement(
         channelMessage.conversationId,
         channelMessage.messageId,
-        { timeoutMs: 3_000, states: ["delivered_to_bridge", "displayed_to_client", "answered", "failed"] },
+        {
+          timeoutMs: 3_000,
+          states: ["delivered_to_bridge", "displayed_to_client", "answered", "failed"],
+          attemptCount: channelMessage.attemptCount ?? 1,
+        },
       );
 
       // Phase 2 – for non-Claude clients that don't process push notifications, keep
@@ -1910,6 +3058,7 @@ export class McpAgentBridge {
             timeoutMs: Math.min(params.timeoutMs ?? 120_000, 120_000),
             pollIntervalMs: 500,
             states: ["answered", "failed"],
+            attemptCount: channelMessage.attemptCount ?? 1,
           },
         );
         if (replyAck) deliveryState = replyAck;
@@ -1923,8 +3072,16 @@ export class McpAgentBridge {
         if (reply) replyPreview = `\n  reply:          ${reply.content.slice(0, 500)}`;
       }
 
-      const statusNote =
-        deliveryState === "answered"
+      // Exact-bound sessions have no mailbox. A missing or failed terminal ack
+      // is a real error the sender must act on (retarget the live session), not
+      // a "check the inbox later" hint.
+      const exactAccepted = deliveryState === "displayed_to_client" || deliveryState === "answered";
+      const exactDeliveryFailure = targetIsExact && !exactAccepted;
+      const statusNote = exactDeliveryFailure
+        ? `\n  Note: exact session ${client.session?.id} has no terminal native acceptance ` +
+          `(${deliveryState ?? "no confirmation"}). Query message_status({messageId:"${channelMessage.messageId}"}); ` +
+          "the message was not queued for replay."
+        : deliveryState === "answered"
           ? ""
           : deliveryState === "failed"
             ? "\n  Note: Delivery failed — the target bridge rejected the message."
@@ -1940,11 +3097,13 @@ export class McpAgentBridge {
           text: [
             `Channel message sent to ${client.name}`,
             `  toAgentId:      ${client.agentId}`,
+            ...(client.session?.id ? [`  sessionId:      ${client.session.id}`] : []),
             `  conversationId: ${channelMessage.conversationId}`,
             `  messageId:      ${channelMessage.messageId}`,
             `  deliveryState:  ${deliveryState ?? "pending"}`,
           ].join("\n") + replyPreview + statusNote,
         }],
+        ...(exactDeliveryFailure ? { isError: true } : {}),
       };
     } catch (err) {
       return {
@@ -1967,7 +3126,7 @@ export class McpAgentBridge {
 
     app.get("/mcp", async (_req, res) => {
       transport = new SSEServerTransport("/mcp/message", res);
-      await this.server.connect(transport);
+      await this.connect(transport);
     });
 
     app.post("/mcp/message", async (req, res) => {
@@ -1982,7 +3141,11 @@ export class McpAgentBridge {
       });
     });
 
-    await new Promise<void>((resolve) => app.listen(port, "localhost", () => resolve()));
-    console.error(`[MCP] HTTP server at http://localhost:${port}/mcp`);
+    const started = Promise.withResolvers<void>();
+    this.httpListener = app.listen(port, "localhost", () => {
+      console.error(`[MCP] HTTP server at http://localhost:${port}/mcp`);
+      started.resolve();
+    });
+    await started.promise;
   }
 }

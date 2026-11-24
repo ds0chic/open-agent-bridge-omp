@@ -11,9 +11,8 @@ export class AgentStore {
   constructor(private readonly eventBus?: RegistryEventBus) {}
 
   register(registration: AgentRegistration): RegistryEntry {
-    // Replace stale entries for the same logical runtime.
-    // This keeps the dashboard stable when Claude reconnects for the same project.
-    // Collect IDs first, then delete — avoids mutating the map during iteration.
+    // Replace a previous connection of the same native session across projects.
+    // Legacy clients and project agents retain their project-scoped identity.
     const toRemove: string[] = [];
     for (const [existingId, existing] of this.agents.entries()) {
       if (existingId === registration.agentId) continue;
@@ -21,11 +20,14 @@ export class AgentStore {
       const sameClientSession =
         registration.entryType === "client" &&
         existing.entryType === "client" &&
-        existing.projectPath === registration.projectPath &&
         existing.clientInfo?.clientName === registration.clientInfo?.clientName &&
-        // Different `--identity` namespaces in the same project are distinct
-        // sessions and must coexist, not evict each other.
-        (existing.identity ?? "global") === (registration.identity ?? "global");
+        (existing.identity ?? "global") === (registration.identity ?? "global") &&
+        (registration.session?.id
+          ? existing.session?.client === registration.session.client &&
+            existing.session.id === registration.session.id
+          : !existing.session?.id && existing.projectPath === registration.projectPath) &&
+        registration.sessionStatus !== "unbound" &&
+        existing.sessionStatus !== "unbound";
 
       const sameProjectAgent =
         (registration.entryType ?? "agent") === "agent" &&
@@ -71,6 +73,42 @@ export class AgentStore {
     return removed;
   }
 
+  /** Update the human-facing metadata of every live entry bound to a native
+   *  session. Returns how many entries changed. */
+  updateSessionMetadata(
+    client: string,
+    sessionId: string,
+    identity: string,
+    metadata: { name?: string; remarks?: string },
+  ): number {
+    let updated = 0;
+    for (const [agentId, entry] of this.agents) {
+      if (
+        entry.session?.client === client &&
+        entry.session.id === sessionId &&
+        (entry.identity ?? "global") === identity
+      ) {
+        this.agents.set(agentId, {
+          ...entry,
+          session: {
+            ...entry.session,
+            ...(metadata.name !== undefined ? { name: metadata.name } : {}),
+            ...(metadata.remarks !== undefined ? { remarks: metadata.remarks } : {}),
+          },
+        });
+        updated++;
+      }
+    }
+    if (updated > 0) {
+      this.eventBus?.broadcast({
+        type: "agent.updated",
+        timestamp: new Date().toISOString(),
+        data: { client, sessionId, identity },
+      });
+    }
+    return updated;
+  }
+
   heartbeat(agentId: string): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return false;
@@ -110,6 +148,9 @@ export class AgentStore {
     }
     if (filter?.entryType) {
       entries = entries.filter((e) => e.entryType === filter.entryType);
+    }
+    if (filter?.identity !== undefined) {
+      entries = entries.filter((e) => (e.identity ?? "global") === filter.identity);
     }
 
     return entries;

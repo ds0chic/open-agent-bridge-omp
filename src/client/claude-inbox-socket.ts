@@ -50,12 +50,39 @@ export function claudeInboxSocketAvailable(env: NodeJS.ProcessEnv = process.env)
 }
 
 /**
+ * True when two inbox-socket selectors address the same session socket.
+ *
+ * The NDJSON `user` frame carries no recipient id, so the socket is the only
+ * recipient selector the protocol has. Windows pipe names are
+ * case-insensitive and may be written with or without the `\\.\pipe\` prefix,
+ * so the session-unique final segment (`cc-msg-…`) decides; POSIX paths are
+ * compared verbatim.
+ */
+export function sameClaudeInboxSocket(
+  a: string | undefined,
+  b: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!a || !b) return false;
+  const left = a.replace(/\0+$/, "").trim();
+  const right = b.replace(/\0+$/, "").trim();
+  if (left.length === 0 || right.length === 0) return false;
+  if (platform !== "win32") return left === right;
+  if (left.toLowerCase() === right.toLowerCase()) return true;
+  // The session-unique pipe segment (cc-msg-…) decides, independent of the
+  // `\\.\pipe\` namespace prefix a caller may add.
+  const leftSegment = left.toLowerCase().replace(/\\+$/, "").split("\\").pop() ?? "";
+  const rightSegment = right.toLowerCase().replace(/\\+$/, "").split("\\").pop() ?? "";
+  return leftSegment === rightSegment;
+}
+
+/**
  * Inject `content` as a fresh user turn into the owning Claude Code session.
  * Resolves `true` when both frames were written and the connection closed
  * cleanly; `false` on any failure (missing socket, connect error, timeout) so
  * the caller can fall back to MCP-notification delivery. Never throws.
  *
- * The same NDJSON frames feed the host inbox sockets of OpenCode, pi and
+ * The same NDJSON frames feed the host inbox sockets of OpenCode, OMP and
  * Antigravity (host-inbox-socket.ts). With an explicit `socketPath` the token
  * comes only from `options`: an inherited Claude Code token must never be
  * written to another agent's socket.

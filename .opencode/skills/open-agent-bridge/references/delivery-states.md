@@ -41,9 +41,9 @@ Any state can also transition directly to `failed` if the delivery attempt exhau
 The recipient's MCP adapter (or an `oab codex start` bridge) sends ACKs automatically:
 
 - `delivered_to_bridge` — sent as soon as the WS channel event is received
-- `displayed_to_client` — sent after the hand-off succeeds: written to Claude Code's inbox socket, turn started on the Codex daemon, written to the OpenCode / pi host inbox socket, or accepted by agy's language server
+- `displayed_to_client` — sent after the hand-off succeeds: written to Claude Code's inbox socket, turn started on the Codex daemon, written to the OpenCode / OMP host inbox socket, or accepted by agy's language server
 
-A failed hand-off on Codex, OpenCode, pi or Antigravity sends no ACK: the message stays pending and the next registry sync retries it. Claude Code falls back to the channel notification.
+A failed hand-off on Codex, OpenCode, OMP or Antigravity sends no ACK: the message stays pending and the next registry sync retries it. Claude Code falls back to the channel notification.
 
 ## Retry and expiry
 

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   buildMcpServerEntry,
   buildCodexMcpAddArgs,
@@ -13,7 +13,9 @@ import {
 describe("buildMcpServerEntry", () => {
   it("injects AGENT_BRIDGE_IDENTITY for a non-global identity", () => {
     const entry = buildMcpServerEntry({ projectPath: "/proj", identity: "dev", mode: "local" });
-    expect(entry.env.AGENT_BRIDGE_PROJECT).toBe("/proj");
+    // buildMcpServerEntry normalizes the project path, so compare with the
+    // platform's resolved form (Windows turns "/proj" into "C:\\proj").
+    expect(entry.env.AGENT_BRIDGE_PROJECT).toBe(resolve("/proj"));
     expect(entry.env.AGENT_BRIDGE_IDENTITY).toBe("dev");
   });
 
@@ -38,6 +40,9 @@ describe("buildMcpServerEntry", () => {
     const entry = buildMcpServerEntry({ projectPath: "/proj", mode: "linked" });
     expect(["open-agent-bridge", "oab"]).toContain(entry.command);
     expect(entry.args).toEqual(["mcp", "start"]);
+  });
+  it("can disable OMP's lazy MCP entry when the extension owns its connection", () => {
+    expect(buildMcpServerEntry({ projectPath: "/proj", mode: "local", enabled: false }).enabled).toBe(false);
   });
 });
 
@@ -144,12 +149,21 @@ describe("writeMcpConfig", () => {
     expect(cfg.mcpServers[MCP_SERVER_NAME]).toBeDefined();
   });
 
-  it("overwrites a malformed file instead of throwing", () => {
-    writeFileSync(target, "{ not json", "utf-8");
+  it("refuses to overwrite a malformed file: names the path and parse failure, bytes untouched", () => {
+    const original = "{ not json";
+    writeFileSync(target, original, "utf-8");
     const entry = buildMcpServerEntry({ projectPath: dir, mode: "local" });
-    expect(() => writeMcpConfig(target, entry)).not.toThrow();
-    const cfg = JSON.parse(readFileSync(target, "utf-8"));
-    expect(cfg.mcpServers[MCP_SERVER_NAME]).toBeDefined();
+    let error: unknown;
+    try {
+      writeMcpConfig(target, entry);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain(target);
+    expect(message).toMatch(/invalid JSON/i);
+    expect(readFileSync(target, "utf-8")).toBe(original);
   });
 
   it("preserves top-level keys other than mcpServers", () => {

@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
+import type { AddressInfo } from "node:net";
+import { WebSocket, WebSocketServer } from "ws";
 import { CodexAppServerClient, type InjectionContext } from "./codex-app-server-client.js";
 import { ChannelTransport } from "./channel-transport.js";
 import { ChannelClientRuntime } from "./channel-client-runtime.js";
@@ -10,7 +12,17 @@ import { BoundedIdSet } from "./bounded-id-set.js";
 import { RegistryClient } from "./registry-client.js";
 import { buildInjectionPrompt } from "./injection-prompt.js";
 import { loadPromptTemplate } from "./prompt-template.js";
-import type { ChannelMessage } from "../types/messages.js";
+import { codexSessionBindingPath, removeSessionBinding, writeSessionBinding } from "./native-session.js";
+import { POST_ACCEPT_FAILURE, PRE_NATIVE_FAILURE } from "./delivery-status.js";
+import type { AgentRegistration, ChannelMessage } from "../types/messages.js";
+
+/** Complete MCP stdio entry the app-server must launch. Supplying command,
+ *  args AND env together avoids Codex creating an invalid env-only entry. */
+export interface McpServerLaunchConfig {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
 
 export interface CodexAppServerBridgeOptions {
   registryUrl?: string;
@@ -21,6 +33,12 @@ export interface CodexAppServerBridgeOptions {
   appServerPort?: number;
   /** Reasoning effort for channel turns; `ultra` = proactive sub-agent delegation. */
   effort?: string;
+  /** Create a bridge-owned thread (default true, headless app-bridge). Set
+   *  false for `oab codex start`: the TUI's native thread is adopted, so
+   *  resume/new/fork keep the user's real session addressable. */
+  ownThread?: boolean;
+  /** Complete open-agent-bridge MCP entry for the app-server's `-c` override. */
+  mcpServer?: McpServerLaunchConfig;
 }
 
 interface QueuedMessage {
@@ -56,6 +74,13 @@ export class CodexAppServerBridge extends EventEmitter {
   private readonly registryUrl: string;
   private readonly projectPath: string;
   private readonly appServerPort: number;
+  private readonly ownThread: boolean;
+  private readonly mcpServer: McpServerLaunchConfig | null;
+  /** WebSocket proxy the launched TUI connects through. It observes the TUI's
+   *  own thread/start|resume|fork request/response, which is the exact native
+   *  thread context — not a broadcast/status guess. */
+  private tuiProxy: WebSocketServer | null = null;
+  private tuiProxyPort: number | null = null;
 
   private readonly client: CodexAppServerClient;
   private readonly channelTransport: ChannelTransport;
@@ -94,6 +119,8 @@ export class CodexAppServerBridge extends EventEmitter {
     this.projectPath = options.projectPath ?? process.cwd();
     this.identity = options.identity ?? process.env["AGENT_BRIDGE_IDENTITY"] ?? "global";
     this.appServerPort = options.appServerPort ?? 4500;
+    this.ownThread = options.ownThread ?? true;
+    this.mcpServer = options.mcpServer ?? null;
 
     this.client = new CodexAppServerClient({
       appServerUrl: `ws://127.0.0.1:${this.appServerPort}`,
@@ -102,6 +129,7 @@ export class CodexAppServerBridge extends EventEmitter {
       // permissions explicitly instead of inheriting whatever the TUI negotiated.
       sandbox: "read-only",
       effort: options.effort ?? null,
+      ownThread: options.ownThread ?? true,
     });
 
     this.channelTransport = new ChannelTransport({ registryUrl: this.registryUrl });
@@ -120,6 +148,7 @@ export class CodexAppServerBridge extends EventEmitter {
     threadId: string | null;
     turnInProgress: boolean;
     appServerWsUrl: string;
+    tuiWsUrl: string | null;
     queueSize: number;
   } {
     return {
@@ -127,6 +156,7 @@ export class CodexAppServerBridge extends EventEmitter {
       threadId: this.client.currentThreadId,
       turnInProgress: this.client.turnInProgress,
       appServerWsUrl: `ws://127.0.0.1:${this.appServerPort}`,
+      tuiWsUrl: this.tuiProxyPort ? `ws://127.0.0.1:${this.tuiProxyPort}` : null,
       queueSize: this.pendingQueue.length,
     };
   }
@@ -140,8 +170,17 @@ export class CodexAppServerBridge extends EventEmitter {
     // 2. Connect bridge client directly to app-server (initialize handshake)
     await this.client.connect();
 
-    // 3. Wire client events
+    // 3. Wire client events + the TUI proxy
     this.wireClientEvents();
+    if (!this.ownThread) {
+      try {
+        await this.startTuiProxy();
+      } catch (err) {
+        // Direct remote still works for the initial thread; only live /new
+        // tracking is lost. Do not fail the whole launch on a proxy bind.
+        console.error(`[Bridge] TUI proxy unavailable: ${err instanceof Error ? err.message : err}`);
+      }
+    }
 
     // 4. Register as client in registry — activateClient now connects WS and waits for open
     await this.registerWithRegistry();
@@ -218,6 +257,13 @@ export class CodexAppServerBridge extends EventEmitter {
       this.noTuiWarningTimer = null;
     }
 
+    for (const client of this.tuiProxy?.clients ?? []) {
+      try { client.terminate(); } catch { /* ignore */ }
+    }
+    this.tuiProxy?.close();
+    this.tuiProxy = null;
+    this.tuiProxyPort = null;
+    removeSessionBinding(codexSessionBindingPath(this.appServerWsUrl));
     this.client.disconnect();
     if (this.appServerProcess && !this.appServerProcess.killed) {
       this.appServerProcess.kill("SIGTERM");
@@ -227,6 +273,95 @@ export class CodexAppServerBridge extends EventEmitter {
         await this.channelRuntime.deactivateClient?.();
       } catch { /* ignore */ }
     }
+  }
+
+  /** `-c` overrides for a complete MCP stdio entry. */
+  private mcpConfigArgs(): string[] {
+    if (!this.mcpServer) return [];
+    const prefix = "mcp_servers.open-agent-bridge";
+    const overrides = [
+      `${prefix}.command=${JSON.stringify(this.mcpServer.command)}`,
+      `${prefix}.args=${JSON.stringify(this.mcpServer.args)}`,
+      ...Object.entries(this.mcpServer.env).map(
+        ([key, value]) => `${prefix}.env.${key}=${JSON.stringify(value)}`,
+      ),
+      `${prefix}.env.AGENT_BRIDGE_CODEX_WS_URL=${JSON.stringify(this.appServerWsUrl)}`,
+    ];
+    return overrides.flatMap((override) => ["-c", override]);
+  }
+
+  /** Proxy the launched TUI's WS. A thread/start|resume|fork response names the
+   *  exact native thread that client is now in, which is the only safe switch
+   *  signal (broadcasts/status changes are shared with subagents/other UIs). */
+  private async startTuiProxy(): Promise<void> {
+    const proxy = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve, reject) => {
+      proxy.once("listening", () => resolve());
+      proxy.once("error", reject);
+    });
+    this.tuiProxy = proxy;
+    this.tuiProxyPort = (proxy.address() as AddressInfo).port;
+    console.error(`[Bridge] TUI thread proxy at ws://127.0.0.1:${this.tuiProxyPort}`);
+    proxy.on("connection", (tui) => this.bridgeTuiSocket(tui));
+  }
+
+  private bridgeTuiSocket(tui: WebSocket): void {
+    const upstream = new WebSocket(this.appServerWsUrl);
+    const pending = new Map<number, string>();
+    const buffered: string[] = [];
+    const forwardToApp = (text: string) => {
+      if (upstream.readyState === WebSocket.OPEN) upstream.send(text);
+      else buffered.push(text);
+    };
+    tui.on("message", (raw) => {
+      const text = raw.toString();
+      try {
+        const message = JSON.parse(text) as { id?: number; method?: string };
+        if (
+          message.id !== undefined &&
+          (message.method === "thread/start" || message.method === "thread/resume" || message.method === "thread/fork")
+        ) {
+          pending.set(message.id, message.method);
+        }
+      } catch {
+        // not JSON — forward verbatim
+      }
+      forwardToApp(text);
+    });
+    upstream.on("open", () => {
+      for (const text of buffered.splice(0)) upstream.send(text);
+    });
+    upstream.on("message", (raw) => {
+      const text = raw.toString();
+      try {
+        const message = JSON.parse(text) as {
+          id?: number;
+          result?: { thread?: { id?: string }; threadId?: string };
+        };
+        if (message.id !== undefined && pending.has(message.id)) {
+          const threadId = message.result?.thread?.id ?? message.result?.threadId;
+          pending.delete(message.id);
+          if (threadId) this.adoptTuiThread(threadId);
+        }
+      } catch {
+        // not JSON
+      }
+      if (tui.readyState === WebSocket.OPEN) tui.send(text);
+    });
+    const closeBoth = () => {
+      try { tui.close(); } catch { /* ignore */ }
+      try { upstream.close(); } catch { /* ignore */ }
+    };
+    tui.on("close", closeBoth);
+    upstream.on("close", closeBoth);
+    tui.on("error", closeBoth);
+    upstream.on("error", closeBoth);
+  }
+
+  private adoptTuiThread(threadId: string): void {
+    if (threadId === this.client.currentThreadId) return;
+    console.error(`[Bridge] TUI selected native thread ${threadId}`);
+    this.client.adoptThreadId(threadId);
   }
 
   // ── App-server spawning ─────────────────────────────────────────────────────
@@ -243,6 +378,9 @@ export class CodexAppServerBridge extends EventEmitter {
     const appServerEnv: NodeJS.ProcessEnv = {
       ...process.env,
       AGENT_BRIDGE_PROJECT: this.projectPath,
+      // The adapter inherits this either from the app-server env or, on builds
+      // that build MCP env from config, from the -c override below.
+      AGENT_BRIDGE_CODEX_WS_URL: listenUrl,
     };
     if (this.identity && this.identity !== "global") {
       appServerEnv.AGENT_BRIDGE_IDENTITY = this.identity;
@@ -250,7 +388,17 @@ export class CodexAppServerBridge extends EventEmitter {
 
     this.appServerProcess = spawn(
       "codex",
-      ["app-server", "--enable", "tui_app_server", "--listen", listenUrl],
+      [
+        "app-server",
+        "--enable",
+        "tui_app_server",
+        "--listen",
+        listenUrl,
+        // Codex builds MCP servers from their declaration. An env-only `-c`
+        // creates an entry without a transport, so pass the COMPLETE entry
+        // (command + args + env) that this launch actually needs.
+        ...this.mcpConfigArgs(),
+      ],
       {
         stdio: ["ignore", "pipe", "pipe"],
         cwd: this.projectPath,
@@ -303,6 +451,8 @@ export class CodexAppServerBridge extends EventEmitter {
         try {
           await this.client.connect();
           this.clientReconnects = 0;
+          this.writeSessionBindingFile();
+          await this.ensureRegistrationSession();
           console.error("[Bridge] reconnected to app-server");
           this.drainQueue();
         } catch (err) {
@@ -342,6 +492,8 @@ export class CodexAppServerBridge extends EventEmitter {
           this.client.disconnect();
           await this.spawnAppServer();
           await this.client.connect();
+          this.writeSessionBindingFile();
+          await this.ensureRegistrationSession();
           console.error("[Bridge] app-server restarted and reconnected");
           this.drainQueue();
         } catch (err) {
@@ -374,6 +526,8 @@ export class CodexAppServerBridge extends EventEmitter {
   private wireClientEvents(): void {
     this.client.on("threadDetected", (threadId) => {
       console.error(`[Bridge] Thread detected: ${threadId}`);
+      this.writeSessionBindingFile();
+      void this.ensureRegistrationSession();
       this.drainQueue();
     });
 
@@ -386,6 +540,18 @@ export class CodexAppServerBridge extends EventEmitter {
       void this.drainQueue();
     });
 
+    this.client.on("injectionAccepted", (ctx) => {
+      void this.channelTransport.postChannelAck({
+        conversationId: ctx.conversationId,
+        messageId: ctx.messageId,
+        attemptCount: ctx.attemptCount,
+        state: "displayed_to_client",
+        actorId: this.clientAgentId ?? "codex-app-bridge",
+        actorType: "bridge",
+        detail: "turn accepted by the native Codex thread",
+      });
+    });
+
     this.client.on("agentMessage", (text, ctx) => {
       if (!ctx) return;
       console.error(`[Bridge] agentMessage captured (${text.length} chars), sending reply`);
@@ -394,14 +560,23 @@ export class CodexAppServerBridge extends EventEmitter {
 
     // The message was already acked displayed_to_client when turn/start went
     // out; without this a rejected or failed turn leaves the sender waiting forever.
-    this.client.on("injectionRejected", (ctx, reason) => {
+    this.client.on("injectionRejected", (ctx, reason, kind) => {
+      if (kind === "rejected") {
+        // turn/start itself was refused: the native session never accepted it,
+        // so a manual resend is safe (and must bypass the in-memory dedup).
+        this.injectedMessageIds.delete(ctx.messageId);
+      }
       void this.channelTransport.postChannelAck({
         conversationId: ctx.conversationId,
         messageId: ctx.messageId,
+        attemptCount: ctx.attemptCount,
         state: "failed",
         actorId: this.clientAgentId ?? "codex-app-bridge",
         actorType: "bridge",
-        detail: `Codex could not run the turn: ${reason}`,
+        detail:
+          kind === "rejected"
+            ? `${PRE_NATIVE_FAILURE} Codex rejected turn/start: ${reason}`
+            : `${POST_ACCEPT_FAILURE} Codex turn failed after acceptance: ${reason}`,
       });
     });
 
@@ -413,12 +588,41 @@ export class CodexAppServerBridge extends EventEmitter {
 
   // ── Registry client setup ───────────────────────────────────────────────────
 
-  private async registerWithRegistry(): Promise<void> {
-    const projectName = basename(this.projectPath);
-    this.clientAgentId = this.buildClientAgentId();
+  private get appServerWsUrl(): string {
+    return `ws://127.0.0.1:${this.appServerPort}`;
+  }
 
-    const registration = {
-      agentId: this.clientAgentId,
+  /** Publish the exact thread id for the MCP adapter(s) running inside this
+   *  app-server. Keyed by the explicit WS endpoint, so a different launch (or
+   *  a different app-server) can never read it. */
+  private writeSessionBindingFile(): void {
+    const threadId = this.client.currentThreadId;
+    if (!threadId) return;
+    writeSessionBinding(codexSessionBindingPath(this.appServerWsUrl), {
+      version: 1,
+      client: "codex",
+      sessionId: threadId,
+      endpoint: this.appServerWsUrl,
+      projectPath: this.projectPath,
+      updatedAt: Date.now(),
+    });
+  }
+
+  private async registerWithRegistry(): Promise<void> {
+    this.writeSessionBindingFile();
+    this.clientAgentId = this.buildClientAgentId(this.client.currentThreadId);
+    await this.channelRuntime.activateClient(this.buildRegistration());
+    if (!this.client.currentThreadId) {
+      console.error("[Bridge] Waiting for the Codex TUI to create/resume its native thread...");
+    }
+    console.error(`[Bridge] Registered with registry as ${this.clientAgentId}`);
+  }
+
+  private buildRegistration(): AgentRegistration {
+    const projectName = basename(this.projectPath);
+    const threadId = this.client.currentThreadId;
+    return {
+      agentId: this.clientAgentId!,
       name: projectName,
       url: "",
       wsUrl: "",
@@ -442,21 +646,41 @@ export class CodexAppServerBridge extends EventEmitter {
         skills: [],
       },
       registeredAt: Date.now(),
-      entryType: "client" as const,
+      entryType: "client",
       identity: this.identity,
       clientInfo: { clientName: "codex", clientVersion: "app-server-bridge" },
+      ...(threadId
+        ? { session: { client: "codex", id: threadId, transport: { kind: "ws", endpoint: this.appServerWsUrl } } }
+        : { sessionStatus: "unbound" as const }),
     };
-
-    await this.channelRuntime.activateClient(registration);
-    console.error(`[Bridge] Registered with registry as ${this.clientAgentId}`);
   }
 
-  private buildClientAgentId(): string {
+  private buildClientAgentId(threadId: string | null): string {
+    const subject = threadId
+      ? `codex-app-bridge\n${this.identity}\n${threadId}`
+      : `codex-app-bridge\n${this.projectPath}\n${this.identity}\nunbound`;
     const hash = createHash("sha1")
-      .update(`codex-app-bridge\n${this.projectPath}\n${this.identity}`)
+      .update(subject)
       .digest("hex")
       .slice(0, 12);
     return `client-codex-bridge-${hash}`;
+  }
+
+  /** Follow a TUI-created thread (legacy mode) with a new exact address. */
+  private async ensureRegistrationSession(): Promise<void> {
+    const threadId = this.client.currentThreadId;
+    if (!threadId) return;
+    this.writeSessionBindingFile();
+    const nextAgentId = this.buildClientAgentId(threadId);
+    if (nextAgentId === this.clientAgentId) return;
+    console.error(`[Bridge] Exact thread changed: ${this.clientAgentId} → ${nextAgentId}`);
+    this.clientAgentId = nextAgentId;
+    try {
+      await this.channelRuntime.deactivateClient();
+      await this.channelRuntime.activateClient(this.buildRegistration());
+    } catch (err) {
+      console.error(`[Bridge] re-registering the new thread failed: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   // ── Runtime event wiring ───────────────────────────────────────────────────
@@ -477,6 +701,8 @@ export class CodexAppServerBridge extends EventEmitter {
       // Dedup: the same channel.message can arrive multiple times — e.g. when the
       // sender retries `POST /channel/messages`, when a conversation is revived,
       // or when a sync replays a snapshot that overlaps with live broadcasts.
+      // A validated manual resend carries attemptCount > 1 and is allowed.
+      if ((message.attemptCount ?? 1) > 1) this.injectedMessageIds.delete(message.messageId);
       if (this.injectedMessageIds.has(message.messageId)) {
         console.error(
           `[Bridge] Skipping already-injected ${message.messageId} (conv: ${message.conversationId})`,
@@ -560,6 +786,10 @@ export class CodexAppServerBridge extends EventEmitter {
   // ── Message injection ───────────────────────────────────────────────────────
 
   private enqueueOrInject(message: ChannelMessage): void {
+    // A validated manual resend (attemptCount > 1) must bypass the dedup that
+    // blocked the original failed attempt; retries are only issued by the
+    // registry after pre-native failure proof.
+    if ((message.attemptCount ?? 1) > 1) this.injectedMessageIds.delete(message.messageId);
     if (this.pendingQueue.some((item) => item.message.messageId === message.messageId)) {
       console.error(`[Bridge] Skipping already-queued ${message.messageId}`);
       return;
@@ -580,6 +810,7 @@ export class CodexAppServerBridge extends EventEmitter {
     const ctx: InjectionContext = {
       conversationId: message.conversationId,
       messageId: message.messageId,
+      attemptCount: message.attemptCount,
       fromAgentId: message.fromAgentId,
       expectsResponse: message.expectsResponse === true,
     };
@@ -599,9 +830,10 @@ export class CodexAppServerBridge extends EventEmitter {
         conversationId: message.conversationId,
         messageId: message.messageId,
         state: "displayed_to_client",
+        attemptCount: message.attemptCount,
         actorId: this.clientAgentId ?? "codex-app-bridge",
         actorType: "bridge",
-        detail: "Submitted to Codex app-server via turn/start",
+        detail: "turn/start sent to Codex app-server",
       });
     }
   }

@@ -1,11 +1,11 @@
 ---
 name: open-agent-bridge
-description: "Use when sending or replying to channel messages between agents (Claude Code, OpenCode, Codex, pi, Antigravity). Activate when: list_agents, message_client_session, channel_inbox, or reply MCP tools are needed; when an open-agent-bridge channel message arrives as a new turn; when deliveryState shows delivered_to_bridge stuck; when routing to inner clients vs bridge peers; when authoring code that uses the agent-bridge MCP tools or ChannelMessage protocol; when setting up the registry, MCP config, or bridge daemons."
+description: "Use when sending or replying to channel messages between agents (Claude Code, OpenCode, Codex, OMP, Antigravity). Activate when: list_agents, message_client_session, channel_inbox, or reply MCP tools are needed; when an open-agent-bridge channel message arrives as a new turn; when deliveryState shows delivered_to_bridge stuck; when routing to inner clients vs bridge peers; when authoring code that uses the agent-bridge MCP tools or ChannelMessage protocol; when setting up the registry, MCP config, or bridge daemons."
 ---
 
 # open-agent-bridge
 
-Local communication hub for AI agents. Claude Code, Codex, OpenCode, pi, and Antigravity (`agy`) exchange messages through a central registry over MCP tools and WebSocket channels. An incoming message starts a new turn in the receiver's live session; the receiver answers with `reply`.
+Local communication hub for AI agents. Claude Code, Codex, OpenCode, OMP, and Antigravity (`agy`) exchange messages through a central registry over MCP tools and WebSocket channels. An incoming message starts a new turn in the receiver's live session; the receiver answers with `reply`.
 
 ## When to use
 
@@ -64,7 +64,7 @@ The adapter resolves the best target automatically:
 1. `clientId` provided → direct lookup, no resolution
 2. Only `conversationId` provided → resolved from conversation history
 3. `project` provided → filter by project path/name
-4. Multiple matches → bridge daemons win (priority -1), then: claude-code > opencode > antigravity > codex > others (pi)
+4. Multiple matches → bridge daemons win (priority -1), then: claude-code > opencode > antigravity > codex > others (e.g. OMP)
 
 Codex inner MCP clients (`client-codex-mcp-client-*`) are auto-redirected to their bridge daemon when an `oab codex start` bridge exists. Never substitute `replyWith.agentId` manually — the adapter handles re-routing.
 
@@ -78,7 +78,7 @@ queued
       → failed            (delivery or reply failed)
 ```
 
-If `delivered_to_bridge` does not advance: the recipient's in-host piece (OpenCode plugin, pi extension, agy plugin + `attach`) is missing or the session is busy. Run `open-agent-bridge doctor` and see `references/troubleshooting.md`.
+If `delivered_to_bridge` does not advance: the recipient's in-host piece (OpenCode plugin, OMP extension, agy plugin + `attach`) is missing or the session is busy. Run `open-agent-bridge doctor` and see `references/troubleshooting.md`.
 
 ## Anti-patterns
 

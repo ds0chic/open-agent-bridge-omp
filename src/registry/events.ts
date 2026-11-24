@@ -6,6 +6,7 @@ export type RegistryEventType =
   | "agent.deregistered"
   | "agent.heartbeat"
   | "agent.unhealthy"
+  | "agent.updated"
   | "agent.removed"
   | "task.update"
   | "agent.message"

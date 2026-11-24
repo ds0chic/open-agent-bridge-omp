@@ -109,8 +109,13 @@ export function registerOpenCodeCommand(program: Command): void {
         if (existsSync(destPkg)) {
           try {
             mergedPkg = JSON.parse(readFileSync(destPkg, "utf-8")) as Record<string, unknown>;
-          } catch {
-            // overwrite malformed
+          } catch (err) {
+            // Parse failure is not "no manifest": leave the user's file untouched.
+            console.error(
+              chalk.red("✗") +
+                ` ${destPkg}: invalid JSON — refusing to overwrite (${err instanceof Error ? err.message : String(err)})`,
+            );
+            process.exit(1);
           }
         }
         const pluginPkg = JSON.parse(readFileSync(srcPkg, "utf-8")) as Record<string, unknown>;

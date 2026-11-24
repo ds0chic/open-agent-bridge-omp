@@ -21,7 +21,10 @@ describe("ChannelStore — self-heal on readonly DB", () => {
   });
 
   afterEach(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
+    // SQLite keeps the DB file open on Windows; close it before deleting and
+    // let rmSync retry the transient EPERM/EBUSY a scanning process can cause.
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it("reopens and retries when a write hits 'attempt to write a readonly database'", () => {
@@ -63,7 +66,10 @@ describe("ChannelStore — createMessage idempotency", () => {
   });
 
   afterEach(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
+    // SQLite keeps the DB file open on Windows; close it before deleting and
+    // let rmSync retry the transient EPERM/EBUSY a scanning process can cause.
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it("returns created=true for a fresh messageId and persists it", () => {
@@ -131,7 +137,10 @@ describe("ChannelStore — deleteConversationsOlderThan", () => {
   });
 
   afterEach(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
+    // SQLite keeps the DB file open on Windows; close it before deleting and
+    // let rmSync retry the transient EPERM/EBUSY a scanning process can cause.
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it("removes conversations whose latest message is older than the cutoff", () => {
@@ -232,7 +241,10 @@ describe("ChannelStore — findExpiredAwaitingReply", () => {
   });
 
   afterEach(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
+    // SQLite keeps the DB file open on Windows; close it before deleting and
+    // let rmSync retry the transient EPERM/EBUSY a scanning process can cause.
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it("returns messages past their expiresAt with no terminal ack", () => {

@@ -18,7 +18,7 @@ Priority -1 (highest): bridge daemons
 
 Priority 0–N (by position):
   "claude-code", "claude", "opencode", "antigravity", "agy", "codex-cli", "codex"
-  anything else (e.g. pi) sorts last
+  anything else (e.g. OMP) sorts last
 ```
 
 Bridge daemons win over inner MCP clients in the same project. Pass `clientId` (or `clientType`) to pick a specific session.

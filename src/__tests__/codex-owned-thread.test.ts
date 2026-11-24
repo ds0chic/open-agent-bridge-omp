@@ -17,6 +17,7 @@ type Internals = {
   currentThreadId: string | null;
   ownsThread: boolean;
   turnInProgress: boolean;
+  adoptThreadId: (id: string) => void;
 };
 
 function clientWithStub(
@@ -81,13 +82,37 @@ describe("CodexAppServerClient — bridge-owned thread", () => {
     expect(client.turnInProgress).toBe(false);
   });
 
-  it("still follows the TUI thread when we do not own one (no regression)", () => {
+  it("ignores broadcast thread/started until the proxy adopts the TUI thread", () => {
     const client = new CodexAppServerClient() as unknown as Internals;
 
     client.handleNotification({ method: "thread/started", params: { thread: { id: "tui-9" } } });
+    expect(client.currentThreadId).toBeNull();
 
-    expect(client.ownsThread).toBe(false);
+    client.adoptThreadId("tui-9");
     expect(client.currentThreadId).toBe("tui-9");
+  });
+
+  it("never moves delivery from broadcast thread/started, turn/started or status", () => {
+    const client = new CodexAppServerClient();
+    const subject = client as unknown as Internals;
+    client.adoptThreadId("tui-1");
+    const seen: string[] = [];
+    client.on("threadDetected", (id: string) => seen.push(id));
+
+    subject.handleNotification({ method: "thread/started", params: { thread: { id: "fork-1", forkedFromId: "tui-1" } } });
+    subject.handleNotification({ method: "thread/started", params: { thread: { id: "other-ui" } } });
+    subject.handleNotification({
+      method: "thread/started",
+      params: { thread: { id: "sub-1", parentThreadId: "tui-1", agentRole: "explorer" } },
+    });
+    subject.handleNotification({ method: "turn/started", params: { threadId: "other-ui", turn: { id: "t-1" } } });
+    subject.handleNotification({
+      method: "thread/status/changed",
+      params: { threadId: "other-ui", status: { type: "active" } },
+    });
+
+    expect(client.currentThreadId).toBe("tui-1");
+    expect(seen).toEqual([]);
   });
 
   it("reads the turn id from params.turn.id, with the flat form as fallback", () => {

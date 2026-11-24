@@ -38,7 +38,6 @@ export class PromptExecuteSkill extends BaseSkill<Input, Output> {
     context.log("info", `Rendering prompt template (${input.template.length} chars)`);
 
     const variables = input.variables ?? {};
-    const placeholders = [...input.template.matchAll(PLACEHOLDER_REGEX)].map((m) => m[1]);
     const variablesUsed: string[] = [];
     const variablesMissing: string[] = [];
 

@@ -106,11 +106,7 @@ export async function runMcpServer(options = {}) {
 		return body;
 	}
 
-	registerSelf().catch(() => {});
-	const heartbeat = setInterval(() => {
-		call(`/agents/${encodeURIComponent(selfId)}/heartbeat`, { method: "POST" }).catch(() => {});
-	}, 30_000);
-	heartbeat.unref?.();
+	const HEARTBEAT_MS = 10_000;
 
 	async function registerSelf() {
 		await call("/agents", {
@@ -118,6 +114,45 @@ export async function runMcpServer(options = {}) {
 			body: JSON.stringify({ agentId: selfId, kind: "mcp", name: selfName, identity, pid: process.pid, host: "127.0.0.1" }),
 		});
 	}
+
+	function reportFailure(operation, error) {
+		logger.error?.(
+			`[mcp] ${operation} ${selfId} at ${registryUrl} failed: ${String(error?.message ?? error)}`,
+		);
+	}
+
+	// One periodic tick both refreshes the heartbeat and re-upserts the session:
+	// an upsert restores the row after a hub restart with a fresh database, and
+	// retries an initial registration once an unreachable hub comes back.
+	let registeredOnce = false;
+	async function heartbeatTick() {
+		try {
+			const rows = await call(`/agents?identity=${encodeURIComponent(identity)}&includeOffline=true`);
+			if (registeredOnce && !rows.some((row) => row.agentId === selfId)) {
+				reportFailure("re-register", `${selfId} is missing from the hub (hub restarted with a fresh database?)`);
+			}
+		} catch {
+			// The upsert below reports an unreachable hub once, with operation/target/error.
+		}
+		try {
+			await registerSelf();
+			registeredOnce = true;
+		} catch (error) {
+			registeredOnce = false;
+			reportFailure("register", error);
+		}
+		try {
+			await call(`/agents/${encodeURIComponent(selfId)}/heartbeat`, { method: "POST" });
+		} catch (error) {
+			reportFailure("heartbeat", error);
+		}
+	}
+
+	void heartbeatTick();
+	const heartbeat = setInterval(() => {
+		void heartbeatTick();
+	}, HEARTBEAT_MS);
+	heartbeat.unref?.();
 
 	async function listAgents(args = {}) {
 		await registerSelf().catch(() => {});
@@ -137,9 +172,19 @@ export async function runMcpServer(options = {}) {
 	async function resolveTarget(args) {
 		const agents = await listAgents({ includeOffline: true });
 		if (args.clientId) {
-			const found = agents.find((agent) => agent.agentId === args.clientId || agent.agentId.startsWith(args.clientId));
-			if (!found) throw new Error(`no session matches clientId "${args.clientId}"`);
-			return found;
+			const wanted = String(args.clientId);
+			const exact = agents.find((agent) => agent.agentId === wanted);
+			if (exact) return exact;
+			const matches = agents.filter((agent) => agent.agentId.startsWith(wanted));
+			if (matches.length === 0) throw new Error(`no session matches clientId "${wanted}"`);
+			if (matches.length > 1) {
+				throw new Error(
+					`clientId "${wanted}" is ambiguous: matches ${matches.length} sessions (${matches
+						.map((agent) => agent.agentId)
+						.join(", ")})`,
+				);
+			}
+			return matches[0];
 		}
 		if (!args.project) throw new Error("clientId or project is required");
 		const needle = String(args.project).toLowerCase();
@@ -149,6 +194,13 @@ export async function runMcpServer(options = {}) {
 				(agent.project?.toLowerCase().includes(needle) || agent.name?.toLowerCase().includes(needle)),
 		);
 		if (matches.length === 0) throw new Error(`no session matches project "${args.project}"`);
+		if (matches.length > 1) {
+			throw new Error(
+				`project "${args.project}" is ambiguous: matches ${matches.length} sessions (${matches
+					.map((agent) => agent.agentId)
+					.join(", ")})`,
+			);
+		}
 		return matches[0];
 	}
 
@@ -192,6 +244,18 @@ export async function runMcpServer(options = {}) {
 			case "reply": {
 				if (!args.messageId) throw new Error("messageId is required");
 				const original = await call(`/channel/messages/${encodeURIComponent(args.messageId)}`);
+				if (original.identity !== undefined && original.identity !== identity) {
+					throw new Error(
+						`message "${args.messageId}" belongs to identity "${original.identity}", not "${identity}"`,
+					);
+				}
+				// A directed message may only be answered by its addressee; broadcasts
+				// (no toAgentId) may be answered from the inbox that surfaced them.
+				if (original.toAgentId && original.toAgentId !== selfId) {
+					throw new Error(
+						`message "${args.messageId}" is addressed to "${original.toAgentId}", not this MCP client "${selfId}"`,
+					);
+				}
 				const body = await call("/channel/messages", {
 					method: "POST",
 					body: JSON.stringify({

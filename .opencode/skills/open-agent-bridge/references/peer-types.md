@@ -10,7 +10,7 @@ Each registry entry is classified with a `peerType` (`src/mcp/adapter.ts::getPee
 | `codex-inner` | `[Codex inner]` | Codex app-server daemon, into the live TUI | codex ≥ 0.162 |
 | `codex-bridge` | `[Codex bridge]` | `turn/start` into the bridge's own thread | `oab codex start` (headless / older Codex) |
 | `opencode-code` | `[OpenCode]` | OpenCode plugin: host inbox socket → `session.prompt` (`delivery: "queue"`) | `oab opencode install-plugin` |
-| `pi-code` | `[pi]` | pi extension: host inbox socket → `sendMessage` (follow-up turn) | `oab pi install-extension` |
+| `omp-code` | `[OMP]` | OMP extension: host inbox socket → `sendMessage` (follow-up turn) | `oab omp install-extension` |
 | `antigravity-inner` | `[Antigravity inner]` | agy's language server, `SendUserCascadeMessage` (`WHEN_IDLE`) | `oab antigravity install-plugin` + a one-time `attach` |
 | `opencode-bridge` | `[OpenCode bridge]` | Legacy: the old OpenCode 1 plugin registered itself as a bridge | — |
 | `dashboard-ui` | `[Dashboard UI]` | WS event in the chat panel | — |
@@ -24,7 +24,7 @@ Each registry entry is classified with a `peerType` (`src/mcp/adapter.ts::getPee
 
 **OpenCode** registers one entry. Its plugin (`<plugins>/open-agent-bridge/index.ts`) queues each message in the session in use; with the terminal on its home screen it uses an `open-agent-bridge` session, and the terminal half (`tui.ts`, OpenCode 2) opens it.
 
-**pi** registers one entry. Its extension starts the turn as a follow-up, so a running turn is not interrupted.
+**OMP** registers one entry. Its extension starts the turn as a follow-up, so a running turn is not interrupted.
 
 **Antigravity (`agy`)** registers one entry. The plugin's SessionStart hook asks agy's agent to run `open-agent-bridge antigravity attach` once, because only commands agy's agent runs receive the language-server token. Until then the Stop hook delivers pending messages at the end of each turn.
 
@@ -38,7 +38,7 @@ Each registry entry is classified with a `peerType` (`src/mcp/adapter.ts::getPee
 [Claude Code]        another     [f3a4b5c6]
 [Codex inner]        other-proj  [c9d0e1f2]
 [OpenCode]           my-project  [a1b2c3d4]
-[pi]                 my-project  [8530439a]
+[OMP]                my-project  [8530439a]
 [Antigravity inner]  my-project  [1f1766de]
 ```
 

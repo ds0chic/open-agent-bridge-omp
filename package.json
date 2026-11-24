@@ -17,7 +17,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc && cp src/client/opencode-plugin/agent-bridge.ts src/client/opencode-plugin/tui.ts dist/client/opencode-plugin/ && cp src/client/opencode-plugin/package.json dist/client/opencode-plugin/package.json && mkdir -p dist/client/pi-extension && cp src/client/pi-extension/agent-bridge.ts dist/client/pi-extension/agent-bridge.ts && mkdir -p dist/client/omp-extension && cp src/client/omp-extension/agent-bridge.ts dist/client/omp-extension/agent-bridge.ts",
+    "build": "tsc -p tsconfig.build.json && node scripts/build-assets.mjs",
     "dev": "tsx src/cli/index.ts",
     "start": "node dist/cli/index.js",
     "clean": "rm -rf dist",

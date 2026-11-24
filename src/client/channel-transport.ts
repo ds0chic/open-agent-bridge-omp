@@ -102,7 +102,14 @@ export class ChannelTransport {
     });
 
     if (!response.ok) {
-      throw new Error(`Channel message failed: ${response.status}`);
+      let detail = "";
+      try {
+        const body = (await response.json()) as { error?: unknown };
+        if (typeof body.error === "string") detail = ` — ${body.error}`;
+      } catch {
+        // non-JSON error body
+      }
+      throw new Error(`Channel message failed: ${response.status}${detail}`);
     }
 
     return response.json() as Promise<ChannelMessage>;

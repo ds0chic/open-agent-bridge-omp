@@ -4,6 +4,15 @@ import { ChannelTransport } from "./channel-transport.js";
 import { ConversationSessionStore, type ConversationSessionState, type ListedConversationSession, type ResolvedReplyContext } from "./conversation-session-store.js";
 import type { AgentMessage, AgentRegistration, ChannelAck, ChannelDeliveryState, ChannelMessage } from "../types/messages.js";
 
+const SLOW_RECONNECT_DELAY_MS = 10_000;
+/** After the fast activation budget is spent, keep trying at this interval
+ *  (10–30 s band) until registration succeeds or the client is deactivated. */
+const ACTIVATION_SLOW_PROBE_MS = 10_000;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface ChannelClientRuntimeOptions {
   transport: ChannelTransport;
   reconnectDelayMs?: number;
@@ -30,6 +39,7 @@ export interface ChannelReplyResult {
 }
 
 export interface ChannelDeliveryAckInput {
+  attemptCount?: number;
   messageId: string;
   state: ChannelDeliveryState;
   conversationId?: string;
@@ -56,6 +66,10 @@ interface RuntimeEvents {
   "conversation.updated": (state: ConversationSessionState) => void;
   "agent.message": (message: AgentMessage) => void;
   "legacy.notify": (payload: LegacyNotifyPayload) => void;
+  /** Emitted when a slow activation probe finally registers the client. */
+  "activation.recovered": (registration: AgentRegistration) => void;
+  /** Emitted when the registry confirms this client's WS identify. */
+  "ws.identified": () => void;
 }
 
 export class ChannelClientRuntime {
@@ -75,6 +89,7 @@ export class ChannelClientRuntime {
   private currentAgentId: string | null = null;
   private activeRegistration: AgentRegistration | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private activationRecoveryTimer: NodeJS.Timeout | null = null;
 
   constructor(options: ChannelClientRuntimeOptions) {
     this.transport = options.transport;
@@ -124,11 +139,15 @@ export class ChannelClientRuntime {
         },
         onError: () => {
           if (this.ws !== ws) return;
-          this.ws = null;
+          // Do not clear this.ws here. The close event for this same socket
+          // must still pass its identity check and schedule the reconnect.
         },
       });
       this.ws = ws;
-    } catch {
+    } catch (err) {
+      console.error(
+        `[ChannelRuntime] connect failed for ${this.currentAgentId ?? "unidentified"}: ${errorMessage(err)}; retrying`,
+      );
       this.scheduleReconnect();
     }
   }
@@ -201,18 +220,98 @@ export class ChannelClientRuntime {
     if (this.currentAgentId === registration.agentId && this.activeRegistration) {
       return;
     }
+    this.stopActivationRecovery();
     this.activeRegistration = registration;
     this.currentAgentId = registration.agentId;
-    await this.transport.registerClient(registration);
+    try {
+      await this.registerWithRetry(registration);
+    } catch (err) {
+      // The caller sees the fast-budget failure, but the registration stays in
+      // place for a background slow probe: a registry that returns later heals
+      // without a process restart and without blocking the MCP initializer.
+      if (this.destroyed || this.activeRegistration !== registration) throw err;
+      this.scheduleActivationRecovery(registration, heartbeatMs);
+      throw err;
+    }
+    if (this.destroyed || this.activeRegistration !== registration) return;
+    await this.finishActivation(registration, heartbeatMs);
+  }
+
+  /** Connect, wait for identify, and start heartbeating a registered client. */
+  private async finishActivation(registration: AgentRegistration, heartbeatMs: number): Promise<void> {
     // Connect WS now that currentAgentId is set — connectWebSocket will send identify on open.
     this.connect();
     // Wait for the WS to be open (and identify sent) before returning.
     // This prevents the startup race where the agent is HTTP-registered but unreachable via WS.
     await this.waitForConnection(5_000);
+    if (this.destroyed || this.activeRegistration !== registration) return;
     // If the WS was already OPEN before connect() was called (e.g. MCP adapter opens WS in
     // start() before agentId is known), onOpen won't fire again, so identify explicitly here.
     this.identify();
     this.startHeartbeat(heartbeatMs);
+  }
+
+  private stopActivationRecovery(): void {
+    if (this.activationRecoveryTimer) {
+      clearTimeout(this.activationRecoveryTimer);
+      this.activationRecoveryTimer = null;
+    }
+  }
+
+  private scheduleActivationRecovery(registration: AgentRegistration, heartbeatMs: number): void {
+    this.stopActivationRecovery();
+    this.activationRecoveryTimer = setTimeout(() => {
+      this.activationRecoveryTimer = null;
+      void this.probeActivation(registration, heartbeatMs);
+    }, ACTIVATION_SLOW_PROBE_MS);
+    this.activationRecoveryTimer.unref?.();
+  }
+
+  /** Slow activation probe: retries registration indefinitely until the client
+   *  is deactivated or replaced. A success that raced with deactivation removes
+   *  the row it just created instead of resurrecting a stale address. */
+  private async probeActivation(registration: AgentRegistration, heartbeatMs: number): Promise<void> {
+    if (this.destroyed || this.activeRegistration !== registration) return;
+    try {
+      await this.transport.registerClient(registration);
+    } catch (err) {
+      if (this.destroyed || this.activeRegistration !== registration) return;
+      console.error(
+        `[ChannelRuntime] slow activation probe for ${registration.agentId} failed: ${errorMessage(err)}; retrying`,
+      );
+      this.scheduleActivationRecovery(registration, heartbeatMs);
+      return;
+    }
+    if (this.destroyed || this.activeRegistration !== registration) {
+      try {
+        await this.transport.deregisterClient(registration.agentId);
+      } catch {
+        // Best effort: the replacement/deactivation path already owns cleanup.
+      }
+      return;
+    }
+    await this.finishActivation(registration, heartbeatMs);
+    if (this.destroyed || this.activeRegistration !== registration) return;
+    console.error(`[ChannelRuntime] activation recovered for ${registration.agentId}`);
+    this.emitter.emit("activation.recovered", registration);
+  }
+
+  /** Bounded retry for a transient registry rejection during activation/rebind.
+   *  Recovery's rebind repro holds the 500 for 3 s, so the backoff must span
+   *  that window: 6 attempts over ~7.7 s, then surface the failure. */
+  private async registerWithRetry(registration: AgentRegistration): Promise<void> {
+    const retryDelaysMs = [200, 500, 1_000, 2_000, 4_000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.transport.registerClient(registration);
+        return;
+      } catch (err) {
+        if (attempt >= retryDelaysMs.length) throw err;
+        const waiter = Promise.withResolvers<void>();
+        setTimeout(waiter.resolve, retryDelaysMs[attempt]);
+        await waiter.promise;
+      }
+    }
   }
 
   private waitForConnection(timeoutMs: number): Promise<void> {
@@ -237,6 +336,7 @@ export class ChannelClientRuntime {
   }
 
   async deactivateClient(): Promise<void> {
+    this.stopActivationRecovery();
     this.stopHeartbeat();
     const agentId = this.currentAgentId;
     this.activeRegistration = null;
@@ -247,6 +347,23 @@ export class ChannelClientRuntime {
       } catch {
         // Ignore cleanup errors.
       }
+    }
+  }
+
+  /** Re-register + re-identify on an already-open socket. Used after a
+   *  registry restart: the new process has neither the row nor the WS mapping
+   *  until the client announces itself, and waiting for the 30s heartbeat leaves
+   *  a healthy-looking target that cannot receive for that whole window. */
+  async refreshRegistration(): Promise<void> {
+    if (!this.currentAgentId || !this.activeRegistration) return;
+    try {
+      await this.transport.registerClient(this.activeRegistration);
+      this.identify();
+    } catch (err) {
+      console.error(
+        `[ChannelRuntime] refresh re-register for ${this.currentAgentId} failed: ${errorMessage(err)}; ` +
+          "next heartbeat/reconnect retries",
+      );
     }
   }
 
@@ -360,6 +477,7 @@ export class ChannelClientRuntime {
       actorType: input.actorType ?? "client",
       timestamp: Date.now(),
       detail: input.detail,
+      ...(input.attemptCount !== undefined ? { attemptCount: input.attemptCount } : {}),
     };
 
     await this.transport.postChannelAck(ack);
@@ -372,6 +490,7 @@ export class ChannelClientRuntime {
 
   async destroyRuntime(): Promise<void> {
     this.destroyed = true;
+    this.stopActivationRecovery();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -388,14 +507,18 @@ export class ChannelClientRuntime {
       if (!this.currentAgentId) return;
       try {
         await this.transport.sendHeartbeat(this.currentAgentId);
-      } catch {
+      } catch (err) {
+        console.error(`[ChannelRuntime] heartbeat failed for ${this.currentAgentId}: ${errorMessage(err)}`);
         if (this.activeRegistration) {
           try {
             await this.transport.registerClient(this.activeRegistration);
             // Re-identify on existing WS so agentWsMap is updated in registry
             this.identify();
-          } catch {
-            // Ignore; next heartbeat/reconnect will try again.
+          } catch (registerErr) {
+            console.error(
+              `[ChannelRuntime] re-register ${this.currentAgentId} after heartbeat failure failed: ` +
+                `${errorMessage(registerErr)}; next heartbeat/reconnect retries`,
+            );
           }
         }
       }
@@ -411,11 +534,17 @@ export class ChannelClientRuntime {
 
   private scheduleReconnect(): void {
     if (this.destroyed || this.reconnectTimer) return;
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) return;
+    if (this.maxReconnectAttempts <= 0) return;
+    const slowProbe = this.reconnectAttempts >= this.maxReconnectAttempts;
     this.reconnectAttempts++;
-    const baseDelay = this.reconnectDelayMs * Math.pow(1.5, this.reconnectAttempts - 1);
+    // Fast exponential retries up to the budget, then one flat slow probe
+    // forever so a registry that returns later is still picked up. 10 s is 2x
+    // the default base delay: fast self-heal at a small, bounded load.
+    const baseDelay = slowProbe
+      ? SLOW_RECONNECT_DELAY_MS
+      : this.reconnectDelayMs * Math.pow(1.5, this.reconnectAttempts - 1);
     const jitter = Math.random() * 1_000;
-    const delay = Math.min(baseDelay + jitter, 30_000);
+    const delay = Math.min(baseDelay + jitter, slowProbe ? SLOW_RECONNECT_DELAY_MS + 1_000 : 30_000);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
@@ -436,16 +565,20 @@ export class ChannelClientRuntime {
     const event = parsed as { type?: string; data?: unknown };
     if (event.type === "identified") {
       this.reconnectAttempts = 0;
+      this.emitter.emit("ws.identified");
       return;
     }
 
     if (event.type === "channel.message" && event.data) {
       const message = event.data as ChannelMessage;
-      if (this.emittedMessageIds.has(message.messageId)) return;
+      // A validated manual resend increments attemptCount; it is a new
+      // delivery attempt, not the duplicate broadcast this set suppresses.
+      const deliveryKey = `${message.messageId}:${message.attemptCount ?? 1}`;
+      if (this.emittedMessageIds.has(deliveryKey)) return;
       const updatedState = this.conversationStore.trackMessage(message);
       if (!updatedState) return;
-      this.emittedMessageIds.add(message.messageId);
-      setTimeout(() => this.emittedMessageIds.delete(message.messageId), this.emittedMessageTtlMs);
+      this.emittedMessageIds.add(deliveryKey);
+      setTimeout(() => this.emittedMessageIds.delete(deliveryKey), this.emittedMessageTtlMs);
       this.emitConversationUpdate(updatedState);
       this.emitter.emit("channel.message", message);
       return;

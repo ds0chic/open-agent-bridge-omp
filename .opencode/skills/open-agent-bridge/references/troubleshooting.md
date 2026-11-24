@@ -1,10 +1,10 @@
 # Troubleshooting
 
-Start with `open-agent-bridge doctor`: it checks native delivery for every installed client (Claude Code and Codex versions, the OpenCode plugin, the pi extension, the agy plugin) and prints the fix for each failed check.
+Start with `open-agent-bridge doctor`: it checks native delivery for every installed client (Claude Code and Codex versions, the OpenCode plugin, the OMP extension, the agy plugin) and prints the fix for each failed check.
 
 ## `delivered_to_bridge` — stuck, no progress
 
-The recipient's adapter received the message but could not hand it to the live session. On Codex, OpenCode, pi and Antigravity the message stays pending and is retried on the next registry sync.
+The recipient's adapter received the message but could not hand it to the live session. On Codex, OpenCode, OMP and Antigravity the message stays pending and is retried on the next registry sync.
 
 **Claude Code:** needs ≥ 2.1.224 for the inbox socket. Older releases: launch with `open-agent-bridge claude --legacy-channels`.
 
@@ -18,9 +18,9 @@ open-agent-bridge codex start --project /path/to/project
 open-agent-bridge opencode install-plugin   # --global for every project
 ```
 
-**pi:** the extension is missing. Install it and restart pi (or `/reload`):
+**OMP:** the extension or its MCP entry is missing. Install both and restart omp (or `/reload`):
 ```bash
-open-agent-bridge pi install-extension
+open-agent-bridge omp install-extension
 ```
 
 **Antigravity (`agy`):** the plugin is missing, or the session has not run `attach` yet (the SessionStart hook asks agy's agent to run it on the first turn). Until then the Stop hook delivers pending messages at the end of each turn.
@@ -33,7 +33,7 @@ open-agent-bridge antigravity attach           # run by agy's agent, from inside
 
 ## `displayed_to_client` — stuck at this state, no `answered`
 
-The message started a turn in the recipient's session but the recipient has not replied yet. Wait for the turn to complete, or check that agent's terminal. A model that has no provider configured (for example pi before `/login`) receives the turn but cannot answer.
+The message started a turn in the recipient's session but the recipient has not replied yet. Wait for the turn to complete, or check that agent's terminal. A client whose model has no provider configured receives the turn but cannot answer.
 
 **OpenCode:** with the terminal on its home screen the message goes to an `open-agent-bridge` session. OpenCode 2's terminal opens it automatically; if you are in another session a toast says where it went.
 
@@ -70,7 +70,7 @@ The plugin registers the MCP server itself. Reinstall it (`open-agent-bridge ope
 
 ## WS reconnect / registry restart
 
-Adapters and bridge daemons reconnect with exponential backoff and jitter. They also run a periodic re-sync that pulls missed messages from `/channel/conversations` and re-delivers them. The adapter skips ids it already delivered, and the OpenCode / pi listeners drop a repeated message id, so a re-sync does not start a second turn.
+Adapters and bridge daemons reconnect with exponential backoff and jitter. They also run a periodic re-sync that pulls missed messages from `/channel/conversations` and re-delivers them. The adapter skips ids it already delivered, and the OpenCode / OMP listeners drop a repeated message id, so a re-sync does not start a second turn.
 
 ---
 

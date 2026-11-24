@@ -35,8 +35,8 @@ fix anything before reporting, except where a step says you may offer.
    `(native push)` lines for every installed client.
    - Claude Code ≥ 2.1.224 and codex ≥ 0.162 get incoming messages as a new
      turn in the live session, with no extra flags or daemons.
-   - OpenCode, pi and agy need their in-host piece once:
-     `oab opencode install-plugin`, `oab pi install-extension`,
+   - OpenCode and agy need their in-host piece once:
+     `oab opencode install-plugin`,
      `oab antigravity install-plugin`.
    - Older Claude Code needs `oab claude --legacy-channels`; older Codex needs
      `oab codex start`.

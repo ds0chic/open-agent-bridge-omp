@@ -6,6 +6,11 @@ export interface ConversationSessionState {
   pendingMessageIds: string[];
   lastMessageId?: string;
   lastAckState?: ChannelDeliveryState;
+  /** Latest ack state per messageId — the conversation-level field is only a
+   *  summary and must never answer a wait for a different message. */
+  lastAckStateByMessage: Record<string, ChannelDeliveryState>;
+  /** Attempt that produced the ack, so an old attempt cannot satisfy a resend wait. */
+  ackAttemptByMessage: Record<string, number>;
   awaitingReply: boolean;
 }
 
@@ -55,6 +60,11 @@ export class ConversationSessionStore {
     }
 
     session.state.lastMessageId = message.messageId;
+    if ((message.attemptCount ?? 1) > 1) {
+      // A manual resend must not inherit the previous attempt's ack.
+      delete session.state.lastAckStateByMessage[message.messageId];
+      delete session.state.ackAttemptByMessage[message.messageId];
+    }
     // A message is treated as needing a response UNLESS the sender explicitly
     // opted into fire-and-forget by setting `expectsResponse: false`. Without
     // this default, callers that simply omit the field (the common case for
@@ -100,6 +110,10 @@ export class ConversationSessionStore {
     }
     const session = this.ensureConversation(ack.conversationId);
     session.state.lastAckState = ack.state;
+    session.state.lastAckStateByMessage[ack.messageId] = ack.state;
+    if (ack.attemptCount !== undefined) {
+      session.state.ackAttemptByMessage[ack.messageId] = ack.attemptCount;
+    }
 
     if (ack.state === "answered" || ack.state === "failed") {
       this.removePendingMessageId(session.state, ack.messageId);
@@ -246,6 +260,8 @@ export class ConversationSessionStore {
         conversationId,
         messageIds: [],
         pendingMessageIds: [],
+        lastAckStateByMessage: {},
+        ackAttemptByMessage: {},
         awaitingReply: false,
       },
       messageTimers: new Map(),

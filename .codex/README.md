@@ -20,5 +20,5 @@ Current reality:
 
 - local-first system on `localhost`
 - registry agent state is in memory; channel conversations persist in SQLite under `~/.open-agent-bridge/`
-- every client (Claude Code, Codex, OpenCode, pi, agy) receives a channel message as a new turn in its live session and answers with `reply`
+- every client (Claude Code, Codex, OpenCode, OMP, agy) receives a channel message as a new turn in its live session and answers with `reply`
 - a plain `codex` (≥ 0.162) gets messages in the live TUI through its app-server daemon; `oab codex start` is for headless use or older Codex

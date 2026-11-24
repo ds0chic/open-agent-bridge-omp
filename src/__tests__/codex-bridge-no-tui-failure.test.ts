@@ -61,3 +61,19 @@ describe("CodexAppServerBridge — no TUI attached", () => {
     ]);
   });
 });
+
+describe("Codex bridge native session address", () => {
+  const address = (projectPath: string, threadId: string, identity = "global") => {
+    const bridge = new CodexAppServerBridge({ projectPath, identity });
+    return (bridge as unknown as { buildClientAgentId(threadId: string): string }).buildClientAgentId(threadId);
+  };
+
+  it("keeps the address when the same native thread resumes in another directory", () => {
+    expect(address("/moved", "thread-1")).toBe(address("/proj", "thread-1"));
+  });
+
+  it("keeps different threads and identities distinct", () => {
+    expect(address("/proj", "thread-2")).not.toBe(address("/proj", "thread-1"));
+    expect(address("/proj", "thread-1", "ticket-1")).not.toBe(address("/proj", "thread-1"));
+  });
+});

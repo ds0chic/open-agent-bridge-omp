@@ -3,7 +3,7 @@ import type { Command } from "commander";
 import chalk from "chalk";
 import { RegistryServer } from "../../registry/server.js";
 import { RegistryClient } from "../../client/registry-client.js";
-import { startDaemon, stopDaemon, DEFAULT_REGISTRY_PORT } from "../lib/runtime.js";
+import { startDaemon, stopDaemon, isRegistryUp, DEFAULT_REGISTRY_PORT } from "../lib/runtime.js";
 
 export function registerRegistryCommand(program: Command): void {
   const registry = program.command("registry").description("Manage the agent registry");
@@ -23,6 +23,14 @@ export function registerRegistryCommand(program: Command): void {
         } else {
           console.log(chalk.green("✓") + ` Registry daemon started on http://localhost:${port}` + chalk.dim(` (pid ${pid})`));
         }
+        return;
+      }
+
+      // A supervisor may call this while a registry already serves the port.
+      // Reuse it and exit 0 instead of failing on bind: a keeper loop that
+      // cannot see the listener must not turn into a failed-spawn storm.
+      if (await isRegistryUp(`http://localhost:${port}`)) {
+        console.log(chalk.green("✓") + ` Registry already running on http://localhost:${port}`);
         return;
       }
 

@@ -1,16 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { buildStableClientAgentId } from "../mcp/adapter.js";
 
-/**
- * The stable agentId encodes (clientName, projectPath, identity) so that two
- * sessions of the same client+project but different `--identity` register as
- * distinct agents. Omitting identity is equivalent to the "global" namespace.
- */
+/** Clients without a native session id retain project-scoped addresses. */
 
 describe("buildStableClientAgentId", () => {
-  it("is deterministic for the same inputs", () => {
-    expect(buildStableClientAgentId("antigravity-client", "/w/a", "ticket-1")).toBe(
-      buildStableClientAgentId("antigravity-client", "/w/a", "ticket-1"),
+  it("keeps non-session-bound clients in different projects distinct", () => {
+    expect(buildStableClientAgentId("antigravity-client", "/w/a", "ticket-1")).not.toBe(
+      buildStableClientAgentId("antigravity-client", "/w/b", "ticket-1"),
     );
   });
 

@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { deliverViaClaudeInboxSocket } from "../client/claude-inbox-socket.js";
-import { DefaultClientProfileResolver } from "../client/client-profile-resolver.js";
 import { hostInboxSocketPath, listenHostInbox, parentHostInboxSocket } from "../client/host-inbox-socket.js";
 
 // Sockets live under a temp XDG_RUNTIME_DIR, never the real one.
@@ -26,10 +25,10 @@ describe("host inbox socket", () => {
   it("turns a frame written by the adapter into one message for the host", async () => {
     const received: string[] = [];
     close = await listenHostInbox(4242, (c) => received.push(c), env);
-    const ok = await deliverViaClaudeInboxSocket("hello pi", { socketPath: hostInboxSocketPath(4242, env) });
+    const ok = await deliverViaClaudeInboxSocket("hello", { socketPath: hostInboxSocketPath(4242, env) });
     expect(ok).toBe(true);
     await new Promise((r) => setTimeout(r, 50));
-    expect(received).toEqual(["hello pi"]);
+    expect(received).toEqual(["hello"]);
   });
 
   it("starts one turn when two adapters (or a sync replay) write the same message", async () => {
@@ -78,8 +77,3 @@ describe("host inbox socket", () => {
   });
 });
 
-describe("client profile for pi", () => {
-  it("resolves pi's MCP client to its own profile, not Codex's", () => {
-    expect(new DefaultClientProfileResolver().resolve({ clientName: "pi" }).id).toBe("pi");
-  });
-});

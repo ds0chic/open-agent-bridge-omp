@@ -165,6 +165,8 @@ export class ConversationService {
       timeoutMs?: number;
       pollIntervalMs?: number;
       states?: ChannelDeliveryState[];
+      /** Only accept an ack produced by this attempt (manual resend safety). */
+      attemptCount?: number;
     },
   ): Promise<ChannelDeliveryState | undefined> {
     const timeoutMs = options?.timeoutMs ?? 1_500;
@@ -172,16 +174,26 @@ export class ConversationService {
     const states = options?.states ?? ["delivered_to_bridge", "displayed_to_client", "answered", "failed"];
     const startedAt = Date.now();
 
-    while (Date.now() - startedAt < timeoutMs) {
-      const snapshot = this.getSnapshot(conversationId);
-      const state = snapshot?.conversation.lastAckState;
-      if (state && states.includes(state)) {
-        return state;
+    const matchingAck = (): ChannelDeliveryState | undefined => {
+      const conversation = this.getSnapshot(conversationId)?.conversation;
+      if (!conversation) return undefined;
+      const state = conversation.lastAckStateByMessage?.[messageId];
+      const ackAttempt = conversation.ackAttemptByMessage?.[messageId];
+      if (!state || !states.includes(state)) return undefined;
+      // An ack from an older attempt is not evidence about this attempt.
+      if (options?.attemptCount !== undefined && ackAttempt !== undefined && ackAttempt !== options.attemptCount) {
+        return undefined;
       }
+      return state;
+    };
+
+    while (Date.now() - startedAt < timeoutMs) {
+      const state = matchingAck();
+      if (state) return state;
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
 
-    return this.getSnapshot(conversationId)?.conversation.lastAckState;
+    return matchingAck();
   }
 
   private requireSnapshot(conversationId: string): ConversationSnapshot {

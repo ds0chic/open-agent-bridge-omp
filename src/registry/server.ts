@@ -6,7 +6,9 @@ import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import { AgentStore } from "./store.js";
 import { RegistryEventBus } from "./events.js";
-import { ChannelStore } from "./channel-store.js";
+import { ChannelStore, defaultDbPath } from "./channel-store.js";
+import { ClientSessionStore } from "./client-session-store.js";
+import { classifyMessageStatus } from "../client/message-status.js";
 import type { RegistryEvent } from "./events.js";
 import type {
   AgentRegistration,
@@ -43,7 +45,8 @@ const dashboardDir =
 export class RegistryServer {
   private eventBus = new RegistryEventBus();
   private store = new AgentStore(this.eventBus);
-  private channelStore = new ChannelStore();
+  private channelStore: ChannelStore;
+  private clientSessions: ClientSessionStore;
   private app = express();
   private httpServer: ReturnType<typeof createServer> | null = null;
   private healthCheckTimer: NodeJS.Timeout | null = null;
@@ -52,9 +55,126 @@ export class RegistryServer {
   private terminalSweepTimer: NodeJS.Timeout | null = null;
   private wsClients = new Set<WebSocket>();
   private agentWsMap = new Map<string, WebSocket>();
+  private wss: WebSocketServer | null = null;
+  private wsPingInterval: NodeJS.Timeout | null = null;
 
-  constructor(private readonly port = REGISTRY_PORT) {
+  constructor(private readonly port = REGISTRY_PORT, dbPath = defaultDbPath()) {
+    this.channelStore = new ChannelStore(dbPath);
+    this.clientSessions = new ClientSessionStore(dbPath);
     this.setupRoutes();
+  }
+
+  /**
+   * Attach persisted name/remarks to a native session registration. A resumed
+   * session (same host id) gets its metadata back; a new/forked/cleared session
+   * (different id) does not inherit it. Explicit fields from the host win and
+   * are persisted.
+   */
+  private enrichRegistration(registration: AgentRegistration): AgentRegistration {
+    const session = registration.session;
+    if (!session?.id) return registration;
+    const identity = registration.identity ?? "global";
+    const persisted = this.clientSessions.get(session.client, session.id, identity);
+    const merged = {
+      ...session,
+      ...(session.name === undefined && persisted?.name !== undefined ? { name: persisted.name } : {}),
+      ...(session.remarks === undefined && persisted?.remarks !== undefined ? { remarks: persisted.remarks } : {}),
+    };
+    if (session.name !== undefined || session.remarks !== undefined) {
+      this.clientSessions.upsert({
+        client: session.client,
+        sessionId: session.id,
+        identity,
+        ...(session.name !== undefined ? { name: session.name } : {}),
+        ...(session.remarks !== undefined ? { remarks: session.remarks } : {}),
+      });
+    }
+    return { ...registration, session: merged };
+  }
+
+  /**
+   * Exact-session targets must be verified BEFORE the message row is written.
+   * Otherwise an offline/cleared session leaves a "pending" message behind and
+   * the sender only discovers the failure by timeout — the mailbox this design
+   * removes. Returns an error string when the target cannot receive.
+   */
+  private offlineTargetError(toAgentId: string | undefined): string | null {
+    if (!toAgentId) return null;
+    const target = this.store.get(toAgentId);
+    if (!target) {
+      return toAgentId.startsWith("client-")
+        ? `Client session ${toAgentId} is offline (not registered); the message was not stored.`
+        : null;
+    }
+    if (target.entryType !== "client") return null;
+    if (!target.healthy || Date.now() - target.lastHeartbeat > 60_000) {
+      return `Client session ${toAgentId} is offline; the message was not stored or replayed.`;
+    }
+    const clientName = target.clientInfo?.clientName ?? "";
+    const exactFamily = /claude|codex/i.test(clientName) || /(^|-)omp/i.test(clientName);
+    if (exactFamily && (!target.session?.id || target.sessionStatus === "unbound")) {
+      return `Client session ${toAgentId} has no bound native session id; it is not addressable and the message was not stored.`;
+    }
+    const mappedWs = this.agentWsMap.get(toAgentId);
+    if (exactFamily && (!mappedWs || mappedWs.readyState !== WebSocket.OPEN)) {
+      // The row is re-registering after a registry restart but its WS has not
+      // identified yet. Returning 409 makes the sender retry instead of
+      // waiting for an ack that cannot arrive.
+      return `Client session ${toAgentId} is not connected to this registry yet (reconnecting); the message was not stored.`;
+    }
+    return null;
+  }
+
+  /**
+   * Reject a manual resend that would duplicate a confirmed delivery or land on
+   * a different native session than the original. Returns a human reason.
+   */
+  /** Liveness half of the resend predicate, shared by the status route and retry. */
+  private messageTargetLiveness(message: ChannelMessage): { live: boolean; reason?: string } {
+    const toAgentId = message.toAgentId;
+    if (!toAgentId) return { live: false, reason: "Broadcast message has no single target." };
+    const target = this.store.get(toAgentId);
+    if (!target) return { live: false, reason: `Original target ${toAgentId} is offline.` };
+    if (target.entryType !== "client") return { live: true };
+    if (!target.healthy || Date.now() - target.lastHeartbeat > 60_000) {
+      return { live: false, reason: `Original target ${toAgentId} is offline.` };
+    }
+    if (target.sessionStatus === "unbound" || !target.session?.id) {
+      return { live: false, reason: `Original target ${toAgentId} has no bound native session id.` };
+    }
+    const originalSessionId =
+      typeof message.meta?.targetSessionId === "string" ? message.meta.targetSessionId : undefined;
+    if (originalSessionId && originalSessionId !== target.session.id) {
+      return {
+        live: false,
+        reason:
+          `Original target session ${originalSessionId} is not live (now ${target.session.id}); ` +
+          "a different session or same-directory peer is never substituted.",
+      };
+    }
+    const mapped = this.agentWsMap.get(toAgentId);
+    if (!mapped || mapped.readyState !== WebSocket.OPEN) {
+      return { live: false, reason: `Original target ${toAgentId} is not connected to this registry.` };
+    }
+    return { live: true };
+  }
+
+  private retryRejection(conversationId: string, messageId: string): string | null {
+    const snapshot = this.channelStore.getConversation(conversationId);
+    const message = snapshot?.messages.find((candidate) => candidate.messageId === messageId);
+    if (!snapshot || !message) return "Message not found";
+    const liveness = this.messageTargetLiveness(message);
+    const status = classifyMessageStatus(snapshot, message, {
+      targetLive: liveness.live,
+      targetReason: liveness.reason,
+    });
+    if (status.state === "delivered") {
+      return "Message was already delivered; not resent to avoid duplicate injection.";
+    }
+    if (!status.resendable) {
+      return `${status.resendBlockReason ?? "Message is not resendable."} Not resent.`;
+    }
+    return null;
   }
 
   private setupRoutes(): void {
@@ -86,9 +206,39 @@ export class RegistryServer {
 
     // Register an agent
     this.app.post("/agents", (req, res) => {
-      const registration = req.body as AgentRegistration;
+      const registration = this.enrichRegistration(req.body as AgentRegistration);
       const entry = this.store.register(registration);
       res.status(201).json(entry);
+    });
+
+    // Persist human-facing metadata against a native session identity. This is
+    // the only writer for names/remarks, and it never accepts transport data.
+    this.app.post("/sessions/metadata", (req, res) => {
+      const body = req.body as {
+        client?: string;
+        sessionId?: string;
+        identity?: string;
+        name?: string;
+        remarks?: string;
+      };
+      if (!body.client || !body.sessionId) {
+        res.status(400).json({ error: "client and sessionId are required" });
+        return;
+      }
+      const persisted = this.clientSessions.upsert({
+        client: body.client,
+        sessionId: body.sessionId,
+        identity: body.identity ?? "global",
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.remarks !== undefined ? { remarks: body.remarks } : {}),
+      });
+      const updated = this.store.updateSessionMetadata(
+        persisted.client,
+        persisted.sessionId,
+        persisted.identity,
+        { ...(body.name !== undefined ? { name: body.name } : {}), ...(body.remarks !== undefined ? { remarks: body.remarks } : {}) },
+      );
+      res.json({ ...persisted, entriesUpdated: updated });
     });
 
     // Deregister an agent
@@ -114,8 +264,19 @@ export class RegistryServer {
         project: req.query.project as string | undefined,
         healthy: req.query.healthy === "true" ? true : req.query.healthy === "false" ? false : undefined,
         entryType: req.query.entryType as "agent" | "client" | undefined,
+        identity: req.query.identity as string | undefined,
       };
-      res.json(this.store.list(filter));
+      const { healthy, ...rest } = filter;
+      let rows = this.store.list(rest).map((entry) => {
+        // A client is the MCP adapter itself: without an identified socket it can
+        // receive nothing, so an HTTP registration or heartbeat must not keep it
+        // healthy after the socket is gone.
+        const wsConnected = this.agentWsMap.get(entry.agentId)?.readyState === WebSocket.OPEN;
+        const live = entry.entryType === "client" ? entry.healthy && wsConnected : entry.healthy;
+        return { ...entry, healthy: live, wsConnected };
+      });
+      if (healthy !== undefined) rows = rows.filter((row) => row.healthy === healthy);
+      res.json(rows);
     });
 
     // Get specific agent
@@ -125,7 +286,9 @@ export class RegistryServer {
         res.status(404).json({ error: "Agent not found" });
         return;
       }
-      res.json(entry);
+      const wsConnected = this.agentWsMap.get(entry.agentId)?.readyState === WebSocket.OPEN;
+      const healthy = entry.entryType === "client" ? entry.healthy && wsConnected : entry.healthy;
+      res.json({ ...entry, healthy, wsConnected });
     });
 
     // Registry health
@@ -229,6 +392,12 @@ export class RegistryServer {
         return;
       }
 
+      const offline = this.offlineTargetError(toAgentId);
+      if (offline) {
+        res.status(409).json({ error: offline });
+        return;
+      }
+
       const { message, created } = this.channelStore.createMessage({
         conversationId,
         messageId,
@@ -282,6 +451,12 @@ export class RegistryServer {
 
       if (!body.content || !body.fromAgentId || !body.kind) {
         res.status(400).json({ error: "fromAgentId, kind and content are required" });
+        return;
+      }
+
+      const offline = this.offlineTargetError(body.toAgentId);
+      if (offline) {
+        res.status(409).json({ error: offline });
         return;
       }
 
@@ -347,18 +522,20 @@ export class RegistryServer {
         return;
       }
 
-      const ack = this.channelStore.addAck({
+      const { ack, created } = this.channelStore.addAck({
         ...body,
         timestamp: body.timestamp ?? Date.now(),
       });
 
-      this.eventBus.broadcast({
-        type: "channel.ack",
-        timestamp: new Date().toISOString(),
-        data: ack,
-      });
+      if (created) {
+        this.eventBus.broadcast({
+          type: "channel.ack",
+          timestamp: new Date().toISOString(),
+          data: ack,
+        });
+      }
 
-      res.status(201).json(ack);
+      res.status(created ? 201 : 200).json(ack);
     });
 
     this.app.get("/channel/conversations/:id", (req, res) => {
@@ -368,6 +545,34 @@ export class RegistryServer {
         return;
       }
       res.json(snapshot);
+    });
+
+    // Id-only lookup by message primary key: reaches any retained message, not
+    // just the newest conversations. Suppressed conversations 404 like :id.
+    this.app.get("/channel/messages/:messageId", (req, res) => {
+      const snapshot = this.channelStore.getConversationByMessageId(req.params.messageId);
+      if (!snapshot) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      res.json(snapshot);
+    });
+
+    // Shared per-message status for panels/tools; same classifier as MCP.
+    this.app.get("/channel/messages/:conversationId/:messageId/status", (req, res) => {
+      const snapshot = this.channelStore.getConversation(req.params.conversationId);
+      const message = snapshot?.messages.find((candidate) => candidate.messageId === req.params.messageId);
+      if (!snapshot || !message) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      const liveness = this.messageTargetLiveness(message);
+      res.json(
+        classifyMessageStatus(snapshot, message, {
+          targetLive: liveness.live,
+          targetReason: liveness.reason,
+        }),
+      );
     });
 
     this.app.get("/channel/conversations", (req, res) => {
@@ -402,6 +607,15 @@ export class RegistryServer {
     });
 
     this.app.post("/channel/messages/:conversationId/:messageId/retry", (req, res) => {
+      const rejection = this.retryRejection(req.params.conversationId, req.params.messageId);
+      if (rejection === "Message not found") {
+        res.status(404).json({ error: rejection });
+        return;
+      }
+      if (rejection) {
+        res.status(409).json({ error: rejection });
+        return;
+      }
       const retried = this.channelStore.retryMessage(req.params.conversationId, req.params.messageId);
       if (!retried) {
         res.status(404).json({ error: "Message not found" });
@@ -414,19 +628,23 @@ export class RegistryServer {
         data: retried,
       });
 
-      this.eventBus.broadcast({
-        type: "channel.ack",
-        timestamp: new Date().toISOString(),
-        data: this.channelStore.addAck({
-          conversationId: retried.conversationId,
-          messageId: retried.messageId,
-          state: "queued",
-          actorId: "registry",
-          actorType: "registry",
-          timestamp: Date.now(),
-          detail: `Retry attempt ${retried.attemptCount ?? 1}`,
-        }),
+      const queuedAck = this.channelStore.addAck({
+        conversationId: retried.conversationId,
+        messageId: retried.messageId,
+        state: "queued",
+        actorId: "registry",
+        actorType: "registry",
+        timestamp: Date.now(),
+        attemptCount: retried.attemptCount,
+        detail: `Retry attempt ${retried.attemptCount ?? 1}`,
       });
+      if (queuedAck.created) {
+        this.eventBus.broadcast({
+          type: "channel.ack",
+          timestamp: new Date().toISOString(),
+          data: queuedAck.ack,
+        });
+      }
 
       // Targeted delivery: if message has a specific recipient, send directly to their WS
       if (retried.toAgentId) {
@@ -486,6 +704,12 @@ export class RegistryServer {
 
     // WebSocket server on /ws path
     const wss = new WebSocketServer({ server: this.httpServer, path: "/ws" });
+    this.wss = wss;
+    // ws re-emits the HTTP server's errors here; unheard, a failed bind would
+    // crash the process before the listen() rejection below could report it.
+    wss.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code !== "EADDRINUSE") console.error(`[Registry WS] Server error: ${err.message}`);
+    });
 
     // WebSocket keepalive: ping every 15s, terminate if no pong within 15s.
     // Worst-case zombie window is ~30s (one missed cycle + the next), versus
@@ -511,8 +735,12 @@ export class RegistryServer {
         client.ping();
       }
     }, 15_000);
+    this.wsPingInterval = wsPingInterval;
 
-    wss.on("close", () => clearInterval(wsPingInterval));
+    wss.on("close", () => {
+      clearInterval(wsPingInterval);
+      if (this.wsPingInterval === wsPingInterval) this.wsPingInterval = null;
+    });
 
     wss.on("connection", (ws) => {
       (ws as any)._isAlive = true;
@@ -571,23 +799,17 @@ export class RegistryServer {
             this.agentWsMap.set(msg.agentId, ws);
             console.error(`[Registry WS] Agent identified: ${msg.agentId}`);
 
-            // Clean up stale store entries for the same logical client (same projectPath + clientName)
-            const identifiedEntry = this.store.get(msg.agentId);
-            if (identifiedEntry?.entryType === "client" && identifiedEntry.clientInfo?.clientName) {
-              for (const other of this.store.list()) {
-                if (
-                  other.agentId !== msg.agentId &&
-                  other.entryType === "client" &&
-                  other.clientInfo?.clientName === identifiedEntry.clientInfo.clientName &&
-                  other.projectPath === identifiedEntry.projectPath
-                ) {
-                  this.store.deregister(other.agentId);
-                  const otherWs = this.agentWsMap.get(other.agentId);
-                  if (otherWs) {
-                    this.agentWsMap.delete(other.agentId);
-                    try { otherWs.close(4001, "Superseded"); } catch { otherWs.terminate(); }
-                  }
-                }
+            // A same-session re-register can evict the old ROW before the new
+            // socket identifies; drop its now-orphaned WS mapping too.
+            for (const [mappedId, mappedWs] of [...this.agentWsMap]) {
+              if (mappedId === msg.agentId) continue;
+              if (this.store.get(mappedId)) continue;
+              this.agentWsMap.delete(mappedId);
+              if (mappedWs === ws) continue;
+              try {
+                mappedWs.close(4001, "Superseded by a newer registry connection");
+              } catch {
+                mappedWs.terminate();
               }
             }
 
@@ -654,7 +876,10 @@ export class RegistryServer {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: NodeJS.ErrnoException) => {
         if (err.code === "EADDRINUSE") {
-          reject(new Error(`Port ${this.port} is already in use — another registry (or process) is bound to it. Stop it, or start on a different port with --port.`));
+          reject(Object.assign(
+            new Error(`Port ${this.port} is already in use — another registry (or process) is bound to it. Stop it, or start on a different port with --port.`),
+            { code: "EADDRINUSE" },
+          ));
         } else {
           reject(err);
         }
@@ -747,15 +972,17 @@ export class RegistryServer {
       const expired = this.channelStore.findExpiredAwaitingReply(Date.now());
       if (expired.length === 0) return;
       for (const message of expired) {
-        const ack = this.channelStore.addAck({
+        const { ack, created } = this.channelStore.addAck({
           conversationId: message.conversationId,
           messageId: message.messageId,
           state: "failed",
           actorId: "registry",
           actorType: "registry",
           timestamp: Date.now(),
+          attemptCount: message.attemptCount ?? 1,
           detail: "Expired without reply (registry sweeper)",
         });
+        if (!created) continue;
         this.eventBus.broadcast({
           type: "channel.ack",
           timestamp: new Date().toISOString(),
@@ -782,14 +1009,35 @@ export class RegistryServer {
       clearInterval(this.terminalSweepTimer);
     }
 
+    if (this.wsPingInterval) {
+      clearInterval(this.wsPingInterval);
+      this.wsPingInterval = null;
+    }
+
     // Close all WS clients
     for (const ws of this.wsClients) {
       ws.terminate();
     }
     this.wsClients.clear();
 
-    await new Promise<void>((resolve, reject) => {
-      this.httpServer?.close((err) => (err ? reject(err) : resolve()));
-    });
+    if (this.wss) {
+      const wss = this.wss;
+      this.wss = null;
+      const waiter = Promise.withResolvers<void>();
+      try {
+        wss.close(() => waiter.resolve());
+      } catch {
+        waiter.resolve();
+      }
+      await waiter.promise;
+    }
+
+    if (this.httpServer?.listening) {
+      await new Promise<void>((resolve, reject) => {
+        this.httpServer?.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+    this.channelStore.close();
+    this.clientSessions.close();
   }
 }

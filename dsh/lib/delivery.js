@@ -50,6 +50,44 @@ export function chooseMode(agent, requested) {
 	return { mode, downgradedFrom: undefined };
 }
 
+/** Durable session events across the shipped Agent versions: the 0.1.1 host
+ *  exposes a mutable `session.events` array, the 0.1.7 CLI exposes snapshot
+ *  methods over the same log. */
+export function sessionEvents(agent) {
+	const session = agent?.session;
+	if (Array.isArray(session?.events)) return session.events;
+	if (typeof session?.snapshotEvents === "function") return session.snapshotEvents();
+	if (typeof session?.ownEvents === "function") return session.ownEvents();
+	return [];
+}
+
+/** Find an already-inserted native copy of one bridge message. */
+export function findNativeDelivery(agent, messageId) {
+	if (!messageId) return undefined;
+	const matches = (message) =>
+		message?.source?.kind === RELAY_KIND && message.source.messageId === messageId ? message : undefined;
+	for (const pending of [agent?.inbox?.nextTurn, agent?.inbox?.nextStep]) {
+		for (const message of pending ?? []) {
+			const found = matches(message);
+			if (found) return found;
+		}
+	}
+	const events = sessionEvents(agent);
+	for (let index = events.length - 1; index >= 0; index--) {
+		const inserted = events[index]?.data?.inserted;
+		if (!Array.isArray(inserted)) continue;
+		for (const message of inserted) {
+			const found = matches(message);
+			if (found) return found;
+		}
+	}
+	return undefined;
+}
+
+function thenable(value) {
+	return value && typeof value.then === "function" ? value : undefined;
+}
+
 /**
  * Hand a bridge message to a live agent.
  * @param agent  DSH Agent handle (followup/steer/inject + status)
@@ -58,12 +96,26 @@ export function chooseMode(agent, requested) {
  */
 export function deliverToAgent(agent, message, deps) {
 	if (typeof deps?.createMessage !== "function") throw new Error("deliverToAgent needs a createMessage dependency");
+	const existing = findNativeDelivery(agent, message.messageId);
+	if (existing) {
+		return { mode: "followup", downgradedFrom: undefined, nativeMessageId: existing.id, alreadyAccepted: true };
+	}
 	const { mode, downgradedFrom } = chooseMode(agent, message.mode);
 	const native = deps.createMessage({ text: buildRelayText(message), source: buildRelaySource(message) });
-	if (mode === "steer") agent.steer(native);
-	else if (mode === "inject") agent.inject(native);
-	else agent.followup(native);
-	return { mode, downgradedFrom, nativeMessageId: native?.id };
+	// The shipped API is synchronous void; a host/test that returns a thenable is
+	// treated as a deferred acceptance and must be awaited before acknowledging.
+	const acceptance =
+		mode === "steer" ? agent.steer(native) : mode === "inject" ? agent.inject(native) : agent.followup(native);
+	const pending = thenable(acceptance);
+	// The host may re-identify the stored message; prefer the durable/live copy
+	// that actually carries our bridge source.
+	const stored = findNativeDelivery(agent, message.messageId);
+	return {
+		mode,
+		downgradedFrom,
+		nativeMessageId: stored?.id ?? native?.id,
+		...(pending ? { acceptance: pending } : {}),
+	};
 }
 
 /** Fold `agent/inbox/spliced` events into claimed/discarded id sets. */
@@ -89,8 +141,10 @@ export function receiptState(agent, messageId) {
 		...(agent?.inbox?.nextTurn ?? []).map((m) => m.id),
 		...(agent?.inbox?.nextStep ?? []).map((m) => m.id),
 	];
-	const events = agent?.session?.events ?? [];
-	const state = foldInbox(events.slice(agent?.session?.header?.seedLength ?? 0));
+	const events = sessionEvents(agent);
+	// Array-style hosts have a seed prefix to skip; snapshot() already starts at 0.
+	const seedLength = Array.isArray(agent?.session?.events) ? (agent?.session?.header?.seedLength ?? 0) : 0;
+	const state = foldInbox(events.slice(seedLength));
 	const ids = [...state.pending["next-turn"], ...state.pending["next-step"]].map((m) => m.id);
 	if (live.includes(messageId) || ids.includes(messageId)) return "pending";
 	if (state.discarded.has(messageId)) return "discarded";

@@ -30,7 +30,17 @@ function flags(args) {
 }
 
 function positional(args) {
-	return args.filter((arg) => !arg.startsWith("--") && !/^--/.test(arg));
+	const out = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg.startsWith("--")) {
+			const inline = arg.slice(2).split("=")[1] !== undefined;
+			if (!inline && args[i + 1] !== undefined && !args[i + 1].startsWith("--")) i++;
+			continue;
+		}
+		out.push(arg);
+	}
+	return out;
 }
 
 const options = flags(rest);

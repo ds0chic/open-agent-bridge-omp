@@ -20,6 +20,21 @@ export interface AgentRegistration {
     clientName: string;
     clientVersion: string;
   };
+  /** Exact native session this entry addresses, when the client exposes one.
+   *  `id` is host-assigned (Claude session uuid, Codex thread id, OMP session
+   *  id) and is never synthesized from the project, a PID, or a timestamp.
+   *  Name/remarks persist across resume under the same native id. */
+  session?: {
+    client: string;
+    id: string;
+    name?: string;
+    remarks?: string;
+    /** Public transport description only — never a token or credential. */
+    transport?: { kind: "socket" | "ws" | "stdio"; endpoint?: string };
+  };
+  /** Set when an exact-session client registered without a host id. Such a row
+   *  is visible but not addressable, and must not evict another unbound row. */
+  sessionStatus?: "unbound";
   /** OS process id of the registering client/agent. Stamped automatically at
    *  registration. Lets `oab prune` verify the owning process is still alive
    *  (same host) and reap zombie entries left by leaked/orphaned sessions. */
@@ -38,15 +53,18 @@ export interface AgentHeartbeat {
 export interface RegistryEntry extends AgentRegistration {
   lastHeartbeat: number;
   healthy: boolean;
+  /** Ephemeral, `/agents` list only: the registry currently has an OPEN
+   *  identified socket for this agent. Not persisted. */
+  wsConnected?: boolean;
 }
 
 export interface AgentListFilter {
   skill?: string;
+  /** Channel namespace; when set, only entries with this identity are returned. */
+  identity?: string;
   project?: string;
   healthy?: boolean;
   entryType?: "agent" | "client";
-  /** Restrict results to peers in this channel namespace. */
-  identity?: string;
 }
 
 export interface AgentMessage {
@@ -102,6 +120,8 @@ export interface ChannelAck {
   actorType: "registry" | "bridge" | "client" | "agent";
   timestamp: number;
   detail?: string;
+  /** Which send attempt this ack belongs to (1 = first send, >1 = manual resend). */
+  attemptCount?: number;
 }
 
 export interface ChannelConversationSnapshot {

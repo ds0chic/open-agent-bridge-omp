@@ -2,7 +2,7 @@ import type { AgentMessage, ChannelMessage } from "../types/messages.js";
 import { AntigravityClientProfile } from "./profiles/antigravity-client-profile.js";
 import { ClaudeClientProfile } from "./profiles/claude-client-profile.js";
 import { CodexClientProfile } from "./profiles/codex-client-profile.js";
-import { OpenCodeClientProfile, PiClientProfile } from "./profiles/opencode-client-profile.js";
+import { OpenCodeClientProfile } from "./profiles/opencode-client-profile.js";
 import { OmpClientProfile } from "./profiles/omp-client-profile.js";
 
 export interface ClientNotificationEnvelope {
@@ -50,6 +50,7 @@ export interface ResolveClientProfileInput {
 }
 
 export interface ClientProfileResolver {
+  /** Resolve a known client family; throws for an unrecognized client name. */
   resolve(input: ResolveClientProfileInput): ClientBehaviorProfile;
 }
 
@@ -58,7 +59,6 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
   private readonly codexProfile = new CodexClientProfile();
   private readonly antigravityProfile = new AntigravityClientProfile();
   private readonly opencodeProfile = new OpenCodeClientProfile();
-  private readonly piProfile = new PiClientProfile();
   private readonly ompProfile = new OmpClientProfile();
 
   resolve(input: ResolveClientProfileInput): ClientBehaviorProfile {
@@ -85,16 +85,17 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
       return this.opencodeProfile;
     }
 
-    // pi's built-in MCP client identifies itself as plain "pi".
-    if (normalized === "pi") {
-      return this.piProfile;
-    }
-
     // OMP's MCP client identifies itself as "omp-coding-agent".
     if (normalized === "omp" || normalized.startsWith("omp-") || normalized.includes("oh-my-pi")) {
       return this.ompProfile;
     }
 
-    return this.codexProfile;
+    // Fail closed: an unrecognized client must not silently inherit Codex's
+    // exact-session/push semantics. Callers that classify foreign registry
+    // peers handle this error explicitly.
+    throw new Error(
+      `Unsupported MCP client "${input.clientName}". ` +
+        "Supported: claude-code/claude, codex/codex-cli, opencode, antigravity/agy, omp.",
+    );
   }
 }

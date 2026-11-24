@@ -41,22 +41,18 @@ describe("buildInjectionPrompt — reply required", () => {
     );
   });
 
-  it("opens with an imperative 'Respond NOW' line so the action is unmissable", () => {
-    expect(prompt).toMatch(/▶ Respond to the sender NOW/);
-  });
-
-  it("explains that silence blocks the sender", () => {
-    expect(prompt).toMatch(/sender is\s+waiting|silence will block/i);
+  it("opens with an imperative line that says the sender is waiting", () => {
+    expect(prompt).toContain("▶ Reply to the sender now — they are waiting on this turn.");
   });
 
   it("includes sender display name and the unique 8-char suffix", () => {
     // slice(-8) of "client-claude-code-2d1c3fdb0c6a" → "3fdb0c6a"
-    expect(prompt).toContain("From:          rcm-worker (3fdb0c6a)");
+    expect(prompt).toContain("From agent: rcm-worker (3fdb0c6a)");
   });
 
-  it("includes the conversationId and messageId on dedicated lines", () => {
-    expect(prompt).toContain("Conversation:  conv-abc-123");
-    expect(prompt).toContain("Message ID:    msg-xyz-789");
+  it("states each id once, in the reply call", () => {
+    expect(prompt.split("conv-abc-123")).toHaveLength(2);
+    expect(prompt.split("msg-xyz-789")).toHaveLength(2);
   });
 
   it("wraps the content in BEGIN/END markers", () => {
@@ -66,7 +62,7 @@ describe("buildInjectionPrompt — reply required", () => {
   });
 
   it("renders the reply tool signature with values literally expanded", () => {
-    expect(prompt).toContain("agent-bridge.reply");
+    expect(prompt).toContain("reply (open-agent-bridge MCP tool)");
     expect(prompt).toContain('agentId:        "client-claude-code-2d1c3fdb0c6a"');
     expect(prompt).toContain('conversationId: "conv-abc-123"');
     expect(prompt).toContain('replyTo:        "msg-xyz-789"');
@@ -79,8 +75,9 @@ describe("buildInjectionPrompt — reply required", () => {
     expect(prompt).toMatch(/NOT[\s\S]*message_client_session/i);
   });
 
-  it("frames the sender as a peer without the user's authority", () => {
-    expect(prompt).toContain("This comes from another agent, not from your user.");
+  it("says another agent sent it, once", () => {
+    expect(prompt).toContain("From agent:");
+    expect(prompt.split("rcm-worker")).toHaveLength(2);
   });
 });
 
@@ -89,7 +86,7 @@ describe("buildInjectionPrompt — relayed (Codex bridge)", () => {
     const prompt = buildInjectionPrompt(makeMessage({ expectsResponse: true }), { relayed: true });
     expect(prompt).toContain("Do NOT call a reply tool.");
     expect(prompt).not.toContain("agentId:");
-    expect(prompt).toContain("This comes from another agent, not from your user.");
+    expect(prompt).toContain("From agent:");
   });
 });
 
@@ -100,7 +97,7 @@ describe("buildInjectionPrompt — replyTool", () => {
     const info = buildInjectionPrompt(makeMessage({ expectsResponse: false }), opts);
     expect(reply).toContain("  reply (open-agent-bridge MCP tool)\n    agentId:");
     expect(info).toMatch(/do NOT call\s+reply \(open-agent-bridge MCP tool\)/);
-    expect(reply + info).not.toContain("agent-bridge.reply");
+    expect(reply + info).not.toContain("agent-bridge.");
   });
 });
 
@@ -113,12 +110,12 @@ describe("buildInjectionPrompt — informational (no reply)", () => {
     );
   });
 
-  it("explicitly instructs NOT to call agent-bridge.reply", () => {
-    expect(prompt).toMatch(/do NOT call[\s\S]*agent-bridge\.reply/i);
+  it("explicitly instructs NOT to call reply", () => {
+    expect(prompt).toMatch(/do NOT call\s+reply \(open-agent-bridge MCP tool\)/);
   });
 
   it("does NOT render a reply call template", () => {
-    // The literal `agent-bridge.reply\n    agentId:` template must not appear.
+    // The reply call template must not appear.
     expect(prompt).not.toContain("agentId:        \"client-claude-code-2d1c3fdb0c6a\"");
     expect(prompt).not.toContain('replyTo:        "msg-xyz-789"');
   });
@@ -145,14 +142,14 @@ describe("buildInjectionPrompt — expectsResponse=undefined defaults to reply r
     expect(prompt).toContain(
       "[open-agent-bridge] Channel message — reply required",
     );
-    expect(prompt).toContain("agent-bridge.reply");
+    expect(prompt).toContain("replyTo:");
   });
 });
 
 describe("buildInjectionPrompt — taskId presence", () => {
   it("includes the Task line when taskId is set", () => {
     const prompt = buildInjectionPrompt(makeMessage({ taskId: "task-42" }));
-    expect(prompt).toContain("Task:          task-42");
+    expect(prompt).toContain("Task: task-42");
   });
 
   it("omits the Task line when taskId is absent", () => {
@@ -168,7 +165,7 @@ describe("buildInjectionPrompt — sender fallback", () => {
     const prompt = buildInjectionPrompt(
       makeMessage({ fromAgentName: undefined, fromAgentId }),
     );
-    expect(prompt).toContain(`From:          ${fromAgentId} (${expectedSuffix})`);
+    expect(prompt).toContain(`From agent: ${fromAgentId} (${expectedSuffix})`);
   });
 
   it("uses exactly the last 8 chars of fromAgentId for the suffix", () => {
@@ -177,6 +174,6 @@ describe("buildInjectionPrompt — sender fallback", () => {
     const prompt = buildInjectionPrompt(
       makeMessage({ fromAgentName: "codex-x", fromAgentId }),
     );
-    expect(prompt).toContain(`From:          codex-x (${expectedSuffix})`);
+    expect(prompt).toContain(`From agent: codex-x (${expectedSuffix})`);
   });
 });

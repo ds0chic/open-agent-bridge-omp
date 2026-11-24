@@ -1,3 +1,4 @@
+import "../test-support/isolation.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openStore } from "../lib/core/store.js";

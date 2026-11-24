@@ -17,7 +17,12 @@ describe("agy conversation handoff (hook → adapter)", () => {
       expect(readAgyConversation(77, env)).toBeUndefined();
       writeAgyConversation(77, { url: "http://127.0.0.1:1", csrf: "t", cascadeId: "c1" }, env);
       expect(readAgyConversation(77, env)?.cascadeId).toBe("c1");
-      expect(statSync(agyConversationPath(77, env)).mode & 0o777).toBe(0o600);
+      // POSIX enforces the 0600 mode; Windows reports a synthesized 0666 from
+      // stat() and has no equivalent chmod semantics, so the privacy contract
+      // there is the token check below.
+      if (process.platform !== "win32") {
+        expect(statSync(agyConversationPath(77, env)).mode & 0o777).toBe(0o600);
+      }
       writeAgyConversation(78, { url: "http://127.0.0.1:1", cascadeId: "c2" }, env);
       expect(readAgyConversation(78, env)).toBeUndefined();
     } finally {

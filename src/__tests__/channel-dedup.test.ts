@@ -59,6 +59,29 @@ describe("ChannelClientRuntime — dedup", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
+  it("emits the same messageId again for a validated manual resend attempt", () => {
+    const listener = vi.fn();
+    runtime.on("channel.message", listener);
+    const base = {
+      messageId: "retry-id",
+      conversationId: "conv-1",
+      fromAgentId: "agent-a",
+      toAgentId: "agent-b",
+      content: "hello",
+      kind: "chat" as const,
+      createdAt: Date.now(),
+      attemptCount: 1,
+    };
+    (runtime as any).handleRawMessage(JSON.stringify({ type: "channel.message", data: base }));
+    (runtime as any).handleRawMessage(JSON.stringify({ type: "channel.message", data: base }));
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    (runtime as any).handleRawMessage(
+      JSON.stringify({ type: "channel.message", data: { ...base, attemptCount: 2 } }),
+    );
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
   it("emits channel.message for distinct messageIds", () => {
     const listener = vi.fn();
     runtime.on("channel.message", listener);

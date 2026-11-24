@@ -32,7 +32,7 @@ const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
 
 // Keep in sync with src/client/host-inbox-socket.ts (this file is installed standalone).
 // One OpenCode server can host several projects, so the socket is scoped by directory.
-function listenHostInbox(directory: string, onMessage: (content: string) => void): Promise<() => void> {
+function listenHostInbox(directory: string, onMessage: (content: string) => unknown): Promise<() => void> {
   const scope = createHash("sha256").update(directory).digest("hex").slice(0, 12);
   const path =
     process.platform === "win32"
@@ -43,32 +43,74 @@ function listenHostInbox(directory: string, onMessage: (content: string) => void
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     rmSync(path, { force: true });
   }
-  const seen = new Set<string>();
+  // Only ids the host actually accepted are remembered; a rejected attempt must
+  // stay retryable. In-flight attempts coalesce concurrent duplicates.
+  const accepted = new Set<string>();
+  const inflight = new Map<string, Promise<string | undefined>>();
   const server = createServer((conn) => {
     let buf = "";
     conn.setEncoding("utf8");
+    // A caller may disconnect while we answer; never crash the host process.
+    conn.on("error", () => {});
+    const reply = (frame: Record<string, unknown>) => {
+      if (conn.destroyed || !conn.writable) return;
+      conn.write(`${JSON.stringify(frame)}\n`, () => {});
+    };
+    /** Start the turn and answer with the rejection reason, or undefined when
+     *  OpenCode accepted it. */
+    const deliver = (id: string | undefined, content: string): Promise<string | undefined> => {
+      if (id) {
+        const pending = inflight.get(id);
+        if (pending) return pending;
+      }
+      const attempt = (async () => {
+        try {
+          await onMessage(content);
+          if (id) {
+            accepted.add(id);
+            if (accepted.size > 500) accepted.delete(accepted.values().next().value as string);
+          }
+          return undefined;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        } finally {
+          if (id) inflight.delete(id);
+        }
+      })();
+      if (id) inflight.set(id, attempt);
+      return attempt;
+    };
+    const handleFrame = (line: string) => {
+      let frame: { type?: string; id?: string; message?: { content?: unknown } };
+      try {
+        frame = JSON.parse(line) as typeof frame;
+      } catch {
+        return; // not a frame — ignore
+      }
+      if (frame.type !== "user" || typeof frame.message?.content !== "string") return;
+      const id = frame.id;
+      if (id && accepted.has(id)) {
+        reply({ type: "ack", id, ok: true });
+        return;
+      }
+      void deliver(id, frame.message.content).then((reason) => {
+        if (reason === undefined) reply({ type: "ack", ...(id ? { id } : {}), ok: true });
+        else reply({ type: "rejected", ...(id ? { id } : {}), reason: `OpenCode did not accept the frame: ${reason}` });
+      });
+    };
+    const processFrames = (flush: boolean) => {
+      const parts = buf.split("\n");
+      buf = flush ? "" : (parts.pop() ?? "");
+      for (const line of parts) {
+        if (!line.trim()) continue;
+        handleFrame(line);
+      }
+    };
     conn.on("data", (chunk) => {
       buf += chunk;
+      processFrames(false);
     });
-    conn.on("end", () => {
-      for (const line of buf.split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const frame = JSON.parse(line) as { type?: string; id?: string; message?: { content?: unknown } };
-          if (frame.type !== "user" || typeof frame.message?.content !== "string") continue;
-          // Two adapters in one agent (an old MCP entry next to the plugin's) or a
-          // registry replay write the same message twice; start its turn once.
-          if (frame.id) {
-            if (seen.has(frame.id)) continue;
-            seen.add(frame.id);
-            if (seen.size > 500) seen.delete(seen.values().next().value as string);
-          }
-          onMessage(frame.message.content);
-        } catch {
-          // not a frame — ignore
-        }
-      }
-    });
+    conn.on("end", () => processFrames(true));
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -126,20 +168,16 @@ async function setup(ctx: any): Promise<() => void> {
   }
 
   const closeInbox = await listenHostInbox(directory, async (text) => {
-    try {
-      // With no session open (TUI on its home screen) the adapter has already
-      // acked the message, so it must not be dropped: run it in a session of
-      // its own, like the Codex bridge's thread, and reuse that one afterwards.
-      let sessionID = await activeHere();
-      if (!sessionID) {
-        bridgeSession ??= (await ctx.session.create({ title: "open-agent-bridge" }))?.id;
-        sessionID = bridgeSession;
-      }
-      // "queue", not the default "steer": never mix a peer's message into the user's running turn.
-      if (sessionID) await ctx.session.prompt({ sessionID, text, delivery: "queue" });
-    } catch (err) {
-      console.error(`[open-agent-bridge] could not deliver a channel message: ${err}`);
+    // With no session open (TUI on its home screen) the message must still run:
+    // open a session of its own, like the Codex bridge's thread, and reuse it.
+    let sessionID = await activeHere();
+    if (!sessionID) {
+      bridgeSession ??= (await ctx.session.create({ title: "open-agent-bridge" }))?.id;
+      sessionID = bridgeSession;
     }
+    if (!sessionID) throw new Error("OpenCode provided no session for the channel message");
+    // "queue", not the default "steer": never mix a peer's message into the user's running turn.
+    await ctx.session.prompt({ sessionID, text, delivery: "queue" });
   });
 
   return () => {
@@ -156,10 +194,11 @@ async function server(ctx: any) {
   await listenHostInbox(ctx.directory ?? process.cwd(), async (text) => {
     let id = active;
     if (!id) {
-      const sessions = await ctx.client.session.list().catch(() => []);
+      const sessions = await ctx.client.session.list();
       id = Array.isArray(sessions) ? sessions[sessions.length - 1]?.id : undefined;
     }
-    if (id) await ctx.client.session.prompt_async({ id, parts: [{ type: "text", text }], noReply: false }).catch(() => {});
+    if (!id) throw new Error("OpenCode reported no active session for the channel message");
+    await ctx.client.session.prompt_async({ id, parts: [{ type: "text", text }], noReply: false });
   });
   return {
     // biome-ignore lint/suspicious/noExplicitAny: OpenCode's Config type is not a dependency here

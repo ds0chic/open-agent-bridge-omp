@@ -21,7 +21,6 @@ import { registerDashboardCommand } from "./commands/dashboard.js";
 import { registerCodexCommand } from "./commands/codex.js";
 import { registerAntigravityCommand } from "./commands/antigravity.js";
 import { registerOpenCodeCommand } from "./commands/opencode.js";
-import { registerPiCommand } from "./commands/pi.js";
 import { registerOmpCommand } from "./commands/omp.js";
 import { registerPromptCommand } from "./commands/prompt.js";
 
@@ -65,7 +64,6 @@ registerDashboardCommand(program);
 registerCodexCommand(program);
 registerAntigravityCommand(program);
 registerOpenCodeCommand(program);
-registerPiCommand(program);
 registerOmpCommand(program);
 registerPromptCommand(program);
 

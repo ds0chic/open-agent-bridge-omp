@@ -28,6 +28,10 @@ const HEARTBEAT_INTERVAL_MS = 30_000;
 const BASE_PORT = 5001;
 const MAX_PORT = 5099;
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface AgentServerOptions {
   port?: number;
   projectPath?: string;
@@ -103,8 +107,11 @@ export class AgentServer {
           timestamp: event.timestamp,
           payload: event.payload,
         }),
-      }).catch(() => {
-        // Registry down — silently continue
+      }).catch((err: unknown) => {
+        console.error(
+          `[Agent] task event POST to ${registryUrl}/events failed for ${event.agentId} ` +
+            `task ${event.taskId}: ${errorMessage(err)}`,
+        );
       });
     };
 
@@ -440,11 +447,13 @@ export class AgentServer {
         this.scheduleReconnect(registryUrl);
       });
 
-      ws.on("error", () => {
-        // Error will trigger close, which handles reconnection
+      ws.on("error", (err) => {
+        console.error(`[Agent] registry WS error at ${wsUrl}: ${errorMessage(err)}`);
+        // The close event for this socket schedules the reconnection.
         this.registryWs = null;
       });
-    } catch {
+    } catch (err) {
+      console.error(`[Agent] registry WS connect to ${wsUrl} failed: ${errorMessage(err)}`);
       this.scheduleReconnect(registryUrl);
     }
   }
@@ -613,8 +622,11 @@ export class AgentServer {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agentId: this.agentId, timestamp: Date.now(), status }),
       });
-    } catch {
-      // Registry down — silently continue
+    } catch (err) {
+      console.error(
+        `[Agent] heartbeat POST to ${registryUrl}/agents/${this.agentId}/heartbeat failed (${status}): ` +
+          errorMessage(err),
+      );
     }
   }
 

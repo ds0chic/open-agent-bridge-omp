@@ -1,0 +1,45 @@
+# Open Agent Bridge — Herdr 三端使用约定
+
+本机协作规则见 `C:/Users/Colby/AGENTS.md`；审计或审查前完整读取 `C:/Users/Colby/.agents/AUDIT-WORKFLOW.md` 和 `C:/Users/Colby/.agents/skills/SKILL-MATRIX.md`。主 Agent 分工只能用 `hc run --bg`；子终端不得再创建终端。完整操作说明见 [docs/cli-and-operations.md](docs/cli-and-operations.md)，投递协议见 [docs/channel-messaging-flow.md](docs/channel-messaging-flow.md)。
+
+## 支持范围与入口
+
+当前产品支持 Codex、Claude Code、OMP，主要在 Herdr 原生终端中使用。每个终端运行一个客户端；共享同一 registry 和 `identity`。Herdr terminal/pane ID 只用于窗口、进程和读屏管理，不能当消息地址。禁止按目录、PID、创建时间或显示名称猜会话。
+
+本机 checkout 已编译；CLI 为 `node C:/Users/Colby/work/open-agent-bridge-omp/dist/cli/index.js`，命令别名为 `oab`。在目标项目目录中启动：
+
+```powershell
+oab up
+# 三个独立 Herdr 终端：
+oab claude --launcher ccr --ccr-script C:/Users/Colby/cli/claude-router/ccr.ps1
+oab codex start
+omp --model commandcode/deepseek/deepseek-v4.1-flash --thinking high
+```
+
+本机三端用户级 MCP 注册均为 `open-agent-bridge`，未固定项目目录或 identity，默认 namespace 为 `global`。OMP 用户级 `open-agent-bridge.ts` 扩展负责原生会话与来信；Claude 用户级 `SessionStart`/`SessionEnd` hooks 负责原生会话切换。修改配置后重启客户端；不要再安装重复的项目级扩展、MCP 或 upstream 插件。
+
+其他机器或独立项目：先编译本 fork，执行 `oab init --yes --client codex,omp --identity <任务命名空间> --project <绝对路径>`，并按操作文档安装 Claude 生命周期 hooks。项目级设置必须使用相同的 namespace 和 registry；Codex 的 MCP namespace 需在项目 `.codex/config.toml` 声明，不能只向父进程设置环境变量。
+
+Claude 必须通过 CCR 启动，模型路由由 CCR 自己配置。首次供应商信任提示必须由用户交互批准；不能自动绕过。既有验收使用了真实 DeepSeek 模型与隔离的 Messages→Chat 转换器；用户常规 Claude OAuth 过期曾阻塞模型调用，桥接安装不能修复账号登录。
+
+## 会话发现与收发
+
+1. 每端调用 `session_info(name="<任务 ID>:<角色>", remarks="<职责>")`，记录原生 session id。任务书维护角色、Herdr 终端、完整原生 session id 和精确 clientId 的对应表；名字不是地址。
+2. 调用 `list_agents(includeClients=true)`，核对同一 identity 下的目标。`sessionStatus: unbound` 不能收信。
+3. 调用 `message_client_session(sessionId="<完整原生 ID>", message="...", expectsResponse=true)`，或使用完整精确 `clientId`；不能用 `project=` 给这三端寻址。
+4. 来信触发接收客户端的原生新一轮输入；忙碌的 OMP 会排在当前工作之后。用来信中的 `agentId`、`conversationId`、`replyTo` 调用 `reply`。`channel_inbox` 用于查看记录和待答，不是离线重放队列。
+5. 保存发送结果的 `conversationId`、`messageId`。结果不明用 `message_status` 查询；`delivered_to_bridge` 不代表客户端已收到。只有 `resendable: true` 时调用 `resend_message`，沿用原 messageId；`unknown` 可能已经投递，禁止重发。
+
+离线、解绑、旧 ID 会明确失败，不保留供上线重放，也不转发到同目录其他会话。`/new`、`/clear`、fork/切换后重新获取 ID；resume 同一原生会话恢复原地址与 name/remarks。禁止用 `hc send` 绕过精确会话及投递状态检查。
+
+## 开发与验证
+
+源码在 `src/`，编译入口在 `dist/cli/index.js`；本 fork 不自动构建可视化面板。后续面板复用操作文档列出的 HTTP/WS 会话、消息状态和显式重发接口。
+
+```powershell
+npm run build
+npm test
+npm run lint
+```
+
+每批改动冻结后由一个指定执行者跑完整门禁，其他角色复用输出；还必须执行实际三端收发 smoke。现有完整验收和原始证据在 `reports/session-routing/`；固定最终报告为 `reports/session-routing/FINAL.md`，由指定汇总角色唯一维护。不要把旧证据写成当前运行结果，不删除历史消息、会话和验收证据。

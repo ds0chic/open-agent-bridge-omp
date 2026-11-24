@@ -76,8 +76,8 @@ describe("prompt template resolution", () => {
     expect(loadPromptTemplate({ AGENT_BRIDGE_PROMPT_TEMPLATE: own })).toBe("{{header}}\n{{message}}");
   });
 
-  it("warns about a template without the safety notice or the framed message", () => {
+  it("warns about a template without the framed message", () => {
     expect(promptTemplateWarnings(DEFAULT_PROMPT_TEMPLATE)).toEqual([]);
-    expect(promptTemplateWarnings("{{content}}")).toHaveLength(2);
+    expect(promptTemplateWarnings("{{content}}")).toHaveLength(1);
   });
 });

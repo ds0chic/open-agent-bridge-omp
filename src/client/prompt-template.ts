@@ -40,9 +40,6 @@ export function loadPromptTemplate(env: NodeJS.ProcessEnv = process.env): string
 /** What a template leaves out that users usually want to keep. */
 export function promptTemplateWarnings(template: string): string[] {
   const warnings: string[] = [];
-  if (!template.includes("{{safety}}")) {
-    warnings.push("no {{safety}}: the agent is not told the message carries no authority of its user");
-  }
   if (!template.includes("{{message}}")) {
     warnings.push(
       template.includes("{{content}}")

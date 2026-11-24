@@ -16,12 +16,14 @@ export interface McpServerEntry {
   command: string;
   args: string[];
   env: Record<string, string>;
+  enabled?: boolean;
 }
 
 export interface BuildMcpConfigOptions {
   projectPath?: string;
   identity?: string;
   mode?: McpConfigMode;
+  enabled?: boolean;
 }
 
 /** Prefer the linked global binary when it's on PATH; otherwise fall back to
@@ -48,10 +50,11 @@ export function buildMcpServerEntry(opts: BuildMcpConfigOptions = {}): McpServer
     env.AGENT_BRIDGE_IDENTITY = opts.identity;
   }
 
+  const enabled = opts.enabled === undefined ? {} : { enabled: opts.enabled };
   if (mode === "linked") {
-    return { command: linkedBinaryName(), args: ["mcp", "start"], env };
+    return { ...enabled, command: linkedBinaryName(), args: ["mcp", "start"], env };
   }
-  return { command: "node", args: [resolveCliEntry(), "mcp", "start"], env };
+  return { ...enabled, command: "node", args: [resolveCliEntry(), "mcp", "start"], env };
 }
 
 export function buildMcpConfig(opts: BuildMcpConfigOptions = {}): {
@@ -97,7 +100,13 @@ export function writeCodexProjectConfig(
   const section = `[mcp_servers.${serverName}]`;
   const existing = existsSync(path) ? readFileSync(path, "utf-8") : "";
 
-  if (existing.includes(section)) return { path, written: false };
+  // Only a real table-header line declares the server. Comments and quoted
+  // values can contain the same text but do not configure anything.
+  const declaration = new RegExp(
+    `^[ \\t]*\\[mcp_servers\\.${serverName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\][ \\t]*(?:#.*)?$`,
+    "m",
+  );
+  if (declaration.test(existing)) return { path, written: false };
 
   const env = Object.entries(entry.env)
     .map(([k, v]) => `${k} = ${JSON.stringify(v)}`)
@@ -119,6 +128,10 @@ interface McpConfigFile {
   [key: string]: unknown;
 }
 
+function isConfigObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** Merge the open-agent-bridge entry into an existing .mcp.json without
  *  clobbering other MCP servers. Returns whether an existing file was merged. */
 export function writeMcpConfig(targetPath: string, entry: McpServerEntry): { merged: boolean } {
@@ -126,17 +139,28 @@ export function writeMcpConfig(targetPath: string, entry: McpServerEntry): { mer
   let merged = false;
 
   if (existsSync(targetPath)) {
+    let parsed: unknown;
     try {
-      root = JSON.parse(readFileSync(targetPath, "utf-8")) as McpConfigFile;
-      merged = true;
-    } catch {
-      // Malformed JSON — overwrite rather than crash.
-      root = {};
-      merged = false;
+      parsed = JSON.parse(readFileSync(targetPath, "utf-8"));
+    } catch (err) {
+      // Parse failure is not "no file": never destroy a config we cannot read.
+      throw new Error(
+        `${targetPath}: invalid JSON — refusing to overwrite (${err instanceof Error ? err.message : String(err)})`,
+      );
     }
+    // A valid JSON scalar/array is still not an MCP config; overwriting it
+    // would drop the entry and report a merge that never happened.
+    if (!isConfigObject(parsed)) {
+      throw new Error(`${targetPath}: invalid MCP config — expected a JSON object`);
+    }
+    if (parsed.mcpServers !== undefined && !isConfigObject(parsed.mcpServers)) {
+      throw new Error(`${targetPath}: invalid MCP config — "mcpServers" must be an object`);
+    }
+    root = parsed as McpConfigFile;
+    merged = true;
   }
 
-  if (!root.mcpServers || typeof root.mcpServers !== "object") {
+  if (!root.mcpServers) {
     root.mcpServers = {};
   }
   root.mcpServers[MCP_SERVER_NAME] = entry;

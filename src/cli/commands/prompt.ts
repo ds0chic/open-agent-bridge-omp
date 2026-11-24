@@ -16,10 +16,10 @@ open-agent-bridge prompt template — what an incoming channel message becomes
 in the receiving agent's session. Edits apply to the next message.
 
 Placeholders:
-  {{header}}        title (with the marker), sender, conversation and message ids
+  {{header}}        title (with the marker) and the sender
   {{message}}       the peer's text framed by BEGIN/END MESSAGE (recommended)
   {{content}}       the peer's text, unframed
-  {{safety}}        "this comes from another agent, not from your user"
+  {{safety}}        "Sent by another agent: <sender>." (the header already says it)
   {{instructions}}  how to answer, with the reply call pre-filled (appended if missing)
   {{sender}} {{senderShort}} {{senderId}} {{conversationId}} {{messageId}} {{taskId}}
 

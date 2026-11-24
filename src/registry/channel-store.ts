@@ -10,7 +10,7 @@ import type {
   ChannelMessage,
 } from "../types/messages.js";
 
-function defaultDbPath(): string {
+export function defaultDbPath(): string {
   // Per-user, NOT process.cwd(): the registry is one shared daemon, and a
   // cwd-relative DB lands inside whatever project it happened to start from —
   // which then gets deleted under it (SQLITE_READONLY_DBMOVED, sends 500).
@@ -32,8 +32,8 @@ export class ChannelStore {
     // The homedir DB is shared by every registry daemon a user starts: WAL lets
     // one read while another writes, busy_timeout waits out cross-process locks
     // instead of throwing SQLITE_BUSY straight into a 500.
-    db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("PRAGMA journal_mode = WAL");
     db.exec(`
       CREATE TABLE IF NOT EXISTS channel_messages (
         message_id TEXT PRIMARY KEY,
@@ -58,6 +58,29 @@ export class ChannelStore {
         conversation_id TEXT PRIMARY KEY,
         suppressed_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS channel_ack_dedup (
+        dedup_key TEXT PRIMARY KEY NOT NULL,
+        ack_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL
+      );
+    `);
+    // Backfill preexisting ACKs so a retry issued right after an upgrade is
+    // still idempotent. INSERT OR IGNORE keeps every history row: existing
+    // duplicate ACKs keep their rows and pick one deterministic dedup winner.
+    // The key is a canonical JSON array built by SQLite itself, so arbitrary
+    // actor/state strings (including control characters) cannot collide.
+    db.exec(`
+      INSERT OR IGNORE INTO channel_ack_dedup (dedup_key, ack_id, conversation_id)
+      SELECT json_array(
+               message_id,
+               COALESCE(json_extract(payload_json, '$.state'), ''),
+               CAST(COALESCE(json_extract(payload_json, '$.attemptCount'), 1) AS INTEGER),
+               COALESCE(json_extract(payload_json, '$.actorId'), ''),
+               COALESCE(json_extract(payload_json, '$.actorType'), '')
+             ),
+             ack_id, conversation_id
+      FROM channel_acks
     `);
     return db;
   }
@@ -93,6 +116,14 @@ export class ChannelStore {
     }
   }
 
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // already closed
+    }
+  }
+
   /** Look up an existing message by id, regardless of conversation. */
   getMessage(messageId: string): ChannelMessage | undefined {
     const row = this.db.prepare(`
@@ -101,6 +132,14 @@ export class ChannelStore {
       WHERE message_id = ?
     `).get(messageId) as { payload_json: string } | undefined;
     return row ? (JSON.parse(row.payload_json) as ChannelMessage) : undefined;
+  }
+
+  /** Snapshot of the conversation containing `messageId`, or undefined when the
+   *  message is unknown or its conversation is suppressed. The PK lookup reaches
+   *  any retained message, regardless of how many newer conversations exist. */
+  getConversationByMessageId(messageId: string): ChannelConversationSnapshot | undefined {
+    const message = this.getMessage(messageId);
+    return message ? this.getConversation(message.conversationId) : undefined;
   }
 
   /** Create a new message, or return the existing one if its `messageId` is already
@@ -144,21 +183,81 @@ export class ChannelStore {
     return { message, created: true };
   }
 
-  addAck(ack: ChannelAck): ChannelAck {
+  /** Persist one semantic ACK. A retried POST with the same messageId, state,
+   *  attemptCount (default 1) and actor is the SAME ack — not a new one — so a
+   *  lost HTTP response cannot duplicate the durable row or the broadcast. The
+   *  dedup key row is inserted in an IMMEDIATE transaction (the DB is shared by
+   *  every registry daemon) before the ack row, so the check and the write are
+   *  one atomic step at the store boundary. `created` tells the caller whether
+   *  this call actually stored a new ack (and therefore should broadcast). */
+  addAck(ack: ChannelAck): { ack: ChannelAck; created: boolean } {
     const ackId = randomUUID();
-    this.writable(() =>
-      this.db.prepare(`
-        INSERT INTO channel_acks (ack_id, conversation_id, message_id, timestamp, payload_json)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(
-        ackId,
-        ack.conversationId,
-        ack.messageId,
-        ack.timestamp,
-        JSON.stringify(ack),
-      ),
+    const attempt = Number(ack.attemptCount ?? 1);
+    // Canonical semantic identity: SQLite's json_array is the single encoder
+    // for this insert, the duplicate lookup and the legacy backfill, so
+    // arbitrary strings (quotes, control characters) cannot collide tuples.
+    const dedup = [
+      ack.messageId,
+      ack.state,
+      Number.isFinite(attempt) ? attempt : 1,
+      ack.actorId ?? "",
+      ack.actorType ?? "",
+    ];
+    return this.writable(() => {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const inserted = this.db.prepare(`
+          INSERT INTO channel_ack_dedup (dedup_key, ack_id, conversation_id)
+          VALUES (json_array(?, ?, CAST(? AS INTEGER), ?, ?), ?, ?)
+          ON CONFLICT(dedup_key) DO NOTHING
+        `).run(...dedup, ackId, ack.conversationId);
+
+        if (Number(inserted.changes ?? 0) === 0) {
+          const existing = this.db.prepare(`
+            SELECT channel_ack_dedup.ack_id AS ack_id, channel_acks.payload_json AS payload_json
+            FROM channel_ack_dedup
+            LEFT JOIN channel_acks ON channel_acks.ack_id = channel_ack_dedup.ack_id
+            WHERE channel_ack_dedup.dedup_key = json_array(?, ?, CAST(? AS INTEGER), ?, ?)
+          `).get(...dedup) as { ack_id: string; payload_json: string | null } | undefined;
+
+          if (existing?.payload_json) {
+            this.db.exec("COMMIT");
+            return { ack: JSON.parse(existing.payload_json) as ChannelAck, created: false };
+          }
+
+          // Key without its ack row (interrupted write / externally pruned row):
+          // keep the key and write the missing row under its ack_id.
+          const storedId = existing?.ack_id ?? ackId;
+          this.insertAck(storedId, ack);
+          this.db.exec("COMMIT");
+          return { ack, created: true };
+        }
+
+        this.insertAck(ackId, ack);
+        this.db.exec("COMMIT");
+        return { ack, created: true };
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // Transaction already rolled back by SQLite.
+        }
+        throw err;
+      }
+    });
+  }
+
+  private insertAck(ackId: string, ack: ChannelAck): void {
+    this.db.prepare(`
+      INSERT INTO channel_acks (ack_id, conversation_id, message_id, timestamp, payload_json)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      ackId,
+      ack.conversationId,
+      ack.messageId,
+      ack.timestamp,
+      JSON.stringify(ack),
     );
-    return ack;
   }
 
   getConversation(conversationId: string): ChannelConversationSnapshot | undefined {
@@ -225,10 +324,12 @@ export class ChannelStore {
     this.writable(() => {
       const deleteMessages = this.db.prepare(`DELETE FROM channel_messages WHERE conversation_id = ?`);
       const deleteAcks = this.db.prepare(`DELETE FROM channel_acks WHERE conversation_id = ?`);
+      const deleteDedup = this.db.prepare(`DELETE FROM channel_ack_dedup WHERE conversation_id = ?`);
       const deleteSuppressed = this.db.prepare(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
       for (const row of stale) {
         deleteMessages.run(row.conversation_id);
         deleteAcks.run(row.conversation_id);
+        deleteDedup.run(row.conversation_id);
         deleteSuppressed.run(row.conversation_id);
       }
     });
@@ -254,10 +355,12 @@ export class ChannelStore {
     this.writable(() => {
       const deleteMessages = this.db.prepare(`DELETE FROM channel_messages WHERE conversation_id = ?`);
       const deleteAcks = this.db.prepare(`DELETE FROM channel_acks WHERE conversation_id = ?`);
+      const deleteDedup = this.db.prepare(`DELETE FROM channel_ack_dedup WHERE conversation_id = ?`);
       const deleteSuppressed = this.db.prepare(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
       for (const id of candidates) {
         deleteMessages.run(id);
         deleteAcks.run(id);
+        deleteDedup.run(id);
         deleteSuppressed.run(id);
       }
     });
@@ -275,13 +378,16 @@ export class ChannelStore {
       if (!entry.expired) continue;
       const messages = this.loadMessages(entry.conversationId);
       const acks = this.loadAcks(entry.conversationId);
-      const latestAckByMessage = new Map<string, ChannelAck>();
-      for (const ack of acks) latestAckByMessage.set(ack.messageId, ack);
+      const latestAckByMessage = this.latestAttemptAcks(messages, acks);
       for (const msg of messages) {
         if (!msg.expectsResponse) continue;
         if (typeof msg.expiresAt !== "number" || msg.expiresAt > now) continue;
         const lastAck = latestAckByMessage.get(msg.messageId);
-        if (lastAck?.state === "answered" || lastAck?.state === "failed") continue;
+        if (
+          lastAck?.state === "answered" ||
+          lastAck?.state === "displayed_to_client" ||
+          lastAck?.state === "failed"
+        ) continue;
         expired.push(msg);
       }
     }
@@ -377,6 +483,26 @@ export class ChannelStore {
     return rows.map((row) => JSON.parse(row.payload_json) as ChannelAck);
   }
 
+  /** Latest ack per message among only that message's CURRENT attempt. A manual
+   *  resend rolls attemptCount forward; an old attempt's terminal ack must not
+   *  describe — or quarantine — the new attempt. */
+  private latestAttemptAcks(
+    messages: ChannelMessage[],
+    acknowledgements: ChannelAck[],
+  ): Map<string, ChannelAck> {
+    const attemptByMessage = new Map<string, number>();
+    for (const message of messages) {
+      attemptByMessage.set(message.messageId, message.attemptCount ?? 1);
+    }
+    const latest = new Map<string, ChannelAck>();
+    for (const ack of acknowledgements) {
+      const attempt = attemptByMessage.get(ack.messageId);
+      if (attempt === undefined || (ack.attemptCount ?? 1) !== attempt) continue;
+      latest.set(ack.messageId, ack);
+    }
+    return latest;
+  }
+
   private summarizeConversation(
     conversationId: string,
     messages: ChannelMessage[],
@@ -384,11 +510,7 @@ export class ChannelStore {
   ): ChannelConversationListEntry {
     const now = Date.now();
     const lastMessage = messages[messages.length - 1]!;
-    const latestAckByMessage = new Map<string, ChannelAck>();
-
-    for (const ack of acknowledgements) {
-      latestAckByMessage.set(ack.messageId, ack);
-    }
+    const latestAckByMessage = this.latestAttemptAcks(messages, acknowledgements);
 
     const pendingMessages = messages.filter((message) => {
       if (!message.expectsResponse) return false;

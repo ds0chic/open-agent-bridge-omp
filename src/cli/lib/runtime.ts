@@ -17,10 +17,25 @@ export const DEFAULT_REGISTRY_URL = `http://localhost:${DEFAULT_REGISTRY_PORT}`;
 
 /** Absolute path to the compiled CLI entry (dist/cli/index.js).
  *  Resolved from THIS module's location — never `process.argv[1]`, which points
- *  at the global bin shim when installed via `npm i -g` / `pnpm link`. */
+ *  at the global bin shim when installed via `npm i -g` / `pnpm link`.
+ *
+ *  When the CLI runs from source (`tsx src/cli/index.ts`) this module lives in
+ *  `src/cli/lib`, so the sibling lookup yields the nonexistent
+ *  `src/cli/index.js`. Prefer a real compiled build in that case, and fail with
+ *  an actionable message instead of writing an MCP command that dies with
+ *  MODULE_NOT_FOUND. */
 export function resolveCliEntry(): string {
-  // dist/cli/lib/runtime.js → ../index.js  ⇒  dist/cli/index.js
-  return resolve(__dirname, "../index.js");
+  const compiledSibling = resolve(__dirname, "../index.js");
+  if (existsSync(compiledSibling)) return compiledSibling;
+
+  // src/cli/lib → repo root → dist/cli/index.js (source checkout).
+  const compiledFromSource = resolve(__dirname, "../../..", "dist/cli/index.js");
+  if (existsSync(compiledFromSource)) return compiledFromSource;
+
+  throw new Error(
+    `Compiled CLI entry not found. Looked for ${compiledSibling} and ${compiledFromSource}. ` +
+      "Run `npm run build` (or `pnpm build`) before writing MCP configs or starting the registry from source.",
+  );
 }
 
 /** Runtime state directory (PID file, SQLite, session markers). Relative to the

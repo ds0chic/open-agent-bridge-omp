@@ -65,8 +65,6 @@ describe("OMP client profile", () => {
     const resolver = new DefaultClientProfileResolver();
     expect(resolver.resolve({ clientName: "omp-coding-agent" }).id).toBe("omp");
     expect(resolver.resolve({ clientName: "omp" }).id).toBe("omp");
-    // pi keeps its own profile; OMP must not shadow it.
-    expect(resolver.resolve({ clientName: "pi" }).id).toBe("pi");
   });
 
   it("is an in-host (push) profile with the identity hard wall", () => {

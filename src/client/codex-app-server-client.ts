@@ -16,6 +16,7 @@ interface JsonRpcMessage {
 export interface InjectionContext {
   conversationId: string;
   messageId: string;
+  attemptCount?: number;
   fromAgentId: string;
   expectsResponse: boolean;
 }
@@ -24,9 +25,11 @@ export interface InjectionContext {
 
 export interface CodexAppServerClientEvents {
   agentMessage: [text: string, ctx: InjectionContext | null];
+  /** turn/start returned successfully (the native session accepted the turn). */
+  injectionAccepted: [ctx: InjectionContext];
   /** A turn we injected will never answer: turn/start was refused (bad params,
    *  thread gone…) or the turn it started failed upstream. */
-  injectionRejected: [ctx: InjectionContext, reason: string];
+  injectionRejected: [ctx: InjectionContext, reason: string, kind: "rejected" | "failed"];
   turnStarted: [turnId: string];
   turnCompleted: [turnId: string];
   threadDetected: [threadId: string];
@@ -47,6 +50,10 @@ export interface CodexAppServerClientOptions {
    *  thread, and `ultra` is what turns on proactive sub-agent delegation.
    *  null = the model's configured default. */
   effort?: string | null;
+  /** Create a bridge-owned thread on connect (default true). Set false when a
+   *  TUI attaches to this app-server: the bridge must adopt the TUI's native
+   *  thread instead of delivering into a hidden ephemeral one. */
+  ownThread?: boolean;
 }
 
 /** Identifies this client to Codex in `thread/start`. */
@@ -66,6 +73,7 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
   private readonly sandbox: "read-only" | "workspace-write";
   private readonly model: string | null;
   private readonly effort: string | null;
+  private readonly shouldStartOwnThread: boolean;
 
   private ws: WebSocket | null = null;
   private _initialized = false;
@@ -105,6 +113,7 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
     this.sandbox = options.sandbox ?? "read-only";
     this.model = options.model ?? null;
     this.effort = options.effort ?? null;
+    this.shouldStartOwnThread = options.ownThread ?? true;
   }
 
   // ── Public API ──────────────────────────────────────────────────────────────
@@ -132,7 +141,7 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
   async connect(): Promise<void> {
     await this.openWebSocket();
     await this.performInitialize();
-    await this.startOwnThread();
+    if (this.shouldStartOwnThread) await this.startOwnThread();
     console.error(`[CodexClient] Connected and initialized with ${this.appServerUrl}`);
   }
 
@@ -185,6 +194,15 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
       console.error(`[CodexClient] thread/start unavailable (${msg}) — falling back to TUI-follow mode`);
       return null;
     }
+  }
+
+  /** Adopt the exact thread id the launched TUI selected (from its own
+   *  thread/start|resume|fork response). Ownership stays false. */
+  adoptThreadId(threadId: string): void {
+    if (threadId === this._currentThreadId) return;
+    this._currentThreadId = threadId;
+    this._ownsThread = false;
+    this.emit("threadDetected", threadId);
   }
 
   /**
@@ -327,12 +345,14 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
         console.error(
           `[CodexClient] Injection id=${id} rejected: ${msg.error.message}`,
         );
-        this.emit("injectionRejected", this.injectionContexts.get(id)!, msg.error.message);
+        this.emit("injectionRejected", this.injectionContexts.get(id)!, msg.error.message, "rejected");
         this.injectionContexts.delete(id);
         if (this.lastInjectionRequestId === id) this.lastInjectionRequestId = null;
         this._turnInProgress = false;
         this.emit("turnCompleted", `turn-error-${id}`);
       } else {
+        const acceptedCtx = this.injectionContexts.get(id)!;
+        this.emit("injectionAccepted", acceptedCtx);
         // Fallback: extract response from the turn/start result. The app-server returns
         // the full turn output in the JSON-RPC response, but item/completed notifications
         // may NOT be delivered to non-owner WS connections (the bridge is a 2nd client,
@@ -433,16 +453,12 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
 
     switch (method) {
       case "thread/started": {
-        // threadId is nested under params.thread.id
+        // Broadcast thread events are shared by subagents, a second UI and the
+        // launched TUI. Only the TUI's own request/response through the bridge
+        // proxy may move the delivery target (adoptThreadId).
         const thread = params?.thread as Record<string, unknown> | undefined;
         const threadId = (thread?.id as string | undefined) ?? (params?.threadId as string | undefined);
-        // We own our thread: a thread the TUI just opened is none of our
-        // business, and adopting it would put us back to piggybacking.
-        if (this._ownsThread && threadId !== this._currentThreadId) break;
-        if (threadId) {
-          this._currentThreadId = threadId;
-          console.error(`[CodexClient] Thread detected via thread/started: ${threadId}`);
-          this.emit("threadDetected", threadId);
+        if (threadId && threadId === this._currentThreadId) {
           void this.subscribeToThread(threadId);
         }
         break;
@@ -460,17 +476,9 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
         // typing in their TUI would block channel delivery again.
         if (this._ownsThread && threadId && threadId !== this._currentThreadId) break;
 
-        // Legacy TUI-follow mode: Codex can emit thread/started for one thread
-        // and then status changes for the TUI's active thread. Track the latest
-        // status thread as the injection target; otherwise messages can sit
-        // forever behind a stale thread id.
-        if (!this._ownsThread && threadId && threadId !== this._currentThreadId) {
-          this._currentThreadId = threadId;
-          console.error(`[CodexClient] Thread detected via status/changed: ${threadId}`);
-          this.emit("threadDetected", threadId);
-          void this.subscribeToThread(threadId);
-        }
-
+        // A bare status change for an unknown thread is NOT a switch signal:
+        // subagents and a second UI emit those too. Only thread/started moves
+        // the delivery target.
         if (!threadId || threadId === this._currentThreadId) {
           if (statusType === "idle") {
             if (this._turnInProgress) {
@@ -602,7 +610,7 @@ export class CodexAppServerClient extends EventEmitter<CodexAppServerClientEvent
     try {
       reason = JSON.parse(rawReason)?.error?.message ?? rawReason;
     } catch {}
-    this.emit("injectionRejected", ctx, reason);
+    this.emit("injectionRejected", ctx, reason, "failed");
   }
 
   /** Turn id lives at `params.turn.id`; older drafts used a flat `params.turnId`. */

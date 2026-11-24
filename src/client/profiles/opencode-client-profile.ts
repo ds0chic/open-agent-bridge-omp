@@ -79,8 +79,3 @@ export class OpenCodeClientProfile implements ClientBehaviorProfile {
   }
 }
 
-/** pi talks to the bridge exactly like OpenCode: MCP tools from the adapter,
- *  turns from an in-process component (here a pi extension). */
-export class PiClientProfile extends OpenCodeClientProfile {
-  readonly id: string = "pi";
-}

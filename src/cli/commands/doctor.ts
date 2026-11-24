@@ -3,7 +3,7 @@
 // .mcp.json status, which client CLIs are available and whether their version
 // gets native delivery into the live session, and Codex's MCP registration.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "commander";
@@ -92,7 +92,7 @@ export function registerDoctorCommand(program: Command): void {
 
       // Client CLIs (optional). Claude Code and Codex also report whether their
       // version gets messages as a new turn in the live session.
-      for (const bin of ["claude", "codex", "opencode", "agy", "pi", "omp"]) {
+      for (const bin of ["claude", "codex", "opencode", "agy", "omp"]) {
         const path = whichBinary(bin);
         if (!path || (bin !== "claude" && bin !== "codex")) {
           checks.push({ name: `client: ${bin}`, ok: path !== null, detail: path ?? "not in PATH (optional)", optional: true });
@@ -110,7 +110,29 @@ export function registerDoctorCommand(program: Command): void {
         });
       }
 
-      // OpenCode, pi and agy start turns only from inside their own process, so
+      // Claude Code's own sessions/<pid>.json is the only identity source for
+      // the MCP adapter (no hook). Say where it comes from; per-record process
+      // validation stays in the adapter, not in doctor.
+      if (whichBinary("claude")) {
+        const sessionsDir = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "sessions");
+        let records = 0;
+        try {
+          records = readdirSync(sessionsDir).filter((name) => name.endsWith(".json")).length;
+        } catch {
+          records = 0;
+        }
+        checks.push({
+          name: "Claude native session records",
+          ok: records > 0,
+          detail:
+            records > 0
+              ? `${sessionsDir} — ${records} record(s); the adapter binds by each session's own PID`
+              : `${sessionsDir} — none yet; start Claude Code (identity comes from sessions/<pid>.json)`,
+          optional: true,
+        });
+      }
+
+      // OpenCode and agy start turns only from inside their own process, so
       // native delivery needs their in-process half installed.
       const inHost = [
         {
@@ -124,12 +146,6 @@ export function registerDoctorCommand(program: Command): void {
             join(homedir(), ".config/opencode/plugins/agent-bridge.ts"),
           ],
           fix: "oab opencode install-plugin",
-        },
-        {
-          bin: "pi",
-          name: "pi extension",
-          files: [resolve(".pi/extensions/open-agent-bridge.ts"), join(homedir(), ".pi/agent/extensions/open-agent-bridge.ts")],
-          fix: "oab pi install-extension",
         },
         {
           bin: "omp",

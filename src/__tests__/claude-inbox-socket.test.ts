@@ -76,7 +76,10 @@ describe("deliverViaClaudeInboxSocket", () => {
   });
 
   it("writes auth frame then user frame as NDJSON and resolves true", async () => {
-    const socketPath = join(dir, "inbox.sock");
+    const socketPath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\oab-inbox-${process.pid}-${Math.random().toString(16).slice(2)}`
+        : join(dir, "inbox.sock");
     let received = "";
     server = await listen(socketPath, (chunk) => {
       received += chunk;
@@ -100,7 +103,10 @@ describe("deliverViaClaudeInboxSocket", () => {
   });
 
   it("omits the auth frame when no token is available", async () => {
-    const socketPath = join(dir, "inbox.sock");
+    const socketPath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\oab-inbox-${process.pid}-${Math.random().toString(16).slice(2)}`
+        : join(dir, "inbox.sock");
     let received = "";
     server = await listen(socketPath, (chunk) => {
       received += chunk;

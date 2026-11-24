@@ -140,9 +140,10 @@ export async function startRegistry({ store, port = DEFAULT_PORT, host = "127.0.
 			}
 		}
 
-		// MCP clients poll their inbox over HTTP: hand the message over now.
+		// MCP clients poll their inbox over HTTP: hand the message over now, but
+		// only inside the target's identity namespace (the inbox is scoped too).
 		const target = store.getSession(message.toAgentId);
-		if (target?.kind === "mcp") {
+		if (target?.kind === "mcp" && target.identity === identity) {
 			store.addAck({
 				messageId: message.messageId,
 				state: "routed",
@@ -156,9 +157,13 @@ export async function startRegistry({ store, port = DEFAULT_PORT, host = "127.0.
 		return "queued";
 	}
 
-	/** Flush messages that were waiting for a process/catalog to come online. */
-	function deliverPending(limit = 200) {
-		const queued = store.queued(limit);
+	/** Flush messages that were waiting for a process/catalog to come online.
+	 *  `replayUnaccepted` additionally re-sends targeted rows that were routed to
+	 *  a process that disconnected before its accepted ACK (reconnect/restart
+	 *  recovery). Later catalog refreshes on the same socket must pass false so a
+	 *  still-pending ACK cannot cause a duplicate native turn. */
+	function deliverPending(limit = 200, { replayUnaccepted = false } = {}) {
+		const queued = replayUnaccepted ? store.replayable(limit) : store.queued(limit);
 		let flushed = 0;
 		for (const message of queued) {
 			const state = routeMessage(message);
@@ -306,7 +311,7 @@ export async function startRegistry({ store, port = DEFAULT_PORT, host = "127.0.
 	});
 
 	wss.on("connection", (ws) => {
-		const conn = { pid: null, host: null, identity: "global", processName: "", sessions: new Set(), catalog: new Set() };
+		const conn = { pid: null, host: null, identity: "global", processName: "", sessions: new Set(), catalog: new Set(), helloSent: false };
 		connections.set(ws, conn);
 
 		const closeWith = (code, reason) => {
@@ -356,16 +361,36 @@ export async function startRegistry({ store, port = DEFAULT_PORT, host = "127.0.
 					}
 				}
 				sendFrame(ws, { type: "welcome", identity: conn.identity, sessions: [...conn.sessions] });
-				deliverPending();
+				// The first hello establishes the connection: replay rows that were
+				// routed to a process that vanished before accepting them. Catalog
+				// refreshes on the same socket only flush newly queued rows.
+				const firstHello = !conn.helloSent;
+				conn.helloSent = true;
+				deliverPending(200, { replayUnaccepted: firstHello });
 				return;
 			}
 			if (frame.type === "ack") {
 				if (!frame.messageId || !frame.state) return;
+				const message = store.getMessage(frame.messageId);
+				if (!message) {
+					logger.warn?.(`[bridge] ack for unknown message ${frame.messageId} ignored`);
+					return;
+				}
+				const actorId = String(frame.actorId ?? "");
+				const ownsSession = conn.sessions.has(actorId) || conn.catalog.has(actorId);
+				const identity = message.identity ?? "global";
+				const wrongTarget = Boolean(message.toAgentId && message.toAgentId !== actorId);
+				if (identity !== conn.identity || !ownsSession || wrongTarget) {
+					logger.warn?.(
+						`[bridge] ack rejected: ${conn.processName || conn.pid || "socket"} does not own ${frame.messageId} as ${actorId || "<empty>"}`,
+					);
+					return;
+				}
 				try {
 					store.addAck({
 						messageId: frame.messageId,
 						state: frame.state,
-						actorId: frame.actorId ?? "",
+						actorId,
 						actorType: frame.actorType ?? "client",
 						detail: frame.detail ?? "",
 					});
