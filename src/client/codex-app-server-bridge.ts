@@ -69,6 +69,21 @@ const MAX_CLIENT_RECONNECTS = 5;
  * The Codex TUI connects directly to the app-server:
  *   codex --remote ws://127.0.0.1:<appServerPort>
  */
+/**
+ * The thread a TUI thread/start|resume|fork response puts the user in, or null.
+ * The Codex TUI (0.172+) also starts `ephemeral` helper threads through the
+ * same connection; the app-server closes them about a minute later. Adopting
+ * one moved delivery off the user's conversation and every later message was
+ * rejected with "thread not found".
+ */
+export function tuiConversationThreadId(result: unknown): string | null {
+  if (!result || typeof result !== "object") return null;
+  const r = result as { thread?: { id?: unknown; ephemeral?: unknown }; threadId?: unknown };
+  if (r.thread?.ephemeral === true) return null;
+  const id = r.thread?.id ?? r.threadId;
+  return typeof id === "string" && id ? id : null;
+}
+
 export class CodexAppServerBridge extends EventEmitter {
   private readonly identity: string;
   private readonly registryUrl: string;
@@ -334,13 +349,10 @@ export class CodexAppServerBridge extends EventEmitter {
     upstream.on("message", (raw) => {
       const text = raw.toString();
       try {
-        const message = JSON.parse(text) as {
-          id?: number;
-          result?: { thread?: { id?: string }; threadId?: string };
-        };
+        const message = JSON.parse(text) as { id?: number; result?: unknown };
         if (message.id !== undefined && pending.has(message.id)) {
-          const threadId = message.result?.thread?.id ?? message.result?.threadId;
           pending.delete(message.id);
+          const threadId = tuiConversationThreadId(message.result);
           if (threadId) this.adoptTuiThread(threadId);
         }
       } catch {
