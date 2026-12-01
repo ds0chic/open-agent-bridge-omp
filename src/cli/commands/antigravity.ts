@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,7 @@ function parseHookPayload(raw: string): HookPayload {
 
 /** The agy process running this hook. agy runs hooks through `sh -c`, so skip shells. */
 function agyPidOfHook(): number | undefined {
+  if (process.platform === "win32") return agyPidOfHookWin32();
   let pid = process.ppid;
   for (let i = 0; i < 4 && pid > 1; i++) {
     const [ppid, comm = ""] = execFileSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], { encoding: "utf8" })
@@ -54,6 +55,62 @@ function agyPidOfHook(): number | undefined {
     pid = Number(ppid);
   }
   return undefined;
+}
+
+/**
+ * Windows has no `ps`: read the process table once and walk up past the
+ * shells (cmd for the npm shim, PowerShell for the agent's terminal) to the
+ * Antigravity process that also spawned the MCP adapter.
+ */
+function agyPidOfHookWin32(): number | undefined {
+  const table = new Map<number, { ppid: number; name: string }>();
+  const out = execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name)" }'],
+    { encoding: "utf8" },
+  );
+  for (const line of out.split(/\r?\n/)) {
+    const [pid, ppid, ...name] = line.trim().split(" ");
+    if (pid) table.set(Number(pid), { ppid: Number(ppid), name: name.join(" ") });
+  }
+  let pid = process.ppid;
+  for (let i = 0; i < 6; i++) {
+    const proc = table.get(pid);
+    if (!proc) return undefined;
+    if (!/^(cmd|powershell|pwsh|bash|sh)\.exe$/i.test(proc.name)) return pid;
+    pid = proc.ppid;
+  }
+  return undefined;
+}
+
+/**
+ * Antigravity 2.0 desktop has no `agy` CLI. Its plugin store is
+ * ~/.gemini/config/plugins/<plugin.json name> plus an enabled entry in
+ * ~/.gemini/config/config.json. MCP servers are spawned without a shell, so the
+ * installed copy runs `node <this CLI>` instead of the npm .cmd shim.
+ */
+function installIntoDesktop(pluginDir: string): string {
+  const geminiConfig = join(homedir(), ".gemini", "config");
+  const name = (JSON.parse(readFileSync(join(pluginDir, "plugin.json"), "utf8")) as { name: string }).name;
+  const target = join(geminiConfig, "plugins", name);
+  const cli = resolve(__dirname, "../index.js");
+  rmSync(target, { recursive: true, force: true });
+  cpSync(pluginDir, target, { recursive: true });
+  writeFileSync(
+    join(target, "mcp_config.json"),
+    JSON.stringify({ mcpServers: { "open-agent-bridge": { command: "node", args: [cli, "mcp", "start"] } } }, null, 2) + "\n",
+  );
+  const hook = (sub: string) => [{ type: "command", command: `node "${cli}" antigravity ${sub}`, timeout: 10 }];
+  writeFileSync(
+    join(target, "hooks.json"),
+    JSON.stringify({ "open-agent-bridge": { SessionStart: hook("hook-session-start"), Stop: hook("hook-stop") } }, null, 2) + "\n",
+  );
+  const configPath = join(geminiConfig, "config.json");
+  const config = JSON.parse(readFileSync(configPath, "utf8")) as { plugins?: Record<string, { enabled?: boolean }> };
+  config.plugins ??= {};
+  config.plugins[name] = { ...config.plugins[name], enabled: true };
+  writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n");
+  return target;
 }
 
 /**
@@ -68,7 +125,12 @@ function recordAgyConversation(payload: HookPayload): boolean {
     const target = lsTargetFromEnv() ?? (agyPid ? readAgyConversation(agyPid) : undefined);
     const cascadeId = payload.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID;
     if (target?.csrf && cascadeId && agyPid) {
-      writeAgyConversation(agyPid, { url: target.url, csrf: target.csrf, cascadeId });
+      writeAgyConversation(agyPid, {
+        url: target.url,
+        csrf: target.csrf,
+        cascadeId,
+        projectPath: payload.workspacePaths?.[0] ?? readAgyConversation(agyPid)?.projectPath ?? process.cwd(),
+      });
       return true;
     }
     // agy logs hook stderr: say which piece is missing (names only, never values).
@@ -113,11 +175,17 @@ export function registerAntigravityCommand(program: Command): void {
   antigravity
     .command("install-plugin")
     .description("Install the open-agent-bridge plugin into agy: MCP server, hooks for live delivery, and the skill")
-    .action(() => {
+    .option("--desktop", "Antigravity 2.0 desktop app (no agy CLI): write the plugin into ~/.gemini/config directly")
+    .action((opts: { desktop?: boolean }) => {
       const pluginDir = resolve(__dirname, "../../../plugins/open-agent-bridge");
       if (!existsSync(join(pluginDir, "plugin.json"))) {
         console.error(chalk.red("✗") + ` plugin not found at ${pluginDir}`);
         process.exit(1);
+      }
+      if (opts.desktop) {
+        const target = installIntoDesktop(pluginDir);
+        console.log(chalk.green("✓") + ` open-agent-bridge plugin installed at ${target} — restart Antigravity to load it.`);
+        return;
       }
       try {
         execFileSync("agy", ["plugin", "install", pluginDir], { stdio: "inherit" });

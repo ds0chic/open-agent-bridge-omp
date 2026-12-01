@@ -6,6 +6,8 @@
 
 当前产品支持 Codex、Claude Code、OMP，主要在 Herdr 原生终端中使用。每个终端运行一个客户端；共享同一 registry 和 `identity`。Herdr terminal/pane ID 只用于窗口、进程和读屏管理，不能当消息地址。禁止按目录、PID、创建时间或显示名称猜会话。
 
+另支持 Antigravity 桌面版（无 `agy` CLI）：`oab antigravity install-plugin --desktop` 把插件装到 `~/.gemini/config/plugins/oab` 并启用，MCP 以 `node <dist/cli/index.js> mcp start` 启动；完全重启 Antigravity 后，每个对话由 agent 运行一次 `open-agent-bridge antigravity attach`，按 language server 进程记录 cascadeId，桥上即以该 ID 精确寻址，来信经 language server 开新一轮。换对话或重启 Antigravity 后须重新 attach；未 attach 的对话不可寻址。已知限制：桥上该行项目目录显示为插件目录。
+
 本机 checkout 已编译；CLI 为 `node C:/Users/Colby/work/open-agent-bridge-omp/dist/cli/index.js`，命令别名为 `oab`。在目标项目目录中启动：
 
 ```powershell

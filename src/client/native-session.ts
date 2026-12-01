@@ -32,11 +32,11 @@ import {
   type ProcessIdentityProbe,
 } from "./process-identity.js";
 
-export type NativeSessionClient = "claude" | "codex" | "omp";
+export type NativeSessionClient = "claude" | "codex" | "omp" | "antigravity";
 
 /** Clients where delivery is addressed by native session id. Their sessions are
  *  never resolved by project directory, bridge heuristics, or creation time. */
-export const EXACT_SESSION_CLIENTS: ReadonlySet<string> = new Set(["claude", "codex", "omp"]);
+export const EXACT_SESSION_CLIENTS: ReadonlySet<string> = new Set(["claude", "codex", "omp", "antigravity"]);
 
 /** Public, non-secret transport description. Persisted in the registry entry so
  *  a sender can see *how* a session is reachable without exposing its token. */
@@ -109,6 +109,12 @@ export function ompSessionBindingPath(hostPid: number, env: NodeJS.ProcessEnv = 
 
 /** Claude Code's config root. `CLAUDE_CONFIG_DIR` redirects both the config and
  *  the `sessions/` directory, so a disposable config never mixes records. */
+/** Antigravity's live conversation, written by `oab antigravity attach` / its
+ *  hooks and keyed by the Antigravity process that also spawned this adapter. */
+export function agyConversationPath(agyPid: number, env: NodeJS.ProcessEnv = process.env): string {
+  return join(sessionRuntimeDir(env), `agy-${agyPid}.json`);
+}
+
 export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   return env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 }
@@ -373,6 +379,19 @@ export function resolveHostSessionBinding(
     return {
       binding: toBinding("omp", record, { kind: "socket" }),
       sourcePath: sidecarPath,
+      ...(record.projectPath ? { projectPath: record.projectPath } : {}),
+    };
+  }
+
+  if (client === "antigravity") {
+    // `attach` (run by Antigravity's agent) records the conversation it runs
+    // in; its cascade id is the native session id. Before attach there is none.
+    const sourcePath = agyConversationPath(hostPid, env);
+    if (!existsSync(sourcePath)) return null;
+    const record = JSON.parse(readFileSync(sourcePath, "utf8")) as { cascadeId: string; projectPath?: string };
+    return {
+      binding: { client: "antigravity", id: record.cascadeId },
+      sourcePath,
       ...(record.projectPath ? { projectPath: record.projectPath } : {}),
     };
   }

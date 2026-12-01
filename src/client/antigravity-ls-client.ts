@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { agyConversationPath } from "./native-session.js";
+
+export { agyConversationPath };
 
 const execFileAsync = promisify(execFile);
 
@@ -87,6 +90,8 @@ export function lsTargetFromEnv(env: NodeJS.ProcessEnv = process.env): LsTarget 
 /** An agy session's live conversation and the language server that runs it. */
 export interface AgyConversation extends LsTarget {
   cascadeId: string;
+  /** The workspace the conversation runs in; the MCP server's own cwd is the plugin dir. */
+  projectPath?: string;
 }
 
 /**
@@ -94,9 +99,6 @@ export interface AgyConversation extends LsTarget {
  * both. A hook leaves them here, keyed by the agy pid, for the MCP adapter (agy's
  * direct child) to find. 0600 in a 0700 directory, like the host inbox sockets.
  */
-export function agyConversationPath(agyPid: number, env: NodeJS.ProcessEnv = process.env): string {
-  return join(env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `agy-${agyPid}.json`);
-}
 
 export function writeAgyConversation(agyPid: number, conversation: AgyConversation, env: NodeJS.ProcessEnv = process.env): void {
   const path = agyConversationPath(agyPid, env);

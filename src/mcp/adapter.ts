@@ -830,22 +830,6 @@ export class McpAgentBridge {
     const ownedBySiblingBridge =
       isPassiveInnerClientMirror || (!channelMessage.toAgentId && this.siblingBridgeAgentIds.size > 0);
 
-    // Antigravity: the plugin's hooks leave agy's language server and live
-    // conversation for this adapter (agy's child), and SendUserCascadeMessage
-    // with WHEN_IDLE starts a turn there — at once if idle, after the running
-    // one otherwise. Before the first hook there is nothing to use: the message
-    // stays pending and the Stop hook or the next sync delivers it.
-    const agyConversation =
-      this.clientProfile.id === "antigravity" && !ownedBySiblingBridge ? readAgyConversation(process.ppid) : undefined;
-    if (agyConversation) {
-      injectTurn(
-        (prompt) => sendUserCascadeMessage(agyConversation, agyConversation.cascadeId, prompt).catch(() => false),
-        "Message sent to the live agy conversation",
-        { notifyOnFailure: false },
-      );
-      return;
-    }
-
     // OpenCode and OMP can only start a turn from inside their own process
     // (plugin / extension). That component listens on an inbox socket named
     // after the agent's pid, and this adapter is the agent's child. Same frames
@@ -1120,6 +1104,19 @@ export class McpAgentBridge {
           kind: ok ? "accepted" : "pre_native",
           detail: ok ? "written to the live Claude Code session" : "Claude Code refused or closed its inbox socket",
         };
+      }
+      if (binding.client === "antigravity") {
+        // The record attach wrote names the language server and conversation.
+        // SendUserCascadeMessage with WHEN_IDLE starts a turn there — at once
+        // when idle, after the running turn otherwise.
+        const conversation = readAgyConversation(process.ppid);
+        if (!conversation || conversation.cascadeId !== binding.id) {
+          return { ok: false, kind: "pre_native", detail: `Antigravity conversation ${binding.id} is no longer attached to this process` };
+        }
+        return sendUserCascadeMessage(conversation, conversation.cascadeId, prompt).then(
+          () => ({ ok: true, kind: "accepted" as const, detail: "started a turn in the live Antigravity conversation" }),
+          (err: Error) => ({ ok: false, kind: "unknown" as const, detail: `Antigravity language server: ${err.message}` }),
+        );
       }
       if (binding.client === "omp") {
         const socketPath = parentHostInboxSocket(process.env, this.resolvedProjectPath);
