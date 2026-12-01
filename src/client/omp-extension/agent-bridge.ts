@@ -188,8 +188,13 @@ function hostInboxSocketPath(hostPid: number): string {
 }
 
 // Keep in sync with src/client/native-session.ts (this file is installed standalone).
-function sessionBindingPath(hostPid: number): string {
-  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `omp-session-${hostPid}.json`);
+export function sessionBindingPath(hostPid: number): string {
+  const dir = process.env.XDG_RUNTIME_DIR
+    ? join(process.env.XDG_RUNTIME_DIR, "open-agent-bridge")
+    : process.platform === "win32"
+      ? join(process.env.LOCALAPPDATA as string, "open-agent-bridge", "run")
+      : join(tmpdir(), "open-agent-bridge");
+  return join(dir, `omp-session-${hostPid}.json`);
 }
 
 let currentSessionId: string | null = null;

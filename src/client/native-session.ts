@@ -93,8 +93,13 @@ export interface ClaudeNativeSessionRecord {
   messagingSocketPath?: string;
 }
 
+/** Where session sidecars live. On Windows not under %TEMP%: temp cleanup
+ *  (Storage Sense, disk cleanup) deleted every live OMP sidecar on 2026-12-01
+ *  and each adapter read that as "session unbound" and deregistered. */
 export function sessionRuntimeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return join(env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge");
+  if (env.XDG_RUNTIME_DIR) return join(env.XDG_RUNTIME_DIR, "open-agent-bridge");
+  if (process.platform === "win32") return join(env.LOCALAPPDATA as string, "open-agent-bridge", "run");
+  return join(tmpdir(), "open-agent-bridge");
 }
 
 /** Sidecar written by the OMP extension for its own host process. */
