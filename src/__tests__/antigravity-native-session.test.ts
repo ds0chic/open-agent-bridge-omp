@@ -1,8 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { writeAgyConversation } from "../client/antigravity-ls-client.js";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cascadeWorkspacePath, writeAgyConversation } from "../client/antigravity-ls-client.js";
 import { EXACT_SESSION_CLIENTS, resolveHostSessionBinding } from "../client/native-session.js";
 
 // Antigravity used to register as "unbound — not addressable": only Claude,
@@ -35,5 +36,27 @@ describe("Antigravity native session", () => {
     expect(resolved?.binding).toEqual({ client: "antigravity", id: "de17b080" });
     expect(resolved?.projectPath).toBe("C:\work\demo");
     expect(resolveHostSessionBinding("antigravity", { env, hostPid: 9999 })).toBeNull();
+  });
+});
+
+describe("cascadeWorkspacePath", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const stubLs = (responses: Record<string, unknown>) =>
+    vi.stubGlobal("fetch", async (url: string) => {
+      const method = url.split("/").pop() as string;
+      return new Response(JSON.stringify(responses[method]), { status: 200 });
+    });
+  const target = { url: "http://127.0.0.1:1", csrf: "t" };
+  const home = process.platform === "win32" ? "C:\\Users\\u" : "/home/u";
+  const ws = process.platform === "win32" ? "C:\\work\\proj" : "/work/proj";
+
+  it("returns the conversation's workspace folder", async () => {
+    stubLs({ GetAllCascadeTrajectories: { trajectorySummaries: { c1: { workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(ws).href }] } } } });
+    expect(await cascadeWorkspacePath(target, "c1")).toBe(ws);
+  });
+
+  it("falls back to the LS home directory for an Outside-of-Project conversation", async () => {
+    stubLs({ GetAllCascadeTrajectories: { trajectorySummaries: { c1: {} } }, GetWorkspaceInfos: { homeDirPath: home } });
+    expect(await cascadeWorkspacePath(target, "c1")).toBe(home);
   });
 });

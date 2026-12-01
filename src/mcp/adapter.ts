@@ -950,6 +950,10 @@ export class McpAgentBridge {
     try {
       this.nativeSession = next?.binding ?? null;
       this.sessionSourcePath = next?.sourcePath ?? null;
+      if (next?.projectPath) {
+        this.resolvedProjectPath = next.projectPath;
+        this.detectedProjectName = basename(next.projectPath);
+      }
       if (previousId) {
         this.retiredAgentIds.add(previousId);
         if (this.retiredAgentIds.size > 100) {

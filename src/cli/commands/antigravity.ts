@@ -12,7 +12,7 @@ import {
 } from "../../client/antigravity-hooks.js";
 import { collectPendingForClient } from "../../client/antigravity-pending.js";
 import { AntigravityLsBridgeService } from "../../client/antigravity-ls-bridge-service.js";
-import { lsTargetFromEnv, readAgyConversation, writeAgyConversation } from "../../client/antigravity-ls-client.js";
+import { cascadeWorkspacePath, lsTargetFromEnv, readAgyConversation, writeAgyConversation } from "../../client/antigravity-ls-client.js";
 import { RegistryClient } from "../../client/registry-client.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -119,7 +119,7 @@ function installIntoDesktop(pluginDir: string): string {
  * hooks only see the conversation, so they refresh the one `attach` recorded —
  * that follows /new and resumes. Returns whether live delivery is on.
  */
-function recordAgyConversation(payload: HookPayload): boolean {
+function recordAgyConversation(payload: HookPayload, projectPath?: string): boolean {
   try {
     const agyPid = agyPidOfHook();
     const target = lsTargetFromEnv() ?? (agyPid ? readAgyConversation(agyPid) : undefined);
@@ -129,7 +129,7 @@ function recordAgyConversation(payload: HookPayload): boolean {
         url: target.url,
         csrf: target.csrf,
         cascadeId,
-        projectPath: payload.workspacePaths?.[0] ?? readAgyConversation(agyPid)?.projectPath ?? process.cwd(),
+        projectPath: projectPath ?? payload.workspacePaths?.[0] ?? readAgyConversation(agyPid)?.projectPath,
       });
       return true;
     }
@@ -204,8 +204,12 @@ export function registerAntigravityCommand(program: Command): void {
   antigravity
     .command("attach")
     .description("Run from inside agy (by its agent): let open-agent-bridge start turns in this conversation")
-    .action(() => {
-      if (recordAgyConversation({})) console.log("open-agent-bridge: live delivery on for this agy session.");
+    .action(async () => {
+      // The agent's shell runs in the LS directory, not the workspace: ask the LS.
+      const target = lsTargetFromEnv();
+      const cascadeId = process.env.ANTIGRAVITY_CONVERSATION_ID;
+      const projectPath = target && cascadeId ? await cascadeWorkspacePath(target, cascadeId) : undefined;
+      if (recordAgyConversation({}, projectPath)) console.log("open-agent-bridge: live delivery on for this agy session.");
       else process.exitCode = 1;
     });
 

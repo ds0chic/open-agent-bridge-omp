@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agyConversationPath } from "./native-session.js";
 
@@ -183,6 +184,16 @@ export async function getActiveCascadeId(
 ): Promise<string | undefined> {
   const resp = (await rpc(target, "GetAllCascadeTrajectories", {})) as CascadeTrajectoriesResponse;
   return pickActiveCascadeId(resp, projectPath);
+}
+
+/** The folder a conversation works in: its first workspace, or — for an
+ *  "Outside of Project" conversation, which has none — the LS home directory. */
+export async function cascadeWorkspacePath(target: LsTarget, cascadeId: string): Promise<string> {
+  const resp = (await rpc(target, "GetAllCascadeTrajectories", {})) as CascadeTrajectoriesResponse;
+  const uri = resp.trajectorySummaries?.[cascadeId]?.workspaces?.[0]?.workspaceFolderAbsoluteUri;
+  if (uri) return fileURLToPath(uri);
+  const info = (await rpc(target, "GetWorkspaceInfos", {})) as { homeDirPath: string };
+  return resolve(info.homeDirPath);
 }
 
 interface TrajectoryResponse {
