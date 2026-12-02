@@ -32,11 +32,11 @@ import {
   type ProcessIdentityProbe,
 } from "./process-identity.js";
 
-export type NativeSessionClient = "claude" | "codex" | "omp" | "antigravity";
+export type NativeSessionClient = "claude" | "codex" | "omp" | "antigravity" | "grok";
 
 /** Clients where delivery is addressed by native session id. Their sessions are
  *  never resolved by project directory, bridge heuristics, or creation time. */
-export const EXACT_SESSION_CLIENTS: ReadonlySet<string> = new Set(["claude", "codex", "omp", "antigravity"]);
+export const EXACT_SESSION_CLIENTS: ReadonlySet<string> = new Set(["claude", "codex", "omp", "antigravity", "grok"]);
 
 /** Public, non-secret transport description. Persisted in the registry entry so
  *  a sender can see *how* a session is reachable without exposing its token. */
@@ -394,6 +394,14 @@ export function resolveHostSessionBinding(
       sourcePath,
       ...(record.projectPath ? { projectPath: record.projectPath } : {}),
     };
+  }
+
+  if (client === "grok") {
+    // Grok Build starts each stdio MCP server per session and passes its id;
+    // the server is reaped with the session, so the id never changes under it.
+    const id = env.GROK_SESSION_ID;
+    if (!id) return null;
+    return { binding: { client: "grok", id }, sourcePath: null };
   }
 
   if (client === "codex") {

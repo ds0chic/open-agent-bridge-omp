@@ -6,6 +6,8 @@
 
 当前产品支持 Codex、Claude Code、OMP，主要在 Herdr 原生终端中使用。每个终端运行一个客户端；共享同一 registry 和 `identity`。Herdr terminal/pane ID 只用于窗口、进程和读屏管理，不能当消息地址。禁止按目录、PID、创建时间或显示名称猜会话。
 
+另支持 Grok Build（`grok` ≥ 1.0.98）：`grok mcp add open-agent-bridge -- node <dist/cli/index.js> mcp start`，并在 `~/.grok/config.toml` 设 `[cli] use_leader = true` 后重启 grok。会话以 `GROK_SESSION_ID` 精确寻址；来信经 leader 以 `session/prompt` 进入该会话（忙时排在当前轮之后）。未开 leader 时投递明确失败。本机 Grok 用 opencode-go 的 deepseek-v4.1-flash，key 由 `~/.grok/opencode-go-key.ps1` 从 `~/.omp/agent/.env` 读取。
+
 另支持 Antigravity 桌面版（无 `agy` CLI）：`oab antigravity install-plugin --desktop` 把插件装到 `~/.gemini/config/plugins/oab` 并启用，MCP 以 `node <dist/cli/index.js> mcp start` 启动；完全重启 Antigravity 后，每个对话由 agent 运行一次 `open-agent-bridge antigravity attach`，按 language server 进程记录 cascadeId，桥上即以该 ID 精确寻址，来信经 language server 开新一轮。换对话或重启 Antigravity 后须重新 attach；未 attach 的对话不可寻址。attach 向 language server 查询对话的工作区作为项目目录；“Outside of Project” 对话没有工作区，记为用户主目录。
 
 本机 checkout 已编译；CLI 为 `node C:/Users/Colby/work/open-agent-bridge-omp/dist/cli/index.js`，命令别名为 `oab`。在目标项目目录中启动：

@@ -56,6 +56,7 @@ import {
   sameNativeSession,
 } from "../client/native-session.js";
 import { readAgyConversation, sendUserCascadeMessage } from "../client/antigravity-ls-client.js";
+import { deliverViaGrokLeader, isGrokLeader } from "../client/grok-leader-client.js";
 
 /** Clients whose in-process component (plugin / extension) opens a host inbox socket. */
 const HOST_INBOX_CLIENTS = new Set(["opencode", "omp"]);
@@ -159,6 +160,7 @@ export type PeerType =
   | "opencode-code"
   | "opencode-bridge"
   | "omp-code"
+  | "grok-code"
   | "dashboard-ui"
   | "unknown";
 
@@ -183,6 +185,8 @@ export function getPeerType(entry: RegistryEntry): PeerType {
   if (clientName.includes("antigravity") || clientName === "agy") return "antigravity-inner";
   // OMP's MCP client identifies itself as `omp-coding-agent`.
   if (clientName === "omp" || clientName.startsWith("omp-") || clientName.includes("oh-my-pi")) return "omp-code";
+  // Grok Build's MCP client identifies itself as `grok-shell-<server name>`.
+  if (clientName === "grok" || clientName.startsWith("grok-shell-")) return "grok-code";
   return "unknown";
 }
 
@@ -204,6 +208,8 @@ export function getPeerTypeLabel(entry: RegistryEntry): string {
       return "Antigravity inner";
     case "omp-code":
       return "OMP";
+    case "grok-code":
+      return "Grok Build";
     case "dashboard-ui":
       return "Dashboard UI";
     default:
@@ -1133,6 +1139,18 @@ export class McpAgentBridge {
           timeoutMs: 5_000,
         });
       }
+      if (binding.client === "grok") {
+        // Only a leader-hosted session takes prompts from a second client; the
+        // leader is the parent of this MCP server.
+        if (!isGrokLeader(process.ppid)) {
+          return {
+            ok: false,
+            kind: "pre_native",
+            detail: `Grok session ${binding.id} is not hosted by a Grok leader; set [cli] use_leader = true in ~/.grok/config.toml and restart grok`,
+          };
+        }
+        return deliverViaGrokLeader(prompt, { sessionId: binding.id });
+      }
       // Codex: exact thread id over the explicit app-server WS endpoint.
       if (binding.transport?.kind !== "ws" || !binding.transport.endpoint) {
         return {
@@ -1720,7 +1738,7 @@ export class McpAgentBridge {
         this.detectedProjectName = realProjectName;
 
 
-        // Exact native-session binding. Claude/Codex/OMP are addressed by the
+        // Exact native-session binding. Claude/Codex/OMP/Grok are addressed by the
         // host-assigned id, never by directory. No id → register unaddressable
         // (fail closed) rather than fall back to a same-directory peer.
         const exactSessionClient = EXACT_SESSION_CLIENTS.has(this.clientProfile.id);
@@ -2530,6 +2548,7 @@ export class McpAgentBridge {
           "\n  • Codex        → through the app-server daemon into the live TUI (codex ≥ 0.162), or by the `oab codex start` bridge into its own thread." +
           "\n  • OpenCode     → the plugin queues it in the session in use (OpenCode 2 opens it from the home screen)." +
           "\\n  • OMP          → the extension starts a follow-up turn." +
+          "\\n  • Grok Build   → through the Grok leader (`[cli] use_leader = true`): queued in the live session, after the running turn." +
           "\\n  • Antigravity  → through agy's language server once the session ran `open-agent-bridge antigravity attach` (the plugin asks for it); before that, the Stop hook delivers it at the end of the next turn." +
           "\\n  Claude/Codex/OMP are addressed by their EXACT native session id. A stale, cleared or offline session is rejected explicitly; the message is never queued for replay or redirected to a same-directory peer." +
           "\\n  A delivery that fails on OpenCode/Antigravity stays pending and is retried." +
@@ -2545,7 +2564,7 @@ export class McpAgentBridge {
           clientId: z.string().optional().describe("Exact agentId of the target client session (from list_agents). Most reliable — use this whenever possible."),
           sessionId: z.string().optional().describe("Native session id of the target (Claude session uuid, Codex thread id, OMP session id). Exact; never resolved by directory."),
           project: z.string().optional().describe("Project name or path substring. Disabled for Claude/Codex/OMP sessions — those require clientId or sessionId."),
-          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', 'omp', or 'antigravity'. Ignored when clientId is set."),
+          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', 'omp', 'grok', or 'antigravity'. Ignored when clientId is set."),
           message: z.string().describe("Message text to send to the target session"),
           conversationId: z.string().optional().describe("Thread to continue. Leave blank to use the thread this pair of agents already shares (it is created on first use)."),
           replyTo: z.string().optional().describe("messageId to thread this message as a reply to (optional, for in-thread continuations)"),
@@ -3029,7 +3048,8 @@ export class McpAgentBridge {
         this.clientProfile.id === "claude" ||
         this.clientProfile.id === "opencode" ||
         (HOST_INBOX_CLIENTS.has(this.clientProfile.id) && parentHostInboxSocket(process.env, this.resolvedProjectPath) !== null) ||
-        (this.clientProfile.id === "antigravity" && readAgyConversation(process.ppid) !== undefined);
+        (this.clientProfile.id === "antigravity" && readAgyConversation(process.ppid) !== undefined) ||
+        (this.clientProfile.id === "grok" && isGrokLeader(process.ppid));
 
       // Phase 1 – always wait briefly for any delivery confirmation
       const deliveryAck = await this.conversationService.waitForAcknowledgement(

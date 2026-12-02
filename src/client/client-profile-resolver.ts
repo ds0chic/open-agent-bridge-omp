@@ -2,6 +2,7 @@ import type { AgentMessage, ChannelMessage } from "../types/messages.js";
 import { AntigravityClientProfile } from "./profiles/antigravity-client-profile.js";
 import { ClaudeClientProfile } from "./profiles/claude-client-profile.js";
 import { CodexClientProfile } from "./profiles/codex-client-profile.js";
+import { GrokClientProfile } from "./profiles/grok-client-profile.js";
 import { OpenCodeClientProfile } from "./profiles/opencode-client-profile.js";
 import { OmpClientProfile } from "./profiles/omp-client-profile.js";
 
@@ -60,6 +61,7 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
   private readonly antigravityProfile = new AntigravityClientProfile();
   private readonly opencodeProfile = new OpenCodeClientProfile();
   private readonly ompProfile = new OmpClientProfile();
+  private readonly grokProfile = new GrokClientProfile();
 
   resolve(input: ResolveClientProfileInput): ClientBehaviorProfile {
     const normalized = input.clientName.toLowerCase();
@@ -90,12 +92,17 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
       return this.ompProfile;
     }
 
+    // Grok Build's MCP client identifies itself as "grok-shell-<server name>".
+    if (normalized === "grok" || normalized.startsWith("grok-shell-")) {
+      return this.grokProfile;
+    }
+
     // Fail closed: an unrecognized client must not silently inherit Codex's
     // exact-session/push semantics. Callers that classify foreign registry
     // peers handle this error explicitly.
     throw new Error(
       `Unsupported MCP client "${input.clientName}". ` +
-        "Supported: claude-code/claude, codex/codex-cli, opencode, antigravity/agy, omp.",
+        "Supported: claude-code/claude, codex/codex-cli, opencode, antigravity/agy, omp, grok.",
     );
   }
 }

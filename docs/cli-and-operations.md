@@ -470,13 +470,25 @@ El instalador copia la extensión a `.omp/extensions/` y el comando MCP a `.omp/
 
 La extensión lee `sessionManager.getCwd()` una vez al iniciar o reiniciar la sesión y publica ese proyecto con su binding nativo. No hay polling del directorio; un cambio de ubicación mientras OMP sigue abierto se aplica al reiniciar la sesión. El adaptador resuelve el proyecto publicado al inicializarse, aunque los MCP roots conserven el directorio de arranque, y reutiliza el registro al reconectar el registry. El directorio es metadata de presentación: reanudar la misma sesión nativa desde otro directorio conserva su dirección. Los eventos de ciclo de vida siguen publicando los cambios de id nativo y la entrega valida el id exacto de sesión.
 
+### Terminal de Grok Build
+
+```powershell
+grok mcp add open-agent-bridge -- node <repo>/dist/cli/index.js mcp start   # una vez
+# ~/.grok/config.toml
+# [cli]
+# use_leader = true
+grok
+```
+
+Grok lanza un MCP por sesión con `GROK_SESSION_ID`; ese id es la dirección exacta y `/new` o fork dan uno nuevo. La entrega necesita el modo leader: un único proceso `grok agent leader` hospeda las sesiones de todos los frontends (TUI, IDE, escritorio) y es el padre de sus MCP. El adapter verifica que su padre sea el pid de `~/.grok/leader*.lock` y manda el mensaje como `session/prompt` por `grok agent --leader stdio`; queda aceptado cuando `_x.ai/queue/changed` lo muestra en cola o en curso. Sin leader la sesión no tiene canal de entrada y la entrega falla visible (`pre_native`). Cambiar `use_leader` requiere reiniciar `grok`.
+
 ### Nombre y remarks
 
 Dentro de cada sesión, `session_info` muestra el binding exacto y acepta `name`/`remarks` opcionales. Se persisten en `registry.sqlite` por `(client, identity, session id)`: reanudar la misma sesión restaura nombre y remarks; fork, sesión nueva o `/clear` obtienen un id nuevo y no heredan metadata. Los tokens y rutas de socket de transporte nunca se guardan como metadata pública.
 
 ### Direccionamiento
 
-Desde otra sesión, `message_client_session(sessionId="<id nativo>")` (o `clientId=<agentId exacto>`) es el camino correcto. `project=` está deshabilitado para Claude/Codex/OMP: un mismo directorio puede tener varias sesiones y el hub no elige un peer. Un target offline, desenlazado o cambiado devuelve error visible (`409` en HTTP / `isError` en MCP), no se guarda para replay y no se redirige. Para inspeccionar el estado de una entrega usá `message_status(messageId=...)` (o `GET /channel/messages/:conversationId/:messageId/status` desde un panel) y, si corresponde, `resend_message`.
+Desde otra sesión, `message_client_session(sessionId="<id nativo>")` (o `clientId=<agentId exacto>`) es el camino correcto. `project=` está deshabilitado para Claude/Codex/OMP/Grok: un mismo directorio puede tener varias sesiones y el hub no elige un peer. Un target offline, desenlazado o cambiado devuelve error visible (`409` en HTTP / `isError` en MCP), no se guarda para replay y no se redirige. Para inspeccionar el estado de una entrega usá `message_status(messageId=...)` (o `GET /channel/messages/:conversationId/:messageId/status` desde un panel) y, si corresponde, `resend_message`.
 
 ## Contrato HTTP/WS existente para un panel futuro
 
