@@ -1,0 +1,306 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 880 1040" role="img">
+  <title>火烈鸟骑单轮车</title>
+  <desc>一只珊瑚粉火烈鸟侧身骑在单轮车上，黑喙黄环、弯曲长颈、展开的翅膀与分趾脚掌踩在踏板上。背景是暖色黄昏广场，地面有砖纹与车轮投影。</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F4B08A"/>
+      <stop offset="0.42" stop-color="#F6C9A0"/>
+      <stop offset="1" stop-color="#F7E3C4"/>
+    </linearGradient>
+    <linearGradient id="neck" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#E25A62"/>
+      <stop offset="0.38" stop-color="#F28B86"/>
+      <stop offset="0.72" stop-color="#F7C3B2"/>
+      <stop offset="1" stop-color="#C94A58"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F6B3A6"/>
+      <stop offset="0.35" stop-color="#EF7E86"/>
+      <stop offset="0.78" stop-color="#D24E62"/>
+      <stop offset="1" stop-color="#A8334C"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F8D0C4"/>
+      <stop offset="0.45" stop-color="#E98A90"/>
+      <stop offset="1" stop-color="#B8455C"/>
+    </linearGradient>
+    <linearGradient id="tire" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4A403C"/>
+      <stop offset="0.5" stop-color="#1C1614"/>
+      <stop offset="1" stop-color="#3A312E"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F4E7C8"/>
+      <stop offset="0.35" stop-color="#C9A15A"/>
+      <stop offset="0.7" stop-color="#8C6230"/>
+      <stop offset="1" stop-color="#E8D2A0"/>
+    </linearGradient>
+    <linearGradient id="seat" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8B3A2A"/>
+      <stop offset="0.5" stop-color="#5C2418"/>
+      <stop offset="1" stop-color="#3A140E"/>
+    </linearGradient>
+    <clipPath id="wheelClip">
+      <circle cx="430" cy="760" r="118"/>
+    </clipPath>
+  </defs>
+
+  <rect width="880" height="1040" fill="url(#sky)"/>
+
+  <!-- distant colonnade -->
+  <g fill="#E8C4A4" opacity="0.55">
+    <rect x="40" y="520" width="18" height="150"/>
+    <rect x="90" y="500" width="18" height="170"/>
+    <rect x="140" y="530" width="16" height="140"/>
+    <rect x="700" y="490" width="18" height="180"/>
+    <rect x="760" y="520" width="16" height="150"/>
+    <rect x="820" y="505" width="18" height="165"/>
+    <rect x="30" y="500" width="180" height="10"/>
+    <rect x="680" y="478" width="180" height="10"/>
+  </g>
+  <ellipse cx="220" cy="430" rx="90" ry="28" fill="#F3D2B4" opacity="0.45"/>
+  <ellipse cx="640" cy="400" rx="120" ry="34" fill="#F6D8BC" opacity="0.4"/>
+
+  <!-- plaza -->
+  <path d="M0 690 C180 650 320 720 460 700 C620 676 740 730 880 700 L880 1040 L0 1040 Z" fill="#C98962"/>
+  <path d="M0 760 C200 730 340 800 500 770 C680 736 760 810 880 780 L880 1040 L0 1040 Z" fill="#B87350"/>
+  <g stroke="#A86545" stroke-width="1" fill="none" opacity="0.55">
+    <path d="M0 820 L880 790"/>
+    <path d="M0 870 L880 840"/>
+    <path d="M0 920 L880 890"/>
+    <path d="M0 970 L880 940"/>
+    <path d="M80 760 L40 1040"/>
+    <path d="M200 750 L190 1040"/>
+    <path d="M340 745 L360 1040"/>
+    <path d="M500 740 L540 1040"/>
+    <path d="M660 748 L720 1040"/>
+    <path d="M800 755 L860 1040"/>
+  </g>
+
+  <!-- cast shadow -->
+  <ellipse cx="430" cy="900" rx="168" ry="22" fill="#7A4634" opacity="0.35"/>
+
+  <!-- wheel -->
+  <g>
+    <circle cx="430" cy="760" r="132" fill="url(#tire)"/>
+    <circle cx="430" cy="760" r="118" fill="#2A211C"/>
+    <circle cx="430" cy="760" r="108" fill="none" stroke="url(#rim)" stroke-width="10"/>
+    <circle cx="430" cy="760" r="96" fill="none" stroke="#6E4A28" stroke-width="2"/>
+    <g clip-path="url(#wheelClip)" stroke="#E6D2A4" stroke-width="2.2" fill="none">
+      <path d="M430 652 L430 868"/>
+      <path d="M322 760 L538 760"/>
+      <path d="M354 684 L506 836"/>
+      <path d="M506 684 L354 836"/>
+      <path d="M338 724 L522 796"/>
+      <path d="M338 796 L522 724"/>
+      <path d="M360 800 Q430 740 500 800" stroke="#C9A15A" stroke-width="1.2" opacity="0.7"/>
+    </g>
+    <circle cx="430" cy="760" r="16" fill="url(#rim)"/>
+    <circle cx="430" cy="760" r="6" fill="#3A2414"/>
+    <path d="M360 690 Q410 710 430 668" fill="none" stroke="#F8F1DE" stroke-width="3" opacity="0.45" stroke-linecap="round"/>
+    <!-- tire tread nicks -->
+    <g stroke="#120E0C" stroke-width="2" fill="none" opacity="0.5">
+      <path d="M430 628 Q438 640 430 648"/>
+      <path d="M520 680 Q508 692 500 700"/>
+      <path d="M548 760 Q534 768 524 776"/>
+      <path d="M500 840 Q512 828 520 816"/>
+      <path d="M360 840 Q348 828 340 816"/>
+      <path d="M312 760 Q326 752 336 744"/>
+      <path d="M340 680 Q352 692 360 700"/>
+    </g>
+  </g>
+
+  <!-- fork and frame, behind bird -->
+  <g stroke-linecap="round">
+    <path d="M392 640 L392 748" stroke="#8C6230" stroke-width="8"/>
+    <path d="M468 640 L468 748" stroke="#C9A15A" stroke-width="8"/>
+    <path d="M392 640 Q430 610 468 640" fill="none" stroke="#E8D2A0" stroke-width="7"/>
+    <path d="M430 618 L430 560" stroke="#A87438" stroke-width="9"/>
+    <path d="M430 575 L500 590" stroke="#8C6230" stroke-width="6"/>
+    <!-- pedals crank -->
+    <path d="M392 760 L350 800" stroke="#C9A15A" stroke-width="6"/>
+    <path d="M468 760 L510 720" stroke="#8C6230" stroke-width="6"/>
+    <rect x="332" y="794" width="36" height="10" rx="2" fill="#5C2418" transform="rotate(-28 350 799)"/>
+    <rect x="498" y="708" width="36" height="10" rx="2" fill="#3A140E" transform="rotate(28 516 713)"/>
+  </g>
+
+  <!-- seat -->
+  <ellipse cx="430" cy="548" rx="46" ry="16" fill="url(#seat)"/>
+  <ellipse cx="422" cy="544" rx="22" ry="6" fill="#A85A42" opacity="0.55"/>
+  <path d="M392 548 Q400 562 430 564 Q460 562 468 548" fill="none" stroke="#2A100C" stroke-width="1.2"/>
+  <g stroke="#6B3024" stroke-width="0.7" opacity="0.7">
+    <path d="M400 546 L458 550"/>
+    <path d="M398 552 L460 556"/>
+    <path d="M404 558 L456 560"/>
+  </g>
+
+  <!-- tail -->
+  <g>
+    <path d="M250 560 Q210 520 196 470 Q230 500 250 530 Z" fill="#C4475C"/>
+    <path d="M248 575 Q190 560 168 520 Q210 545 248 555 Z" fill="#A8334C"/>
+    <path d="M246 548 Q200 530 176 488 Q220 520 250 538 Z" fill="#E98A90"/>
+    <path d="M230 520 Q210 500 198 478" fill="none" stroke="#F8D0C4" stroke-width="1.2" opacity="0.7"/>
+    <path d="M220 545 Q198 530 180 512" fill="none" stroke="#F6B3A6" stroke-width="1"/>
+  </g>
+
+  <!-- far leg -->
+  <path d="M400 590 Q390 650 430 700 Q455 735 500 724" fill="none" stroke="#C45A62" stroke-width="7" stroke-linecap="round"/>
+  <path d="M486 718 Q500 712 522 718 Q530 724 516 730 Q498 728 490 722" fill="#E07A74"/>
+
+  <!-- body -->
+  <path d="M250 520
+           C230 470 280 400 380 395
+           C500 388 590 450 575 540
+           C562 620 470 660 360 650
+           C290 642 250 590 250 520 Z" fill="url(#body)"/>
+  <!-- belly highlight -->
+  <path d="M310 470 C360 430 470 450 510 520 C470 500 380 505 330 540 C300 510 300 485 310 470 Z" fill="#F8D2C8" opacity="0.55"/>
+  <!-- feather scallops -->
+  <g fill="none" stroke="#A8334C" stroke-width="1.1" opacity="0.55">
+    <path d="M300 470 Q340 490 300 510"/>
+    <path d="M320 490 Q370 512 325 535"/>
+    <path d="M345 505 Q400 528 350 555"/>
+    <path d="M370 515 Q430 540 380 568"/>
+    <path d="M400 520 Q460 548 415 578"/>
+    <path d="M430 525 Q490 552 450 582"/>
+    <path d="M455 528 Q510 550 480 575"/>
+  </g>
+  <g fill="none" stroke="#F8D0C4" stroke-width="0.8" opacity="0.45">
+    <path d="M308 478 Q338 492 312 504"/>
+    <path d="M360 512 Q410 528 368 548"/>
+    <path d="M420 524 Q460 540 430 558"/>
+  </g>
+
+  <!-- wing, lifted for balance -->
+  <g>
+    <path d="M360 470
+             C340 390 390 300 500 285
+             C560 278 610 320 600 380
+             C590 430 540 470 480 490
+             C430 500 380 500 360 470 Z" fill="url(#wing)"/>
+    <path d="M390 360 C450 330 540 340 585 390 C540 370 460 385 410 430 C390 400 385 375 390 360 Z" fill="#FBE4DA" opacity="0.5"/>
+    <!-- covert rows -->
+    <g fill="#F4C7BC" stroke="#B8455C" stroke-width="0.6">
+      <path d="M400 340 Q430 325 455 345 Q425 350 400 340 Z"/>
+      <path d="M445 338 Q480 320 508 348 Q470 352 445 338 Z"/>
+      <path d="M500 345 Q530 332 552 362 Q518 360 500 345 Z"/>
+      <path d="M395 375 Q430 358 460 385 Q420 388 395 375 Z"/>
+      <path d="M450 378 Q490 360 522 392 Q478 394 450 378 Z"/>
+      <path d="M510 388 Q545 375 562 408 Q525 404 510 388 Z"/>
+    </g>
+    <!-- flight feathers -->
+    <g>
+      <path d="M470 430 Q520 455 545 510 Q500 480 455 455 Z" fill="#F2A8A4" stroke="#8E3044" stroke-width="0.7"/>
+      <path d="M490 445 Q545 475 568 535 Q515 500 472 470 Z" fill="#E98A90" stroke="#8E3044" stroke-width="0.7"/>
+      <path d="M500 465 Q555 500 575 560 Q520 522 482 488 Z" fill="#D24E62" stroke="#8E3044" stroke-width="0.7"/>
+      <path d="M500 485 Q548 525 560 575 Q515 540 485 505 Z" fill="#A8334C" stroke="#6E2436" stroke-width="0.7"/>
+    </g>
+    <g fill="none" stroke="#FBE4DA" stroke-width="0.7" opacity="0.6">
+      <path d="M490 448 Q530 470 548 505"/>
+      <path d="M500 468 Q540 495 558 530"/>
+      <path d="M505 492 Q535 518 548 552"/>
+    </g>
+    <!-- black flight tips -->
+    <path d="M530 500 Q545 510 545 512 Q520 492 512 478 Z" fill="#2A181C"/>
+    <path d="M548 528 Q568 535 566 540 Q540 516 530 500 Z" fill="#1C1214"/>
+    <path d="M545 552 Q575 560 572 566 Q545 540 534 524 Z" fill="#241418"/>
+  </g>
+
+  <!-- near leg, driving the pedal -->
+  <path d="M390 610 Q360 680 340 760 Q332 800 350 802" fill="none" stroke="#E07A74" stroke-width="9" stroke-linecap="round"/>
+  <path d="M390 610 Q360 680 340 760 Q332 800 350 802" fill="none" stroke="#F6B3A6" stroke-width="3" stroke-linecap="round" opacity="0.45"/>
+  <!-- scaled shin -->
+  <g fill="#C45A62" opacity="0.8">
+    <ellipse cx="358" cy="700" rx="5" ry="3.2"/>
+    <ellipse cx="350" cy="724" rx="5" ry="3.2"/>
+    <ellipse cx="344" cy="748" rx="4.6" ry="3"/>
+    <ellipse cx="340" cy="772" rx="4.4" ry="2.8"/>
+  </g>
+  <!-- webbed foot on pedal -->
+  <path d="M332 798
+           C310 790 292 798 286 808
+           C300 804 318 808 334 806
+           C318 812 300 822 292 834
+           C312 822 332 816 348 812
+           C330 820 318 836 314 848
+           C334 832 352 820 366 812
+           C358 806 348 800 332 798 Z" fill="#F08A7C" stroke="#A8334C" stroke-width="0.8"/>
+  <path d="M310 804 Q300 800 292 806" fill="none" stroke="#FBE4DA" stroke-width="0.8"/>
+  <path d="M318 818 Q306 824 296 832" fill="none" stroke="#FBE4DA" stroke-width="0.7"/>
+
+  <!-- neck -->
+  <path d="M470 430
+           C520 400 560 340 545 270
+           C534 214 490 180 455 168
+           C430 160 410 178 418 200
+           C430 232 470 250 500 300
+           C524 340 500 400 455 455
+           C440 475 430 470 430 450
+           C432 410 455 370 470 430 Z" fill="url(#neck)"/>
+  <!-- neck highlight ribbon -->
+  <path d="M500 250 C520 300 510 360 470 420" fill="none" stroke="#FBE4DA" stroke-width="7" stroke-linecap="round" opacity="0.35"/>
+  <!-- neck feather chevrons -->
+  <g fill="none" stroke="#C4475C" stroke-width="0.9" opacity="0.55">
+    <path d="M470 240 Q500 255 478 275"/>
+    <path d="M488 275 Q518 292 496 312"/>
+    <path d="M500 320 Q524 340 500 362"/>
+    <path d="M492 370 Q512 392 484 410"/>
+  </g>
+
+  <!-- head -->
+  <g>
+    <ellipse cx="430" cy="168" rx="52" ry="40" fill="#F28B86"/>
+    <ellipse cx="414" cy="156" rx="26" ry="16" fill="#F8C8BE" opacity="0.7"/>
+    <!-- cheek down -->
+    <g fill="#F4A8A0" opacity="0.8">
+      <ellipse cx="400" cy="186" rx="3" ry="2"/>
+      <ellipse cx="408" cy="192" rx="2.6" ry="1.8"/>
+      <ellipse cx="416" cy="188" rx="2.4" ry="1.6"/>
+      <ellipse cx="392" cy="180" rx="2.2" ry="1.5"/>
+    </g>
+    <!-- eye -->
+    <ellipse cx="456" cy="160" rx="11" ry="10" fill="#FBEFE6"/>
+    <circle cx="458" cy="161" r="6.5" fill="#F2B434"/>
+    <circle cx="459" cy="162" r="3.4" fill="#1A120E"/>
+    <circle cx="457" cy="159" r="1.3" fill="#FFF8EE"/>
+    <!-- brow ridge -->
+    <path d="M444 148 Q456 142 470 150" fill="none" stroke="#C4475C" stroke-width="1.4" stroke-linecap="round"/>
+    <!-- beak: pale base, black distal, yellow ring -->
+    <path d="M472 164
+             C510 158 560 150 590 158
+             C600 162 598 172 586 176
+             C550 186 510 184 476 176
+             C468 172 466 166 472 164 Z" fill="#F4E2C4"/>
+    <path d="M548 160 C570 156 592 158 590 164 C574 166 556 168 540 166 Z" fill="#1C1614"/>
+    <path d="M472 174
+             C510 186 548 188 584 176
+             C590 186 560 198 520 196
+             C490 194 470 184 472 174 Z" fill="#F0C98A"/>
+    <path d="M540 176 C566 174 584 172 582 180 C562 186 544 184 532 180 Z" fill="#1A120E"/>
+    <!-- yellow eye-ring skin -->
+    <path d="M446 154 Q458 146 470 156 Q458 150 446 154" fill="#F2B434" opacity="0.0"/>
+    <ellipse cx="456" cy="160" rx="13" ry="12" fill="none" stroke="#E2A020" stroke-width="2.2"/>
+    <!-- nostril -->
+    <ellipse cx="500" cy="168" rx="3" ry="1.4" fill="#C47A4A"/>
+    <!-- beak ridge highlight -->
+    <path d="M490 162 Q540 156 575 160" fill="none" stroke="#FFF6E4" stroke-width="1.1" opacity="0.7"/>
+  </g>
+
+  <!-- crown feathers -->
+  <g fill="#E25A62">
+    <path d="M400 140 Q392 118 408 128 Q404 140 400 140 Z"/>
+    <path d="M412 136 Q408 112 424 126 Q418 138 412 136 Z"/>
+    <path d="M424 134 Q426 110 438 128 Q432 138 424 134 Z"/>
+  </g>
+
+  <!-- saddle strap / hand-wing grip: near wing tip rests on handle -->
+  <path d="M500 590 Q530 560 545 530" fill="none" stroke="#C9A15A" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="548" cy="524" r="7" fill="#E8D2A0" stroke="#8C6230" stroke-width="2"/>
+
+  <!-- frame bolts -->
+  <g fill="#F4E7C8" stroke="#6E4A28" stroke-width="0.6">
+    <circle cx="430" cy="618" r="3.2"/>
+    <circle cx="392" cy="748" r="2.6"/>
+    <circle cx="468" cy="748" r="2.6"/>
+  </g>
+</svg>

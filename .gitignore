@@ -53,3 +53,6 @@ dsh/.dsh-open-agent-bridge/
 .opencode/package-lock.json
 .opencode/node_modules/
 .opencode/opencode.json
+
+# Herdr relay machine settings
+integrations/herdr/herdr-bridge/relay.json

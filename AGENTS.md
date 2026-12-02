@@ -36,7 +36,7 @@ Claude 必须通过 CCR 启动，模型路由由 CCR 自己配置。首次供应
 
 ## 开发与验证
 
-源码在 `src/`，编译入口在 `dist/cli/index.js`；本 fork 不自动构建可视化面板。后续面板复用操作文档列出的 HTTP/WS 会话、消息状态和显式重发接口。
+源码在 `src/`，编译入口在 `dist/cli/index.js`；本 fork 不自动构建可视化面板。Herdr 端的 mod、布局和 relay 在 `integrations/herdr/`（`install.ps1` 安装，见其 README）；本机改动后同步回该目录再提交。后续面板复用操作文档列出的 HTTP/WS 会话、消息状态和显式重发接口。
 
 ```powershell
 npm run build

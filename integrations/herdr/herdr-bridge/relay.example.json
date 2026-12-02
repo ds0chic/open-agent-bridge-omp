@@ -1,0 +1,5 @@
+{
+  "vps": "user@your-vps",
+  "key": "~/.ssh/id_herdr_vps",
+  "oab": "C:/path/to/open-agent-bridge-omp/dist/cli/index.js"
+}
