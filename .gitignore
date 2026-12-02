@@ -56,3 +56,4 @@ dsh/.dsh-open-agent-bridge/
 
 # Herdr relay machine settings
 integrations/herdr/herdr-bridge/relay.json
+integrations/herdr/mods/*/.cache/
