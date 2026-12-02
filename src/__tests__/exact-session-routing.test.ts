@@ -441,10 +441,10 @@ describe("exact delivery failures", () => {
   });
 
   it("delivers to the live OMP session and acks displayed", async () => {
-    const runtime = mkdtempSync(join(tmpdir(), "oab-omp-rt-"));
-    runtimeDirs.push(runtime);
-    process.env.XDG_RUNTIME_DIR = runtime;
-
+    // exactBridge picks a fresh XDG_RUNTIME_DIR and writes the matching sidecar;
+    // the inbox must listen in that same directory, because on Linux the socket
+    // path follows it (Windows pipe names do not).
+    const { deliver, acks, agentId } = exactBridge({ client: "omp", id: "session-live" });
     const received: string[] = [];
     const close = await listenHostInbox(
       process.ppid,
@@ -453,15 +453,6 @@ describe("exact delivery failures", () => {
       () => "session-live",
     );
     try {
-      // The adapter's sidecar names the same live session, so no rebind.
-      writeSessionBinding(ompSessionBindingPath(process.ppid, process.env), {
-        version: 1,
-        client: "omp",
-        sessionId: "session-live",
-        projectPath: "/proj",
-        updatedAt: Date.now(),
-      });
-      const { deliver, acks, agentId } = exactBridge({ client: "omp", id: "session-live" });
       deliver(message({ toAgentId: agentId }));
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(received).toHaveLength(1);

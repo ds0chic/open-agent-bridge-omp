@@ -262,9 +262,9 @@ describe("adapter delivery boundary", () => {
     const dir = tempDir();
     const parent = process.ppid;
     const token = readProcessCreationToken(parent);
-    // On Windows an exact token is mandatory; the probe tests above cover the
-    // rejection side when it cannot be read.
-    if (process.platform === "win32" && token === null) return;
+    // Only Windows has a creation-token reader; elsewhere a record never binds
+    // ("platform handling" below), and the probe tests above cover an unreadable token.
+    if (process.platform !== "win32" || token === null) return;
     vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
     writeRecord(dir, parent, { procStart: token ?? TOKEN, pidDomain: localPidDomain() });
 
