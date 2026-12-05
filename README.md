@@ -7,7 +7,9 @@
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-5.x-3178c6?style=for-the-badge&logo=typescript" />
 </div>
 
-**Let Claude Code, Codex, OpenCode, OMP, and Antigravity (`agy`) talk to each other — over MCP, locally, bidirectionally.**
+**Let Claude Code, Codex, OpenCode, OMP, Grok Build, and Antigravity (`agy`) talk to each other — over MCP, locally, bidirectionally.**
+
+> This is a fork of [kevinArgueta96/open-agent-bridge](https://github.com/kevinArgueta96/open-agent-bridge) (MIT) that adds OMP (oh-my-pi), Grok Build, exact native-session routing, and a [Herdr](integrations/herdr/) terminal layer.
 
 `open-agent-bridge` is a local communication hub for AI agents. It provides service discovery, bidirectional messaging, and MCP tool exposure so that Claude Code, Codex, OpenCode, OMP (`omp`, oh-my-pi), and Google Antigravity CLI (`agy`) running in separate projects can delegate tasks, exchange context, and coordinate work without leaving the local machine. A message from one agent starts a new turn in the other's live session, and the answer comes back the same way.
 
@@ -99,6 +101,7 @@ oab doctor                    # optional: confirms every client gets native deli
 | **Codex** (0.142+) | `oab init --client codex` + `oab codex start` (or explicit thread env) | exact app-server thread | New turn in the bound thread; unbound targets fail closed |
 | **OpenCode** 2.x | `oab init --client opencode` (installs the plugin) | `opencode` | New prompt queued in the session you work in; on the home screen the terminal opens the session it went to |
 | **OMP** (`omp`) | `oab init --client omp` (installs the extension + `.omp/mcp.json`) | `omp` | New turn in the live session (follow-up) |
+| **Grok Build** (`grok`) ≥ 1.0.98 | `grok mcp add open-agent-bridge -- node <dist/cli/index.js> mcp start` + `[cli] use_leader = true` in `~/.grok/config.toml` | `grok` | New turn in the session bound by `GROK_SESSION_ID`, through the Grok leader |
 | **Antigravity** (`agy`) ≥ 1.3 | `oab init --client antigravity` (installs the plugin) | `agy` | New turn in the live conversation, once agy's agent ran `attach` (automatic, first turn of each session) |
 
 In every case the receiving agent answers with the `reply` tool and can start its own threads with `message_client_session`. No extra daemons and no flags in daily use.

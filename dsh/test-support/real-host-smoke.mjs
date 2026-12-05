@@ -23,9 +23,15 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdDecompressSync } from "node:zlib";
 
+function requiredEnv(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} must point at the dsh install to test`);
+  return value;
+}
+
 const ROOT = resolve(import.meta.dirname, "../..");
-const CLI_BIN = process.env.DSH_CLI_BIN ?? "C:/Users/Colby/AppData/Local/Temp/oab-r4-ops/dsh-cli/node_modules/@deepseek-ai/dsh/lib/bin.js";
-const SOURCE_PROFILE = process.env.DSH_PROFILE_HOME ?? "C:/Users/Colby/AppData/Local/Temp/oab-r4-ops/dsh-home/profiles/headless";
+const CLI_BIN = requiredEnv("DSH_CLI_BIN");
+const SOURCE_PROFILE = requiredEnv("DSH_PROFILE_HOME");
 const MODEL_DELAY_MS = Number(process.env.DSH_MODEL_DELAY_MS ?? 1_500);
 const EVIDENCE = process.argv[2] ?? join(ROOT, "reports/mcp-review-repair-20261108/round-4-dsh/tests-host/real-host-smoke.json");
 
