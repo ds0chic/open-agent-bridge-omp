@@ -1,0 +1,534 @@
+use anyhow::Result;
+use futures_util::StreamExt;
+use oab_protocol::api::{
+    ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor,
+    HealReport, MetadataUpdateRequest, ReplyRequest, SendRequest, ServerStatusResponse,
+};
+use oab_protocol::compat::{
+    ChannelConversationListEntry, ChannelConversationSnapshot, ClientSessionMetadata,
+    MessageStatusView,
+};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+pub enum WsNotice {
+    Connected(bool),
+    RefreshNeeded,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl ApiClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .expect("reqwest client");
+        Self { base_url, http }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn with_base_url(&self, base_url: impl Into<String>) -> Self {
+        Self::new(base_url)
+    }
+
+    async fn decode_error_or<T: serde::de::DeserializeOwned>(&self, res: reqwest::Response) -> Result<T> {
+        let status = res.status();
+        if status.is_success() {
+            Ok(res.json::<T>().await?)
+        } else {
+            let txt = res.text().await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(msg) = v.get("error").and_then(|e| e.as_str()) {
+                    anyhow::bail!("HTTP {status}: {msg}");
+                }
+            }
+            anyhow::bail!("HTTP {status}: {txt}");
+        }
+    }
+
+    pub async fn fetch_status(&self, identity: &str) -> Result<ServerStatusResponse> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/status", self.base_url))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn fetch_harnesses(&self, identity: &str) -> Result<Vec<HarnessDescriptor>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/harnesses", self.base_url))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn setup_harness(
+        &self,
+        harness_id: &str,
+        req: &ConnectorSetupRequest,
+    ) -> Result<ConnectorSetupResponse> {
+        let res = self
+            .http
+            .post(format!("{}/api/v1/harnesses/{}/setup", self.base_url, harness_id))
+            .json(req)
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn fetch_sessions(&self, identity: &str) -> Result<Vec<DiscoveredSession>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/sessions", self.base_url))
+            .query(&[("identity", identity), ("includeDropped", "true")])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn update_session_metadata(
+        &self,
+        req: &MetadataUpdateRequest,
+    ) -> Result<ClientSessionMetadata> {
+        let res = self
+            .http
+            .post(format!("{}/api/v1/sessions/metadata", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn remove_session(&self, target: &str, identity: &str) -> Result<Value> {
+        let res = self
+            .http
+            .delete(format!("{}/api/v1/sessions/{}", self.base_url, target))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn send_message(&self, req: &SendRequest) -> Result<Value> {
+        let res = self
+            .http
+            .post(format!("{}/api/v1/send", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn reply_message(&self, req: &ReplyRequest) -> Result<Value> {
+        let res = self
+            .http
+            .post(format!("{}/api/v1/reply", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn heal_sessions(
+        &self,
+        target: Option<&str>,
+        all: bool,
+        gc: bool,
+        identity: &str,
+    ) -> Result<Value> {
+        let res = self
+            .http
+            .post(format!("{}/api/v1/heal", self.base_url))
+            .json(&json!({
+                "target": target,
+                "all": all,
+                "gc": gc,
+                "identity": identity,
+            }))
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn run_gc(&self, identity: &str) -> Result<GcReport> {
+        let res = self
+            .http
+            .post(format!("{}/api/v1/gc", self.base_url))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn fetch_conversations(
+        &self,
+        pending_only: bool,
+        include_suppressed: bool,
+        identity: &str,
+        offset: u32,
+    ) -> Result<Vec<ChannelConversationListEntry>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/conversations", self.base_url))
+            .query(&[("offset", offset), ("limit", crate::state::PAGE_SIZE)])
+            .query(&[
+                ("pending", if pending_only { "true" } else { "false" }),
+                (
+                    "includeSuppressed",
+                    if include_suppressed { "true" } else { "false" },
+                ),
+                ("identity", identity),
+            ])
+            .send()
+            .await?;
+        let mut list: Vec<ChannelConversationListEntry> = self.decode_error_or(res).await?;
+        list.retain(|c| c.last_message.identity.as_deref().unwrap_or("global") == identity);
+        Ok(list)
+    }
+
+    /// `Ok(None)` when the hub answers 404: the conversation does not exist in
+    /// `identity` (or is archived and `include_suppressed` is false).
+    pub async fn fetch_conversation_detail(
+        &self,
+        conv_id: &str,
+        include_suppressed: bool,
+        identity: &str,
+    ) -> Result<Option<ChannelConversationSnapshot>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/conversations/{}", self.base_url, conv_id))
+            .query(&[
+                (
+                    "includeSuppressed",
+                    if include_suppressed { "true" } else { "false" },
+                ),
+                ("identity", identity),
+            ])
+            .send()
+            .await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        self.decode_error_or(res).await.map(Some)
+    }
+
+    pub async fn suppress_conversation(&self, conv_id: &str, identity: &str) -> Result<Value> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/api/v1/conversations/{}/suppress",
+                self.base_url, conv_id
+            ))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn revive_conversation(&self, conv_id: &str, identity: &str) -> Result<Value> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/api/v1/conversations/{}/revive",
+                self.base_url, conv_id
+            ))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn clear_all_conversations(&self, identity: &str) -> Result<usize> {
+        let mut count = 0;
+        loop {
+            let page = self.fetch_conversations(false, false, identity, 0).await?;
+            if page.is_empty() { return Ok(count); }
+            for conversation in page {
+                self.suppress_conversation(&conversation.conversation_id, identity).await?;
+                count += 1;
+            }
+        }
+    }
+
+    pub async fn fetch_message_status(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        identity: &str,
+    ) -> Result<MessageStatusView> {
+        let res = self
+            .http
+            .get(format!(
+                "{}/channel/messages/{}/{}/status",
+                self.base_url, conv_id, msg_id
+            ))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+
+    pub async fn resend_message(&self, conv_id: &str, msg_id: &str, identity: &str) -> Result<Value> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/channel/messages/{}/{}/resend",
+                self.base_url, conv_id, msg_id
+            ))
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        self.decode_error_or(res).await
+    }
+}
+
+pub fn summarize_heal_json(v: &Value) -> String {
+    if let Ok(rep) = serde_json::from_value::<HealReport>(v.clone()) {
+        let mut msg = format!("自愈完成: 尝试 {} 项，成功 {} 项", rep.attempted, rep.healed);
+        if let Some(gc) = v.get("gcReport").and_then(|g| serde_json::from_value::<GcReport>(g.clone()).ok()) {
+            msg.push_str(&format!(
+                " | GC 清理 {} 侧车 / {} 替身",
+                gc.removed_sidecars, gc.removed_agents
+            ));
+        }
+        return msg;
+    }
+    "自愈请求已执行".into()
+}
+
+/// The hub's anonymous WS watchers receive only `hub.changed` notices for the
+/// identity named in the query, so the panel watches the identity it shows.
+pub fn ws_watch_url(base: &str, identity: &str) -> Result<reqwest::Url> {
+    let ws_base = base.trim_end_matches('/').replacen("http", "ws", 1);
+    Ok(reqwest::Url::parse_with_params(
+        &format!("{ws_base}/api/v1/ws"),
+        &[("identity", identity)],
+    )?)
+}
+
+pub fn spawn_ws_watcher(
+    mut url_rx: tokio::sync::watch::Receiver<String>,
+    identity: String,
+    notice_tx: mpsc::UnboundedSender<WsNotice>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let base = url_rx.borrow().clone();
+            let connected = async {
+                let ws_url = ws_watch_url(&base, &identity)?;
+                anyhow::Ok(tokio_tungstenite::connect_async(ws_url.as_str()).await?)
+            }
+            .await;
+            match connected {
+                Ok((mut ws, _)) => {
+                    let _ = notice_tx.send(WsNotice::Connected(true));
+                    loop {
+                        tokio::select! {
+                            changed = url_rx.changed() => {
+                                if changed.is_ok() {
+                                    break;
+                                }
+                            }
+                            frame = ws.next() => {
+                                match frame {
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {
+                                        let _ = notice_tx.send(WsNotice::RefreshNeeded);
+                                    }
+                                    Some(Ok(_)) => {}
+                                    _ => {
+                                        let _ = notice_tx.send(WsNotice::Connected(false));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = notice_tx.send(WsNotice::Connected(false));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(1800)) => {}
+                _ = url_rx.changed() => {}
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves `replies` in order on one listener and returns the request lines seen.
+    async fn scripted_hub(
+        replies: Vec<(&'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                seen.push(req.lines().next().unwrap().to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn conversation_calls_carry_the_panel_identity() {
+        let not_found = json!({ "error": "Conversation c1 not found in identity `team-b`" }).to_string();
+        let (base, hub) = scripted_hub(vec![
+            ("404 Not Found", not_found),
+            ("200 OK", json!({ "ok": true }).to_string()),
+            ("200 OK", json!({ "ok": true }).to_string()),
+            ("409 Conflict", json!({ "error": "not resendable" }).to_string()),
+        ])
+        .await;
+        let client = ApiClient::new(base);
+        assert!(client
+            .fetch_conversation_detail("c1", false, "team-b")
+            .await
+            .unwrap()
+            .is_none());
+        client.suppress_conversation("c1", "team-b").await.unwrap();
+        client.revive_conversation("c1", "team-b").await.unwrap();
+        let err = client.resend_message("c1", "m1", "team-b").await.unwrap_err();
+        assert!(err.to_string().contains("not resendable"));
+        let seen = hub.await.unwrap();
+        assert_eq!(seen.len(), 4);
+        for line in &seen {
+            assert!(line.contains("identity=team-b"), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_all_reports_a_failed_archive() {
+        let (base, hub) = scripted_hub(vec![
+            ("200 OK", json!([]).to_string()),
+        ])
+        .await;
+        let client = ApiClient::new(base.clone());
+        assert_eq!(client.clear_all_conversations("team-b").await.unwrap(), 0);
+        hub.await.unwrap();
+
+        // A list with one entry whose archive call is refused must fail the whole call.
+        let list = json!([{
+            "conversationId": "c1",
+            "lastMessage": {
+                "conversationId": "c1", "messageId": "m1", "fromAgentId": "a",
+                "toAgentId": "b", "content": "x", "createdAt": 1, "identity": "team-b"
+            },
+            "pendingReply": false,
+            "expired": false
+        }])
+        .to_string();
+        let (base, hub) = scripted_hub(vec![
+            ("200 OK", list),
+            ("500 Internal Server Error", json!({ "error": "disk full" }).to_string()),
+        ])
+        .await;
+        let client = ApiClient::new(base);
+        let err = client.clear_all_conversations("team-b").await.unwrap_err();
+        assert!(err.to_string().contains("disk full"), "{err}");
+        hub.await.unwrap();
+    }
+
+    #[test]
+    fn ws_watch_url_names_the_identity() {
+        let url = ws_watch_url("http://127.0.0.1:4997/", "team b").unwrap();
+        assert_eq!(url.as_str(), "ws://127.0.0.1:4997/api/v1/ws?identity=team+b");
+    }
+
+    #[tokio::test]
+    async fn api_client_parses_status_and_handles_http_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req_str.starts_with("GET /api/v1/status") {
+                    let body = json!({
+                        "status": "ok",
+                        "version": "2.0.0",
+                        "uptimeMs": 42,
+                        "identity": "global",
+                        "counts": {
+                            "online": 1,
+                            "surrogates": 0,
+                            "recoverable": 1,
+                            "needsAttach": 0,
+                            "unbridged": 0,
+                            "pendingReplies": 2,
+                            "suppressedConversations": 0,
+                            "wsConnections": 1
+                        },
+                        "dbPath": "db.sqlite",
+                        "runtimeDir": "run",
+                        "httpMcpEndpoint": format!("http://{addr}/mcp")
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = json!({ "error": "target offline" }).to_string();
+                    format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = ApiClient::new(format!("http://{addr}"));
+        let status = client.fetch_status("global").await.unwrap();
+        assert_eq!(status.counts.online, 1);
+        assert_eq!(status.counts.recoverable, 1);
+
+        let err = client
+            .send_message(&SendRequest {
+                target: Some("missing".into()),
+                message: "hello".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("target offline"));
+    }
+}

@@ -45,6 +45,9 @@ function fakeCtx(agents) {
 	const effects = [];
 	const live = new Map(agents.map((agent) => [String(agent.id), agent]));
 	const resumes = [];
+	const disposals = [];
+	let signalResume;
+	const resumeStarted = new Promise((resolve) => { signalResume = resolve; });
 	return {
 		tools: { register: (tool) => tools.push(tool) },
 		agents: {
@@ -54,7 +57,8 @@ function fakeCtx(agents) {
 				resumes.push(options);
 				const resumed = fakeAgent(options.resumeSessionId, { status: "idle" });
 				live.set(String(resumed.id), resumed);
-				return { agent: resumed, dispose: async () => {} };
+				signalResume(resumed);
+				return { agent: resumed, dispose: async () => disposals.push(String(resumed.id)) };
 			},
 		},
 		get: (key) =>
@@ -71,6 +75,8 @@ function fakeCtx(agents) {
 		__tools: tools,
 		__effects: effects,
 		__resumes: resumes,
+		__resumeStarted: resumeStarted,
+		__disposals: disposals,
 		__live: live,
 	};
 }
@@ -191,15 +197,16 @@ test("bridge_send_agent_message uses the calling session as sender", async () =>
 	}
 });
 
-test("the plugin disposes resumed sessions it owns on shutdown", async () => {
+test("the plugin disposes resumed sessions it owns on shutdown", { timeout: 30_000 }, async () => {
 	const h = await env({ agents: [] });
 	try {
 		h.registry.connections.values().next().value.catalog.add("sess-cold");
 		await post(h.registry.url, "/channel/messages", { fromAgentId: "mcp-1", toAgentId: "sess-cold", content: "x" });
 		h.registry.deliverPending();
-		await waitFor(() => h.ctx.__live.get("sess-cold"), { label: "resume" });
+		await h.ctx.__resumeStarted;
 		await h.stop();
 		assert.equal(h.registry.connections.size, 0);
+		assert.deepEqual(h.ctx.__disposals, ["sess-cold"]);
 	} catch (error) {
 		await h.stop();
 		throw error;

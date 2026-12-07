@@ -1,0 +1,121 @@
+pub mod routes_api;
+pub mod routes_compat;
+pub mod routes_mcp;
+pub mod state;
+pub mod ws_hub;
+
+use anyhow::Result;
+use axum::extract::Request;
+use axum::http::header::{HOST, ORIGIN};
+use axum::http::{StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use oab_store::now_ms;
+use state::AppState;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .merge(routes_compat::router())
+        .merge(routes_api::router())
+        .merge(routes_mcp::router())
+        .merge(ws_hub::router())
+        .layer(middleware::from_fn(local_callers_only))
+        .with_state(state)
+}
+
+/// `Host` names a literal IP address or `localhost`. A DNS-rebinding page reaches the
+/// hub under its own domain name, which is refused.
+fn host_is_local(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(name, _port)| name),
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok()
+}
+
+/// A browser `Origin` is accepted only from a loopback page (`localhost`, 127/8, ::1).
+fn origin_is_loopback(origin: &str) -> bool {
+    let Ok(uri) = origin.parse::<Uri>() else {
+        return false;
+    };
+    match uri.host() {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => h
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+/// RC-6 (AST-01): refuse what a web page could forge against the local hub before any
+/// handler runs — a non-local `Host` (DNS rebinding) or a non-loopback `Origin`, on REST,
+/// compat, MCP and the WS handshake alike. Native clients send no `Origin`.
+async fn local_callers_only(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let host_ok = headers
+        .get(HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(host_is_local);
+    let origin_ok = headers
+        .get(ORIGIN)
+        .is_none_or(|o| o.to_str().is_ok_and(origin_is_loopback));
+    if host_ok && origin_ok {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "Refused: the hub accepts only local callers (Host must be an IP address or localhost; a browser Origin must be loopback)."
+        })),
+    )
+        .into_response()
+}
+
+pub async fn sweep_expired_once(state: &AppState) -> Result<()> {
+    for ack in state.store.expire_due(now_ms())? {
+        state.publish_ack(&ack)?;
+    }
+    Ok(())
+}
+
+pub fn spawn_expiry_sweep(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            ticker.tick().await;
+            if let Err(e) = sweep_expired_once(&state).await {
+                tracing::error!("expiry sweep failed: {e:#}");
+            }
+        }
+    });
+}
+
+pub async fn serve(state: Arc<AppState>, mut shutdown_rx: mpsc::UnboundedReceiver<()>, addr: SocketAddr) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    state.set_backend_base_url(format!("http://127.0.0.1:{}", bound.port())).await;
+    tracing::info!("oab-server listening on http://{bound} (HTTP MCP: http://{bound}/mcp)");
+    spawn_expiry_sweep(Arc::clone(&state));
+    let app = router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod regression_tests;

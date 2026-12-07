@@ -1,0 +1,25 @@
+[package]
+name = "oab-connectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+oab-protocol = { path = "../oab-protocol" }
+oab-sys = { path = "../oab-sys" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

@@ -18,6 +18,7 @@ import { installSettingsSection } from "@deepseek-ai/dsh-settings";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import z from "@deepseek-ai/schemastery";
 import { deliverToAgent, findNativeDelivery, reconcileReceipt } from "./delivery.js";
+import { v2Client } from "./v2.js";
 
 export const name = "dsh-open-agent-bridge";
 export const inject = ["agents", "tools", "sessionQuery"];
@@ -25,7 +26,8 @@ export const inject = ["agents", "tools", "sessionQuery"];
 const BIN = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/dsh-bridge.js");
 const SETTINGS_NAMESPACE = "open-agent-bridge";
 const SETTINGS_SCHEMA = z.object({
-	registryUrl: z.string().default(process.env.DSH_BRIDGE_URL ?? "http://127.0.0.1:7517"),
+	backend: z.union(["v2", "standalone"]).default(process.env.DSH_BRIDGE_BACKEND ?? "v2"),
+	registryUrl: z.string().default(""),
 	identity: z.string().default(process.env.DSH_BRIDGE_IDENTITY ?? "global"),
 	autoStart: z.boolean().default(true),
 	autoResumeOffline: z.boolean().default(true),
@@ -37,23 +39,32 @@ const jsonOutput = { schema: { type: "json" }, render: (_args, value) => text(va
 export function apply(ctx) {
 	const agents = ctx.agents;
 	const defaultConfig = {
-		registryUrl: process.env.DSH_BRIDGE_URL ?? "http://127.0.0.1:7517",
+		backend: process.env.DSH_BRIDGE_BACKEND ?? "v2",
+		registryUrl: "",
 		identity: process.env.DSH_BRIDGE_IDENTITY ?? "global",
 		autoStart: true,
 		autoResumeOffline: true,
 	};
 	let config = defaultConfig;
+	let endpointGeneration = 0;
 	let settingsStarted = false;
 	// installSettingsSection hands back a getter, not a value: keep it and read
 	// the current section whenever the host reports a change.
 	let readSettings = () => defaultConfig;
 	function adoptSettings() {
 		const previous = config;
-		config = readSettings() ?? defaultConfig;
+		config = { ...defaultConfig, ...readSettings() };
 		if (!settingsStarted) return; // install-time callbacks run before wiring
 		if (stopped()) return;
-		const endpointChanged = previous.registryUrl !== config.registryUrl || previous.identity !== config.identity;
+		const endpointChanged = previous.registryUrl !== config.registryUrl || previous.identity !== config.identity || previous.backend !== config.backend;
 		if (endpointChanged) {
+			endpointGeneration++;
+			inflight.clear();
+			pendingAcks.clear();
+			confirmedAcks.clear();
+			knownAccepted.clear();
+			for (const abort of reconcilers.values()) abort.abort();
+			reconcilers.clear();
 			const old = socket;
 			socket = null;
 			clearTimeout(reconnectTimer);
@@ -121,8 +132,10 @@ export function apply(ctx) {
 	// ── HTTP helpers ──────────────────────────────────────────────────────────
 
 	function base() {
-		const registryUrl = config.registryUrl ?? defaultConfig.registryUrl;
-		return registryUrl.replace(/\/+$/, "");
+		const defaultUrl = config.backend === "standalone"
+			? process.env.DSH_BRIDGE_URL || "http://127.0.0.1:7517"
+			: process.env.OAB_BACKEND_URL || process.env.AGENT_BRIDGE_REGISTRY_URL || process.env.DSH_BRIDGE_URL || "http://127.0.0.1:4999";
+		return (config.registryUrl || defaultUrl).replace(/\/+$/, "");
 	}
 
 	function healthSignal() {
@@ -131,12 +144,16 @@ export function apply(ctx) {
 	}
 
 	async function healthy() {
+		let response;
 		try {
-			const response = await fetch(`${base()}/health`, { signal: healthSignal() });
-			return response.ok;
-		} catch {
-			return false;
+			response = await fetch(`${base()}/health`, { signal: healthSignal(), redirect: "error" });
+		} catch { return false; }
+		const health = response.ok && await response.json();
+		const standalone = config.backend === "standalone";
+		if (health.product !== (standalone ? "dsh-bridge" : "open-agent-bridge") || health.protocolMajor !== (standalone ? 1 : 2)) {
+			throw new Error(`Unexpected ${config.backend} backend at ${base()}`);
 		}
+		return health.status === "ok";
 	}
 
 	/** Stop only the hub child this plugin started; external healthy hubs are
@@ -182,12 +199,19 @@ export function apply(ctx) {
 		if (!config.autoStart) throw new Error(`bridge daemon is not reachable at ${base()}`);
 		if (!starting) {
 			const url = new URL(base());
-			const port = url.port || "7517";
+			if (url.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+				throw new Error(`Remote backend ${base()} is unreachable`);
+			}
+			const host = url.hostname === "localhost" ? "127.0.0.1" : url.hostname.replace(/^\[|\]$/g, "");
+			const port = url.port || "80";
 			if (stopped()) throw stoppedError();
 			// A settings endpoint change must not strand the previous owned hub.
 			await reapOwnedDaemon();
 			if (stopped()) throw stoppedError();
-			const child = spawn(process.execPath, [BIN, "serve", "--host", url.hostname, "--port", port], {
+			const standalone = config.backend === "standalone";
+			const executable = standalone ? process.execPath : (process.env.OAB_SERVER_BIN ?? "oab-server");
+			const args = standalone ? [BIN, "serve"] : ["--headless"];
+			const child = spawn(executable, [...args, "--host", host, "--port", port], {
 				stdio: "ignore",
 				env: { ...process.env, DSH_BRIDGE_IDENTITY: config.identity },
 			});
@@ -227,33 +251,36 @@ export function apply(ctx) {
 	}
 
 	async function call(path, init = {}) {
-		const request = () =>
-			fetch(`${base()}${path}`, {
-				...init,
-				headers: { "content-type": "application/json", ...(init.headers ?? {}) },
-				signal: callSignal(),
-			});
-		let response;
-		try {
-			response = await request();
-		} catch {
-			if (stopped()) throw stoppedError();
-			await ensureDaemon();
-			if (stopped()) throw stoppedError();
-			response = await request();
+		const generation = endpointGeneration;
+		if (socket?.readyState !== 1) await ensureDaemon();
+		if (stopped()) throw stoppedError();
+		if (generation !== endpointGeneration) throw new Error("Bridge endpoint changed during the request");
+		const response = await fetch(`${base()}${path}`, {
+			...init,
+			headers: { "content-type": "application/json", ...init.headers },
+			redirect: "error",
+			signal: callSignal(),
+		});
+		if (!response.ok) {
+			const error = await response.text();
+			throw new Error(`Bridge returned ${response.status}: ${error}`);
 		}
-		const body = await response.json().catch(() => ({}));
-		if (!response.ok) throw new Error(body?.error ?? `bridge returned ${response.status}`);
-		return body;
+		return response.json();
 	}
 
 	/** Queue one receipt and try to land it; the queue coalesces by message+state
 	 *  and survives hub outages until it is acknowledged or the plugin stops. */
-	function queueAck(messageId, state, detail = "", actorId = "") {
+	function queueAck(message, state, detail, actorId) {
+		const { messageId, attemptCount = 1 } = message;
 		if (stopping || !messageId) return;
-		const key = `${messageId}|${state}`;
+		if (config.backend === "v2") {
+			if (state === "accepted") state = "displayed_to_client";
+			else if (state === "discarded") state = "failed";
+			else if (state !== "failed") return;
+		}
+		const key = `${messageId}|${actorId}|${attemptCount}|${state}`;
 		if (confirmedAcks.has(key)) return;
-		pendingAcks.set(key, { messageId, state, detail, actorId });
+		pendingAcks.set(key, { messageId, state, detail, actorId, attemptCount });
 		void flushAcks();
 	}
 
@@ -288,24 +315,31 @@ export function apply(ctx) {
 		try {
 			for (const [key, ack] of [...pendingAcks]) {
 				if (stopping) return;
-				if (await ackAlreadyRecorded(ack)) {
-					if (pendingAcks.get(key) === ack) pendingAcks.delete(key);
+				if (config.backend === "standalone" && await ackAlreadyRecorded(ack)) {
+					if (pendingAcks.get(key) !== ack) continue;
+					pendingAcks.delete(key);
 					confirmedAcks.add(key);
 					continue;
 				}
+				if (pendingAcks.get(key) !== ack) continue;
 				try {
-					await call("/channel/acks", {
+					await call(config.backend === "standalone" ? "/channel/acks" : "/channel/ack", {
 						method: "POST",
 						body: JSON.stringify({
 							messageId: ack.messageId,
 							state: ack.state,
 							actorId: ack.actorId,
 							actorType: "client",
+							attemptCount: ack.attemptCount,
 							detail: ack.detail,
 						}),
 					});
-					if (pendingAcks.get(key) === ack) pendingAcks.delete(key);
+					if (pendingAcks.get(key) !== ack) continue;
+					pendingAcks.delete(key);
 					confirmedAcks.add(key);
+					if (confirmedAcks.size > 2_000) {
+						confirmedAcks.delete(confirmedAcks.values().next().value);
+					}
 					ackDelay = 1_000;
 				} catch (error) {
 					if (stopping) return;
@@ -376,14 +410,14 @@ export function apply(ctx) {
 		return freezeMessage(identified);
 	};
 
-	function startReconcile(agent, messageId, nativeMessageId, sessionId) {
+	function startReconcile(agent, messageId, nativeMessageId, acknowledge) {
 		if (stopping || reconcilers.has(messageId)) return;
 		const abort = new AbortController();
 		reconcilers.set(messageId, abort);
 		reconcileReceipt({
 			agent,
 			messageId: nativeMessageId ?? messageId,
-			onState: (state) => queueAck(messageId, state, "inbox transition observed", sessionId),
+			onState: (state) => acknowledge(state, "inbox transition observed"),
 			signal: abort.signal,
 		})
 			.catch((error) => {
@@ -391,7 +425,11 @@ export function apply(ctx) {
 					`[open-agent-bridge] receipt reconciliation failed for ${messageId}: ${String(error?.message ?? error)}`,
 				);
 			})
-			.finally(() => reconcilers.delete(messageId));
+			.finally(() => {
+				if (reconcilers.get(messageId) === abort) reconcilers.delete(messageId);
+				const entry = knownAccepted.get(messageId);
+				if (entry) entry.agent = null;
+			});
 	}
 
 	async function deliver(frame) {
@@ -420,16 +458,15 @@ export function apply(ctx) {
 
 	async function runDelivery(message, sessionId) {
 		const messageId = message.messageId;
+		const generation = endpointGeneration;
+		const acknowledge = (state, detail) => {
+			if (generation === endpointGeneration) queueAck(message, state, detail, sessionId);
+		};
 		const known = knownAccepted.get(messageId);
 		if (known) {
 			// ACK loss/replay: the native turn already exists for this message.
-			queueAck(
-				messageId,
-				"accepted",
-				`already accepted${known.nativeMessageId ? `, native ${known.nativeMessageId}` : ""}`,
-				sessionId,
-			);
-			startReconcile(known.agent, messageId, known.nativeMessageId, sessionId);
+			acknowledge("accepted", `already accepted${known.nativeMessageId ? `, native ${known.nativeMessageId}` : ""}`);
+			if (known.agent) startReconcile(known.agent, messageId, known.nativeMessageId, acknowledge);
 			return;
 		}
 
@@ -438,22 +475,22 @@ export function apply(ctx) {
 			agent = agents.get(sessionId);
 			if (!agent) {
 				if (!config.autoResumeOffline) {
-					queueAck(messageId, "failed", "target is offline and autoResumeOffline is disabled", sessionId);
+					acknowledge("failed", "delivery_failed_pre_native: target is offline and autoResumeOffline is disabled");
 					return;
 				}
 				agent = await resumeAgent(sessionId);
 			}
 		} catch (error) {
-			queueAck(messageId, "failed", `could not resolve session: ${String(error?.message ?? error)}`, sessionId);
+			acknowledge("failed", `delivery_failed_pre_native: could not resolve session: ${String(error?.message ?? error)}`);
 			return;
 		}
-		if (stopping) return;
+		if (stopping || generation !== endpointGeneration) return;
 
 		let result;
 		try {
 			result = deliverToAgent(agent, message, { createMessage });
 		} catch (error) {
-			queueAck(messageId, "failed", `native delivery rejected: ${String(error?.message ?? error)}`, sessionId);
+			acknowledge("failed", `native delivery rejected: ${String(error?.message ?? error)}`);
 			return;
 		}
 
@@ -461,23 +498,21 @@ export function apply(ctx) {
 			try {
 				await result.acceptance;
 			} catch (error) {
-				queueAck(messageId, "failed", `native delivery rejected: ${String(error?.message ?? error)}`, sessionId);
+				acknowledge("failed", `native delivery rejected: ${String(error?.message ?? error)}`);
 				return;
 			}
-			if (stopping) return;
+			if (stopping || generation !== endpointGeneration) return;
 		}
 
 		const stored = findNativeDelivery(agent, messageId);
 		const nativeMessageId = stored?.id ?? result.nativeMessageId;
+		if (knownAccepted.size >= 2_000) {
+			knownAccepted.delete(knownAccepted.keys().next().value);
+		}
 		knownAccepted.set(messageId, { nativeMessageId, agent });
 		const modeDetail = `${result.mode}${result.downgradedFrom ? ` (downgraded from ${result.downgradedFrom}: target not running)` : ""}`;
-		queueAck(
-			messageId,
-			"accepted",
-			`${result.alreadyAccepted ? "already accepted" : modeDetail}${nativeMessageId ? `, native ${nativeMessageId}` : ""}`,
-			sessionId,
-		);
-		startReconcile(agent, messageId, nativeMessageId, sessionId);
+		acknowledge("accepted", `${result.alreadyAccepted ? "already accepted" : modeDetail}${nativeMessageId ? `, native ${nativeMessageId}` : ""}`);
+		startReconcile(agent, messageId, nativeMessageId, acknowledge);
 	}
 
 	// ── Catalog + socket ──────────────────────────────────────────────────────
@@ -503,9 +538,11 @@ export function apply(ctx) {
 	}
 
 	async function sendHello() {
-		if (!socket || socket.readyState !== 1) return;
+		const ws = socket;
+		if (ws?.readyState !== 1) return;
 		const entries = await catalog();
-		socket.send(
+		if (ws !== socket || ws.readyState !== 1) return;
+		ws.send(
 			JSON.stringify({
 				type: "hello",
 				pid: process.pid,
@@ -551,6 +588,7 @@ export function apply(ctx) {
 			void flushAcks();
 		});
 		ws.addEventListener("message", (event) => {
+			if (ws !== socket) return;
 			let frame;
 			try {
 				frame = JSON.parse(String(event.data));
@@ -570,7 +608,8 @@ export function apply(ctx) {
 			}
 		});
 		ws.addEventListener("close", () => {
-			if (socket === ws) socket = null;
+			if (socket !== ws) return;
+			socket = null;
 			// The hub socket may have dropped while its HTTP API is still up
 			// (process/network flap); retry queued receipts immediately.
 			void flushAcks();
@@ -590,7 +629,7 @@ export function apply(ctx) {
 		reconnectTimer = setTimeout(async () => {
 			reconnectTimer = null;
 			if (stopped()) return;
-			if (await healthy()) {
+			if (await healthy().catch(error => { ctx.logger.warn(String(error)); return false; })) {
 				if (stopped()) return;
 				connect();
 			} else if (!stopped()) {
@@ -637,6 +676,8 @@ export function apply(ctx) {
 		return String(exec.agent.id);
 	};
 
+	const v2 = v2Client(call, () => config.identity);
+
 	ctx.tools.register(
 		defineTool({
 			name: "bridge_list_agents",
@@ -647,6 +688,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
+				if (config.backend === "v2") return v2.list(me, agents, args?.includeOffline !== false);
 				const rows = await call(`/agents?identity=${encodeURIComponent(config.identity)}&includeOffline=${args?.includeOffline === false ? "false" : "true"}`);
 				return rows.map((row) => ({
 					agentId: row.agentId,
@@ -666,16 +708,18 @@ export function apply(ctx) {
 			name: "bridge_send_agent_message",
 			description:
 				"Send a message to another session through the bridge. Default is followup (a new turn); " +
-				"steer/inject only apply to a running target. Cross-process delivery and offline resume are handled by the bridge.",
+				"steer/inject apply to running DSH targets. V2 requires an online bridge connection.",
 			parameters: {
 				to: { type: "string", required: true, description: "Target session id (from bridge_list_agents)." },
 				content: { type: "string", required: true, description: "Message text." },
 				mode: { type: "string", enum: ["followup", "inject", "steer"], description: "Default followup." },
+				expectsResponse: { type: "boolean", description: "Request a reply (V2 defaults to true)." },
 			},
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
 				if (!args?.to || String(args.to) === me) throw new Error("pick a different target session");
+				if (config.backend === "v2") return v2.send(me, titleOf(exec.agent), args);
 				const body = await call("/channel/messages", {
 					method: "POST",
 					body: JSON.stringify({
@@ -685,7 +729,7 @@ export function apply(ctx) {
 						content: String(args.content ?? ""),
 						mode: args.mode ?? "followup",
 						identity: config.identity,
-						expectsResponse: false,
+						expectsResponse: args.expectsResponse ?? false,
 						requiresAck: true,
 					}),
 				});
@@ -711,6 +755,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
+				if (config.backend === "v2") return v2.inbox(me, args);
 				return call(
 					`/channel/conversations?agentId=${encodeURIComponent(me)}&identity=${encodeURIComponent(config.identity)}&pendingOnly=${args?.pendingOnly === false ? "false" : "true"}&limit=${Number(args?.limit ?? 25)}`,
 				);
@@ -729,6 +774,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
+				if (config.backend === "v2") return v2.reply(me, titleOf(exec.agent), args);
 				const original = await call(`/channel/messages/${encodeURIComponent(args.messageId)}`);
 				const body = await call("/channel/messages", {
 					method: "POST",
@@ -751,11 +797,11 @@ export function apply(ctx) {
 	ctx.tools.register(
 		defineTool({
 			name: "bridge_receipts",
-			description:
-				"Receipt trail for one message: queued → routed → accepted → claimed → settled, or failed/discarded.",
+			description: "Receipt trail for one message. V2 records native acceptance, replies and failures.",
 			parameters: { messageId: { type: "string", required: true, description: "Message id." } },
 			output: jsonOutput,
 			async execute(args) {
+				if (config.backend === "v2") return v2.receipts(args.messageId);
 				return call(`/channel/messages/${encodeURIComponent(args.messageId)}/receipts`);
 			},
 		}),
@@ -769,6 +815,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
+				if (config.backend === "v2") return v2.clear(me, args?.conversationId);
 				return call("/channel/read", {
 					method: "POST",
 					body: JSON.stringify({ agentId: me, identity: config.identity, conversationId: args?.conversationId }),

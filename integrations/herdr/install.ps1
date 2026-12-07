@@ -12,7 +12,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $here = $PSScriptRoot
-$cli = (Resolve-Path (Join-Path $here '..\..\dist\cli\index.js')).Path.Replace('\', '/')
+$cli = (Resolve-Path (Join-Path $here '..\..\dist\bin\oab.exe')).Path
+$server = (Resolve-Path (Join-Path $here '..\..\dist\bin\oab-server.exe')).Path
 $appHome = Join-Path $HOME '.config\herdr-app'
 New-Item -ItemType Directory -Force (Join-Path $appHome 'mods'), (Join-Path $appHome 'layouts') | Out-Null
 
@@ -31,12 +32,11 @@ if (-not $alerts.ContainsKey('terminalSocket')) {
     $alerts.terminalSocket = "\\.\pipe\herdr-core-$env:USERNAME-default.sock"
 }
 if (-not $alerts.ContainsKey('launchers')) {
-    $claude = @('node', $cli, 'claude')
-    if ($CcrScript) { $claude += @('--launcher', 'ccr', '--ccr-script', $CcrScript.Replace('\', '/')) }
+    $claude = if ($CcrScript) { @('pwsh', '-NoProfile', '-File', $CcrScript, 'code') } else { @('ccr', 'code') }
     $alerts.launchers = [ordered]@{
         omp    = [ordered]@{ argv = @('omp'); system = '--append-system-prompt'; prompt = $true }
         claude = [ordered]@{ argv = $claude; system = '--append-system-prompt'; prompt = $true }
-        codex  = [ordered]@{ argv = @('node', $cli, 'codex', 'start') }
+        codex  = [ordered]@{ argv = @($cli, 'wrap', 'codex') }
     }
 }
 $alerts | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 $alertsPath
@@ -46,7 +46,7 @@ if ($Vps) {
     $bridge = Join-Path $HOME 'herdr-bridge'
     New-Item -ItemType Directory -Force $bridge | Out-Null
     Copy-Item (Join-Path $here 'herdr-bridge\*.py') $bridge -Force
-    [ordered]@{ vps = $Vps; key = $SshKey; oab = $cli } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $bridge 'relay.json')
+    [ordered]@{ vps = $Vps; key = $SshKey; oab = $server } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $bridge 'relay.json')
     Write-Output "relay: $bridge (relay.json -> $Vps)"
 }
 Write-Output 'Done. Restart Herdr and pick the colby layout.'

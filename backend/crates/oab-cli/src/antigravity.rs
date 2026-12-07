@@ -1,0 +1,460 @@
+use anyhow::{Context, Result};
+use oab_connectors::antigravity::{
+    agy_conversation_path, agy_need_attach_flag_path, agy_prompted_lock_path,
+    cascade_workspace_path, read_agy_conversation, write_agy_conversation, AgyConversation,
+};
+use oab_connectors::ConnectorRegistry;
+use oab_protocol::api::ConnectorSetupRequest;
+use oab_protocol::compat::{ChannelConversationListEntry, RegistryEntry};
+use oab_sys::proc_tree::{find_connectors_dir, session_runtime_dir, ProcessSnapshot};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HookPayload {
+    conversation_id: Option<String>,
+    workspace_paths: Option<Vec<String>>,
+}
+
+fn read_stdin_payload() -> HookPayload {
+    let mut buf = String::new();
+    if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+        return HookPayload::default();
+    }
+    serde_json::from_str(&buf).unwrap_or_default()
+}
+
+pub fn agy_pid_of_hook() -> Option<u32> {
+    let snap = ProcessSnapshot::capture();
+    let me = std::process::id();
+    let ppid = snap.by_pid.get(&me).map(|n| n.ppid)?;
+    snap.find_non_shell_ancestor(ppid, 8).map(|n| n.pid)
+}
+
+fn ls_target_from_env() -> Option<(String, String)> {
+    let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").ok()?;
+    if addr.trim().is_empty() {
+        return None;
+    }
+    let url = if addr.starts_with("http") {
+        addr
+    } else {
+        format!("http://{addr}")
+    };
+    let csrf = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
+    Some((url, csrf))
+}
+
+fn record_agy_conversation(
+    payload: &HookPayload,
+    project_override: Option<String>,
+) -> (bool, Option<u32>) {
+    let runtime_dir = session_runtime_dir();
+    let agy_pid = agy_pid_of_hook();
+    let env_target = ls_target_from_env();
+    let existing = agy_pid.and_then(|p| read_agy_conversation(p, &runtime_dir));
+
+    let (url, csrf) = match env_target {
+        Some((u, c)) if !c.is_empty() => (u, c),
+        _ => match &existing {
+            Some(ex) => (ex.url.clone(), ex.csrf.clone()),
+            None => return (false, agy_pid),
+        },
+    };
+    let cascade_id = payload
+        .conversation_id
+        .clone()
+        .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
+        .filter(|s| !s.is_empty());
+    let (Some(pid), Some(cid)) = (agy_pid, cascade_id) else {
+        return (false, agy_pid);
+    };
+    let project_path = project_override
+        .or_else(|| payload.workspace_paths.as_ref().and_then(|w| w.first()).cloned())
+        .or_else(|| existing.and_then(|e| e.project_path));
+    let Some(owner) = oab_sys::proc_tree::ProcessOwner::capture(pid) else { return (false, Some(pid)); };
+    let conv = AgyConversation {
+        owner,
+        url,
+        csrf,
+        cascade_id: cid,
+        project_path,
+    };
+    match write_agy_conversation(pid, &conv, &runtime_dir) {
+        Ok(()) => (true, Some(pid)),
+        Err(e) => {
+            eprintln!("[antigravity] could not record conversation: {e}");
+            (false, Some(pid))
+        }
+    }
+}
+
+pub async fn cmd_attach() -> Result<()> {
+    let env_target = ls_target_from_env();
+    let cascade_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+    let project = match (env_target, cascade_id) {
+        (Some((url, csrf)), Some(cid)) => cascade_workspace_path(&url, &csrf, &cid).await,
+        _ => None,
+    };
+    let (ok, _) = record_agy_conversation(&HookPayload::default(), project);
+    if ok {
+        println!("open-agent-bridge: live delivery on for this agy session.");
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "missing ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN / ANTIGRAVITY_CONVERSATION_ID"
+        );
+    }
+}
+
+pub async fn cmd_hook_session_start(
+    backend_url: &str,
+    project_opt: Option<String>,
+    identity: &str,
+) -> Result<()> {
+    let payload = read_stdin_payload();
+    let (attached, _agy_pid) = record_agy_conversation(&payload, project_opt.clone());
+    let project = project_opt
+        .or_else(|| payload.workspace_paths.as_ref().and_then(|w| w.first()).cloned())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        });
+
+    let pending = fetch_pending_for_project(backend_url, &project, identity).await.len();
+    let out = build_session_start_output(pending, attached);
+    print!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+pub async fn cmd_hook_stop(
+    backend_url: &str,
+    project_opt: Option<String>,
+    identity: &str,
+) -> Result<()> {
+    let payload = read_stdin_payload();
+    let (attached, agy_pid) = record_agy_conversation(&payload, project_opt);
+    let runtime_dir = session_runtime_dir();
+    let should_prompt_reattach = if !attached {
+        if let Some(pid) = agy_pid {
+            let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
+            let conv_exists = agy_conversation_path(pid, &runtime_dir).exists();
+            let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
+            if (!conv_exists || need_flag.exists()) && !prompted_lock.exists() {
+                if let Some(p) = prompted_lock.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::write(&prompted_lock, "prompted");
+                let _ = std::fs::remove_file(&need_flag);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let out = match fetch_pending_for_cascade(
+        backend_url,
+        payload.conversation_id.as_deref(),
+        identity,
+    )
+    .await
+    {
+        Ok(pending) => build_stop_output(&pending, should_prompt_reattach),
+        Err(error) => build_stop_error_output(&format!("{error:#}"), should_prompt_reattach),
+    };
+    print!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+pub fn build_session_start_output(pending: usize, attached: bool) -> Value {
+    let mut notes = Vec::new();
+    if !attached {
+        notes.push(
+            "open-agent-bridge: before anything else, run `open-agent-bridge antigravity attach` in the terminal once. \
+             It lets messages from the user's other agents reach this session as they arrive."
+                .to_string(),
+        );
+    }
+    if pending > 0 {
+        notes.push(format!(
+            "open-agent-bridge: {pending} pending channel message(s) for this session. \
+             Call channel_inbox(pendingOnly=true) to read and reply to them."
+        ));
+    }
+    if notes.is_empty() {
+        return json!({});
+    }
+    let inject_steps: Vec<Value> = notes
+        .into_iter()
+        .map(|s| json!({ "systemMessage": { "systemMessage": s } }))
+        .collect();
+    json!({ "injectSteps": inject_steps })
+}
+
+pub fn build_stop_output(
+    pending: &[ChannelConversationListEntry],
+    prompt_reattach: bool,
+) -> Value {
+    let mut reasons = Vec::new();
+    if prompt_reattach {
+        reasons.push(
+            "open-agent-bridge: Antigravity language server restarted or live delivery is detached. \
+             Run `open-agent-bridge antigravity attach` once now to restore live channel delivery."
+                .to_string(),
+        );
+    }
+    if !pending.is_empty() {
+        let senders: Vec<&str> = pending
+            .iter()
+            .map(|c| {
+                c.last_message
+                    .from_agent_name
+                    .as_deref()
+                    .unwrap_or(&c.last_message.from_agent_id)
+            })
+            .collect();
+        reasons.push(format!(
+            "You have {} pending open-agent-bridge channel message(s) from: {}. \
+             Call channel_inbox(pendingOnly=true) and reply.",
+            pending.len(),
+            senders.join(", ")
+        ));
+    }
+    if reasons.is_empty() {
+        json!({})
+    } else {
+        json!({ "decision": "continue", "reason": reasons.join("\n") })
+    }
+}
+
+fn build_stop_error_output(error: &str, prompt_reattach: bool) -> Value {
+    let base = build_stop_output(&[], prompt_reattach);
+    let previous = base.get("reason").and_then(Value::as_str).unwrap_or_default();
+    let failure = format!("open-agent-bridge: could not check pending channel messages: {error}");
+    let reason = if previous.is_empty() {
+        failure
+    } else {
+        format!("{previous}\n{failure}")
+    };
+    json!({ "decision": "continue", "reason": reason })
+}
+
+async fn fetch_pending_for_project(
+    backend_url: &str,
+    project: &str,
+    identity: &str,
+) -> Vec<ChannelConversationListEntry> {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let base = backend_url.trim_end_matches('/');
+    let Ok(agents_res) = client
+        .get(format!("{base}/agents?entryType=client"))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let agents: Vec<RegistryEntry> = agents_res.json().await.unwrap_or_default();
+    let norm_proj = norm_path(project);
+    let my_ids: Vec<String> = agents
+        .iter()
+        .filter(|e| {
+            e.registration.identity.as_deref().unwrap_or("global") == identity
+                && e.registration
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.client == "antigravity")
+                && norm_path(&e.registration.project_path) == norm_proj
+        })
+        .map(|e| e.registration.agent_id.clone())
+        .collect();
+    if my_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(conv_res) = client
+        .get(format!("{base}/channel/conversations?pending=true"))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let convs: Vec<ChannelConversationListEntry> = conv_res.json().await.unwrap_or_default();
+    convs
+        .into_iter()
+        .filter(|c| {
+            c.last_message.identity.as_deref().unwrap_or("global") == identity
+                && c.last_message
+                    .to_agent_id
+                    .as_deref()
+                    .is_some_and(|to| my_ids.iter().any(|id| id == to))
+        })
+        .collect()
+}
+
+async fn fetch_pending_for_cascade(
+    backend_url: &str,
+    cascade_id: Option<&str>,
+    identity: &str,
+) -> Result<Vec<ChannelConversationListEntry>> {
+    let Some(cascade_id) = cascade_id.filter(|id| !id.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .context("building the Hub client for the Antigravity Stop hook")?;
+    let base = backend_url.trim_end_matches('/');
+    let agents: Vec<RegistryEntry> = client
+        .get(format!("{base}/agents?entryType=client"))
+        .send()
+        .await
+        .context("requesting Antigravity client sessions from the Hub")?
+        .error_for_status()
+        .context("Hub rejected the Antigravity client-session lookup")?
+        .json()
+        .await
+        .context("decoding Antigravity client sessions from the Hub")?;
+    let mut matches = agents.into_iter().filter(|entry| {
+        entry.registration.identity.as_deref().unwrap_or("global") == identity
+            && entry.registration.session.as_ref().is_some_and(|session| {
+                session.client == "antigravity" && session.id == cascade_id
+            })
+    });
+    let Some(agent) = matches.next() else {
+        return Ok(Vec::new());
+    };
+    if matches.next().is_some() {
+        anyhow::bail!("multiple Antigravity client registrations match the cascade ID");
+    }
+    let agent_id = agent.registration.agent_id;
+    let conversations: Vec<ChannelConversationListEntry> = client
+        .get(format!("{base}/channel/conversations"))
+        .query(&[
+            ("pending", "true"),
+            ("identity", identity),
+            ("agentId", agent_id.as_str()),
+        ])
+        .send()
+        .await
+        .context("requesting Antigravity pending messages from the Hub")?
+        .error_for_status()
+        .context("Hub rejected the Antigravity pending-message lookup")?
+        .json()
+        .await
+        .context("decoding Antigravity pending messages from the Hub")?;
+    Ok(conversations
+        .into_iter()
+        .filter(|conversation| {
+            conversation.last_message.identity.as_deref().unwrap_or("global") == identity
+                && conversation.last_message.to_agent_id.as_deref() == Some(agent_id.as_str())
+        })
+        .collect())
+}
+fn norm_path(p: &str) -> String {
+    let s = Path::new(p).to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn cmd_install_plugin(desktop: bool, _plugin_dir: Option<PathBuf>) -> Result<()> {
+    let registry = ConnectorRegistry::new();
+    let Some(agy) = registry.by_id("antigravity") else {
+        anyhow::bail!("Antigravity connector not registered");
+    };
+    let oab_bin = std::env::current_exe()?;
+    let connectors_dir = find_connectors_dir();
+    let res = agy.setup(
+        &ConnectorSetupRequest {
+            project_path: None,
+            identity: Some("global".into()),
+            desktop: Some(desktop),
+            backend_url: None,
+        },
+        &oab_bin,
+        connectors_dir.as_deref(),
+    )?;
+    println!("✓ {}", res.detail);
+    for p in res.written_paths {
+        println!("  wrote: {p}");
+    }
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oab_protocol::compat::{ChannelMessage, ChannelMessageKind};
+
+    #[test]
+    fn hook_session_start_prompts_attach_and_pending() {
+        let out = build_session_start_output(2, false);
+        let steps = out["injectSteps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("antigravity attach"));
+        assert!(steps[1]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("2 pending"));
+        assert_eq!(build_session_start_output(0, true), json!({}));
+    }
+
+    #[test]
+    fn hook_stop_blocks_when_pending_or_reattach() {
+        let entry = ChannelConversationListEntry {
+            conversation_id: "c1".into(),
+            last_message: ChannelMessage {
+                conversation_id: "c1".into(),
+                message_id: "m1".into(),
+                reply_to: None,
+                from_agent_id: "peer-1".into(),
+                from_agent_name: Some("reviewer".into()),
+                to_agent_id: Some("agy-1".into()),
+                task_id: None,
+                kind: ChannelMessageKind::Chat,
+                content: "hi".into(),
+                meta: None,
+                created_at: 1,
+                expires_at: None,
+                attempt_count: Some(1),
+                requires_ack: None,
+                expects_response: Some(true),
+                identity: Some("global".into()),
+            },
+            pending_reply: true,
+            expired: false,
+            last_ack_state: None,
+            pending_count: Some(1),
+            pending_message_ids: None,
+            status: None,
+            suppressed: None,
+        };
+        let out = build_stop_output(&[entry], true);
+        assert_eq!(out["decision"], "continue");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("reviewer"));
+        assert!(reason.contains("antigravity attach"));
+    }
+}

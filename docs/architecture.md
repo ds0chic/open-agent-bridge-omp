@@ -1,209 +1,50 @@
-# Arquitectura
+# Open Agent Bridge V2 Architecture
 
-## Resumen
+Open Agent Bridge V2 is a strictly separated backend/frontend Rust multi-agent orchestration and session-healing system designed around **two explicit planes**.
 
-`open-agent-bridge` es una plataforma local para descubrimiento y comunicación entre agentes. El sistema se compone de:
-
-- `RegistryServer`: directorio central de agentes y bus de eventos para tiempo real.
-- `AgentServer`: endpoint por proyecto que expone Agent Card, RPC y WebSocket.
-- `A2AClient` y `RegistryClient`: clientes para interactuar con agentes y registry.
-- `McpAgentBridge`: adaptador que expone agentes y skills como herramientas MCP.
-- `dashboard/`: interfaz Vue que consume estado del registry y permite chat básico.
-
-## Componentes
-
-### RegistryServer
-
-Responsabilidades principales:
-
-- aceptar registro y desregistro de agentes
-- mantener heartbeat y salud en memoria
-- exponer lista de agentes por HTTP
-- emitir snapshot y eventos por WebSocket
-- servir el dashboard compilado si existe
-- recibir eventos de tareas desde agentes por `POST /events`
-
-Implementación principal:
-
-- [`src/registry/server.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/registry/server.ts)
-- [`src/registry/store.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/registry/store.ts)
-- [`src/registry/events.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/registry/events.ts)
-
-Política de salud actual:
-
-- heartbeat esperado cada 30 segundos desde el agente
-- agente marcado como `unhealthy` después de 90 segundos sin heartbeat
-- agente eliminado después de 5 minutos sin heartbeat
-
-### AgentServer
-
-Cada agente representa un proyecto local y expone:
-
-- Agent Card en `GET /.well-known/agent-card.json` (spec 0.3.0; `agent.json` como alias legacy)
-- JSON-RPC 2.0 en `POST /`
-- health check en `GET /health`
-- WebSocket en `WS /ws`
-
-Responsabilidades:
-
-- detectar tipo y nombre del proyecto
-- construir la Agent Card
-- registrar skills disponibles
-- ejecutar métodos A2A y métodos locales
-- registrar y mantener su presencia en el registry
-- publicar actualizaciones de tareas al registry
-
-Implementación principal:
-
-- [`src/agent/server.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/agent/server.ts)
-- [`src/agent/handlers.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/agent/handlers.ts)
-- [`src/agent/card.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/agent/card.ts)
-- [`src/agent/project-detector.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/agent/project-detector.ts)
-
-### Skills
-
-Las skills builtin se cargan desde `createDefaultRegistry()`:
-
-- `file-search`
-- `endpoint-find`
-- `code-query`
-- `prompt-execute`
-
-Framework y runtime:
-
-- [`src/skills/framework.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/skills/framework.ts)
-- [`src/skills/index.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/skills/index.ts)
-- [`src/skills/state-graph.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/skills/state-graph.ts)
-
-### MCP Adapter
-
-`McpAgentBridge` toma el estado del registry y lo traduce a:
-
-- meta-tools MCP
-- tools por skill y por agente
-- resources MCP
-- prompts MCP
-
-Puede funcionar en:
-
-- `stdio` para clientes MCP locales
-- HTTP/SSE para clientes remotos o pruebas
-
-Implementación:
-
-- [`src/mcp/adapter.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/mcp/adapter.ts)
-
-### Dashboard
-
-El dashboard Vue:
-
-- escucha el WebSocket del registry
-- muestra agentes y estados de salud
-- muestra eventos `task.update`
-- permite enviar `tasks/send` por HTTP a un agente
-
-Referencia:
-
-- [`docs/dashboard.md`](dashboard.md)
-- [`dashboard/ARCHITECTURE.md`](/Users/kevin/Documents/dev_projects/open-agent-bridge/dashboard/ARCHITECTURE.md)
-
-## Flujo principal
+## 1. Strict Backend / Frontend Separation
 
 ```text
-1. RegistryServer arranca en localhost:4999
-2. AgentServer arranca en un proyecto local
-3. AgentServer detecta tipo de proyecto y skills
-4. AgentServer se registra por POST /agents
-5. AgentServer manda heartbeat a /agents/:id/heartbeat
-6. Dashboard y clientes consultan /agents o se suscriben a /ws
-7. Un cliente envia tareas por POST / al agente
-8. El agente ejecuta la skill y publica task.update a /events
-9. El registry retransmite task.update a los dashboards por /ws
+open-agent-bridge-v2/
+├── backend/                     # Independent Cargo workspace (0 GUI crates)
+│   └── crates/
+│       ├── oab-protocol/        # Shared DTOs: API, V1/Herdr compat, MCP tool schemas
+│       ├── oab-sys/             # Win32 process tree, PID creation token, Named Pipes
+│       ├── oab-store/           # SQLite WAL persistence (messages, ACKs, archive, metadata)
+│       ├── oab-connectors/      # Pluggable HarnessConnector trait + 7 harness drivers
+│       ├── oab-server/          # Headless Axum server: REST + WS + Streamable HTTP /mcp
+│       └── oab-cli/             # `oab` / `open-agent-bridge` CLI + stdio MCP + wrappers
+│
+├── frontend/                    # Independent Cargo workspace (0 DB / Axum / Win32 deps)
+│   └── src/
+│       ├── api_client.rs        # Pure reqwest + tokio-tungstenite HTTP/WS client
+│       ├── state.rs             # Panel state & filter/parity helpers
+│       └── ui/                  # egui tabs (Sessions, Conversations, Harness Center)
+│
+├── connectors/                  # Connector assets copied beside backend binaries
+├── dsh/                         # DSH Electron/Node bridge client
+└── integrations/herdr/          # Herdr workspace-status mod (V1 HTTP compat)
 ```
 
-## Protocolos y contratos
+### Verification of Isolation
+- `backend/` never pulls `eframe`, `egui`, or windowing crates; `oab-server.exe` runs headless (`--headless`, `--port 4999`) for servers, orchestrators, CI, and CLI-only users (**"可以只接后端"**).
+- `frontend/` depends solely on `oab-protocol` for shared DTOs and talks to any `oab-server` URL over HTTP/WS, configurable at startup (`--backend-url`) or live in the panel top bar.
 
-### Registry HTTP
+## 2. Why Two Planes? (Tool Plane vs. Wake Plane)
 
-Endpoints:
+1. **Tool Plane (`POST /mcp` or `oab mcp start`)**:
+   Exposes all 15 agent operations (`hub_status`, `find_sessions`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`, etc.).
+   - An orchestrator or script connecting *only* to `POST http://127.0.0.1:4999/mcp` can inspect sessions, route messages, manage metadata, archive/revive threads, and install connectors without any GUI or local stdio wrapper.
+2. **Wake & Session-Binding Plane (`HarnessConnector`)**:
+   Standard MCP is strictly request/response initiated by the client; an idle Coding Agent sleeps between user turns and never polls MCP unprompted. Each Harness therefore requires its own local connector to wake sleeping sessions and bind the exact OS PID + native session ID (see `docs/harness-connectors.md`).
 
-- `POST /agents`
-- `DELETE /agents/:id`
-- `POST /agents/:id/heartbeat`
-- `GET /agents`
-- `GET /agents/:id`
-- `GET /health`
-- `POST /events`
+## 3. Session Identity, Exact Addressing, and Self-Healing
 
-### Registry WebSocket
-
-Endpoint:
-
-- `WS /ws`
-
-Mensajes emitidos:
-
-- `snapshot`
-- `agent.registered`
-- `agent.deregistered`
-- `agent.heartbeat`
-- `agent.unhealthy`
-- `agent.removed`
-- `task.update`
-
-### Agent HTTP
-
-Endpoints:
-
-- `GET /.well-known/agent-card.json` (y `agent.json` como alias legacy)
-- `POST /`
-- `GET /health`
-
-### Agent WebSocket
-
-Endpoint:
-
-- `WS /ws`
-
-Comportamiento actual:
-
-- al conectar, el servidor envia `agent.hello`
-- el cliente puede mandar JSON-RPC
-- el servidor responde por el mismo socket
-
-## Tipos centrales
-
-Los contratos publicos principales viven en:
-
-- [`src/types/a2a.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/a2a.ts)
-- [`src/types/jsonrpc.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/jsonrpc.ts)
-- [`src/types/messages.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/messages.ts)
-- [`src/types/skills.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/skills.ts)
-
-Tipos clave:
-
-- `AgentCard`
-- `AgentSkill`
-- `Task`
-- `TaskStatus`
-- `JsonRpcRequest`
-- `JsonRpcResponse`
-- `RegistryEntry`
-- `SkillDefinition`
-- `SkillContext`
-
-## Decisiones de diseño visibles en el código
-
-- Todo el sistema esta optimizado para uso local y simple descubrimiento entre procesos.
-- El registry usa memoria en proceso; no hay persistencia.
-- La comunicación entre agentes y dashboard se apoya en HTTP + WebSocket, no en colas externas.
-- MCP es una capa adaptadora; no es el nucleo del sistema.
-- El dashboard depende del registry como fuente unica de verdad para agentes y trazas.
-
-## Limitaciones actuales
-
-- No hay autenticación.
-- No hay almacenamiento persistente de agentes, tareas ni trazas.
-- El streaming de tareas A2A no esta cerrado de punta a punta.
-- `StateGraph` no implementa un motor completo de convergencia y fan-in.
-- La detección de proyecto es heurística por archivos conocidos.
+- Every discovered session (online, Hub-surrogate, dropped-but-recoverable, or awaiting attach) carries:
+  - full `agentId` and native session id, the only accepted addresses. `#shortId` (last 8 chars of `agentId`) is a display label and is never resolved; neither are PIDs, names, harness aliases or project substrings
+  - OS `pid`, `hostPid`, and `processChain` (via Win32 `CreateToolhelp32Snapshot` + `GetProcessTimes` `creationToken` zombie/PID-reuse protection)
+  - `BridgeState`: `online | surrogate_online | dropped_recoverable | needs_attach | unbridged`
+- `oab heal` / `POST /api/v1/heal` / `heal_session`:
+  - Rebinds live OS sidecar pipes directly onto a Hub surrogate (`surrogate://hub`) when the stdio MCP client dropped.
+  - Arms `agy-need-attach-<pid>.flag` once per `language_server` PID when Antigravity's CSRF restarted.
+  - Optional `gc=true` removes stale sidecars for dead PIDs and reaps dead surrogate registrations.

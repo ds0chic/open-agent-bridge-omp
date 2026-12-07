@@ -28,6 +28,7 @@ if (!globalThis[KEY]) {
 
 	const env = {
 		DSH_OPEN_AGENT_BRIDGE_DIR: bridge,
+		DSH_BRIDGE_BACKEND: "standalone",
 		HOME: home,
 		USERPROFILE: home,
 		DSH_HOME: dshHome,

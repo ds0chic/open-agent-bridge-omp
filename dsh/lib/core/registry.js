@@ -177,7 +177,7 @@ export async function startRegistry({ store, port = DEFAULT_PORT, host = "127.0.
 		const route = `${req.method} ${url.pathname}`;
 		try {
 			if (route === "GET /health") {
-				return json(res, 200, { status: "ok", sessions: store.listSessions().length, connections: connections.size });
+				return json(res, 200, { status: "ok", product: "dsh-bridge", protocolMajor: 1, sessions: store.listSessions().length, connections: connections.size });
 			}
 			if (route === "GET /stats") {
 				return json(res, 200, { ...store.stats(), connections: connections.size });

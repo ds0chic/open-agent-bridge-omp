@@ -24,6 +24,8 @@ import socket
 import subprocess
 import sys
 import threading
+import urllib.request
+import urllib.error
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -39,8 +41,8 @@ STATUS_PORT = 47001
 NO_WINDOW = 0x08000000
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 # Machine settings live beside this file: relay.json {"vps": "user@host",
-# "oab": "<open-agent-bridge>/dist/cli/index.js", "key": "~/.ssh/<key>" (optional)}.
-with open(os.path.join(ROOT, "relay.json"), encoding="utf-8") as _f:
+# "oab": "<open-agent-bridge>/dist/bin/oab-server.exe", "key": "~/.ssh/<key>" (optional)}.
+with open(os.path.join(ROOT, "relay.json"), encoding="utf-8-sig") as _f:
     CONFIG = json.load(_f)
 SSH = ["ssh.exe", "-v", "-i", os.path.expanduser(CONFIG.get("key", r"~\.ssh\id_herdr_vps")), "-N",
        "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
@@ -356,21 +358,27 @@ registry = [None]
 
 def registry_loop():
     """Keeps the open-agent-bridge registry up while herdr-core runs."""
-    import shutil
-    node = shutil.which("node")
-    if not node or not os.path.exists(OAB):
-        log(f"registry keeper off: node={node} oab={os.path.exists(OAB)}")
+    if os.path.basename(OAB).lower() != "oab-server.exe" or not os.path.isfile(OAB):
+        log("registry keeper requires the installed V2 oab-server.exe")
         return
     while not stopping.is_set():
         owner = port_owner(REGISTRY_PORT)
         if owner and owner != (registry[0].pid if registry[0] else None):
-            log(f"registry served by pid={owner}; waiting for it to end")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{REGISTRY_PORT}/health", timeout=2) as response:
+                    health = json.load(response)
+                if health.get("product") != "open-agent-bridge" or health.get("protocolMajor") != 2:
+                    raise ValueError("different backend product or protocol")
+            except (ValueError, OSError) as error:
+                log(f"port {REGISTRY_PORT} belongs to another or unhealthy service: {error}")
+                return
+            log(f"V2 registry served by pid={owner}; waiting for it to end")
             wait_pid(owner)
             log(f"registry pid={owner} ended")
             time.sleep(1)  # let a client's restart race settle; the loop rechecks the port
             continue
         out = open(os.path.join(ROOT, "registry.log"), "ab")
-        registry[0] = subprocess.Popen([node, OAB, "registry", "start", "--port", str(REGISTRY_PORT)],
+        registry[0] = subprocess.Popen([OAB, "--headless", "--port", str(REGISTRY_PORT)],
                                        creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
                                        stdout=out, stderr=out)
         out.close()

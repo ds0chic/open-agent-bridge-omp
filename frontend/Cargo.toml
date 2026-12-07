@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "oab-panel"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "oab-panel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+futures-util = "0.3"
+oab-protocol = { path = "../backend/crates/oab-protocol" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-tungstenite = "0.26"
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["net", "io-util"] }

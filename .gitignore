@@ -27,6 +27,9 @@ coverage/
 # Build artifacts
 dist/
 .dist/
+/target/
+/backend/target/
+/frontend/target/
 
 # Git worktrees
 .worktrees/

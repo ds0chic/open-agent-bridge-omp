@@ -1,0 +1,978 @@
+use anyhow::Result;
+use futures_util::{SinkExt, StreamExt};
+use oab_connectors::prompt::build_injection_prompt;
+use oab_connectors::{
+    build_stable_client_agent_id, BoundSession, ConnectorRegistry, HostContext, PipeOutcomeKind,
+};
+use oab_protocol::compat::{
+    AgentCapabilities, AgentCard, AgentRegistration, ChannelDeliveryState, ChannelMessage,
+    ClientInfo, SessionInfo, SessionTransport, DELIVERY_UNKNOWN, PRE_NATIVE_FAILURE,
+};
+use oab_protocol::mcp::mcp_tool_definitions;
+use oab_sys::proc_tree::{local_hostname, parent_pid, ProcessSnapshot};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{ AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Notify, RwLock};
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+#[derive(Debug, Clone)]
+pub struct McpOptions {
+    pub backend_url: String,
+    pub project_path: String,
+    pub identity: String,
+    pub host_pid: Option<u32>,
+    pub auto_start_backend: bool,
+}
+
+pub struct BridgeRuntime {
+    opts: McpOptions,
+    connectors: Arc<ConnectorRegistry>,
+    http: reqwest::Client,
+    host_pid: u32,
+    client_name: RwLock<String>,
+    client_version: RwLock<String>,
+    resolved_project_path: RwLock<String>,
+    client_agent_id: RwLock<Option<String>>,
+    native_session: RwLock<Option<BoundSession>>,
+    registered: AtomicBool,
+    /// Signalled after a rebind so the WS loop re-identifies under the new id at once
+    /// instead of at its next 15 s identify tick (RC-4, OPUS-08).
+    rebound: Notify,
+}
+
+impl BridgeRuntime {
+    pub fn new(opts: McpOptions) -> Arc<Self> {
+        let host_pid = opts.host_pid.unwrap_or_else(|| {
+            let snap = ProcessSnapshot::capture();
+            let ppid = parent_pid();
+            snap.find_non_shell_ancestor(ppid, 6)
+                .map(|n| n.pid)
+                .unwrap_or(ppid)
+        });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("reqwest client");
+        let project = opts.project_path.clone();
+        Arc::new(Self {
+            opts,
+            connectors: Arc::new(ConnectorRegistry::new()),
+            http,
+            host_pid,
+            client_name: RwLock::new("unknown".into()),
+            client_version: RwLock::new("0.0.0".into()),
+            resolved_project_path: RwLock::new(project),
+            client_agent_id: RwLock::new(None),
+            native_session: RwLock::new(None),
+            registered: AtomicBool::new(false),
+            rebound: Notify::new(),
+        })
+    }
+
+
+    pub async fn refresh_host_binding(&self) -> bool {
+        let cname = self.client_name.read().await.clone();
+        let proj = self.resolved_project_path.read().await.clone();
+        let env_map: HashMap<String, String> = std::env::vars().collect();
+        let Some(driver) = self.connectors.match_mcp_client(&cname, &env_map) else {
+            return false;
+        };
+        let ctx = HostContext::from_current_env(self.host_pid, Some(proj.clone()));
+        let new_bound = driver.resolve_host_session(&ctx).await;
+        let old_sid = self
+            .native_session
+            .read()
+            .await
+            .as_ref()
+            .map(|b| b.session_id.clone());
+        let new_sid = new_bound.as_ref().map(|b| b.session_id.clone());
+        let changed = old_sid != new_sid || self.client_agent_id.read().await.is_none();
+
+        if let Some(bound) = new_bound {
+            if let Some(bp) = &bound.project_path {
+                if !bp.is_empty() {
+                    *self.resolved_project_path.write().await = bp.clone();
+                }
+            }
+            let effective_proj = self.resolved_project_path.read().await.clone();
+            let stable = build_stable_client_agent_id(
+                &cname,
+                &effective_proj,
+                &self.opts.identity,
+                &bound.session_id,
+            );
+            *self.native_session.write().await = Some(bound);
+            *self.client_agent_id.write().await = Some(stable);
+        } else if changed {
+            *self.native_session.write().await = None;
+            let fallback = build_stable_client_agent_id(
+                &cname,
+                &proj,
+                &self.opts.identity,
+                &format!("pid-{}", self.host_pid),
+            );
+            *self.client_agent_id.write().await = Some(fallback);
+        }
+
+        changed
+    }
+
+    async fn build_registration(&self) -> Option<AgentRegistration> {
+        let agent_id = self.client_agent_id.read().await.clone()?;
+        let cname = self.client_name.read().await.clone();
+        let cver = self.client_version.read().await.clone();
+        let project_path = self.resolved_project_path.read().await.clone();
+        let bound = self.native_session.read().await.clone();
+        let project_name = Path::new(&project_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+
+        let (session, session_status, name) = match &bound {
+            Some(b) => (
+                Some(SessionInfo {
+                    client: b.harness.clone(),
+                    id: b.session_id.clone(),
+                    name: b.name.clone(),
+                    remarks: b.remarks.clone(),
+                    transport: Some(b.transport.clone()),
+                }),
+                Some("bound".to_string()),
+                b.name.clone().unwrap_or_else(|| project_name.clone()),
+            ),
+            None => (
+                Some(SessionInfo {
+                    client: cname.clone(),
+                    id: String::new(),
+                    name: None,
+                    remarks: None,
+                    transport: Some(SessionTransport {
+                        kind: "stdio".into(),
+                        endpoint: None,
+                    }),
+                }),
+                Some("unbound".to_string()),
+                project_name.clone(),
+            ),
+        };
+
+        let base = self.opts.backend_url.trim_end_matches('/');
+        let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
+        Some(AgentRegistration {
+            agent_id,
+            name,
+            url: String::new(),
+            ws_url,
+            port: 0,
+            project_path,
+            project_name,
+            project_type: "unknown".into(),
+            card: AgentCard {
+                name: cname.clone(),
+                description: format!("{cname} MCP session"),
+                url: String::new(),
+                version: "2.0.0".into(),
+                capabilities: AgentCapabilities::default(),
+                skills: vec![],
+                default_input_modes: None,
+                default_output_modes: None,
+            },
+            registered_at: chrono::Utc::now().timestamp_millis(),
+            entry_type: Some("client".into()),
+            identity: Some(self.opts.identity.clone()),
+            client_info: Some(ClientInfo {
+                client_name: cname,
+                client_version: cver,
+            }),
+            session,
+            session_status,
+            pid: Some(self.host_pid),
+            host: Some(local_hostname()),
+        })
+    }
+
+    async fn register_with_backend(&self) -> Result<()> {
+        let Some(reg) = self.build_registration().await else {
+            return Ok(());
+        };
+        let url = format!(
+            "{}/agents/register",
+            self.opts.backend_url.trim_end_matches('/')
+        );
+        self.http.post(url).json(&reg).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Re-resolve the native session; when it changed (or initial registration had not yet
+    /// reached the hub), register the id and notify the WS loop to re-identify (OPUS-08, OPUS-16).
+    pub async fn rebind_if_changed(&self) -> Result<()> {
+        if self.refresh_host_binding().await {
+            self.registered.store(false, Ordering::SeqCst);
+        }
+        if !self.registered.load(Ordering::SeqCst) {
+            self.register_with_backend().await?;
+            self.registered.store(true, Ordering::SeqCst);
+            self.rebound.notify_one();
+        }
+        Ok(())
+    }
+
+    /// `actor_id` is the id the message was addressed to: the hub accepts an ACK only
+    /// from the message's target.
+    async fn post_ack(
+        &self,
+        msg: &ChannelMessage,
+        actor_id: &str,
+        state: ChannelDeliveryState,
+        detail: String,
+    ) -> Result<()> {
+        let body = json!({
+            "conversationId": msg.conversation_id,
+            "messageId": msg.message_id,
+            "state": state,
+            "actorId": actor_id,
+            "actorType": "client",
+            "timestamp": chrono::Utc::now().timestamp_millis(),
+            "detail": detail,
+            "attemptCount": msg.attempt_count,
+        });
+        let url = format!("{}/channel/ack", self.opts.backend_url.trim_end_matches('/'));
+        self.http.post(url).json(&body).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn handle_incoming_message(&self, msg: ChannelMessage, relayed: bool) {
+        if let Err(e) = self.rebind_if_changed().await {
+            eprintln!("[oab-mcp] registration failed: {e:#}");
+        } else if let Err(e) = self.deliver_incoming(msg, relayed).await {
+            eprintln!("[oab-mcp] ACK failed: {e:#}");
+        }
+    }
+
+    async fn deliver_incoming(&self, msg: ChannelMessage, relayed: bool) -> Result<()> {
+        let my_id = self
+            .client_agent_id
+            .read()
+            .await
+            .clone()
+            .expect("only an identified connection receives channel messages, and identifying needs an id");
+        if msg.from_agent_id == my_id {
+            return Ok(());
+        }
+        // Mail for an id this connector held before a rebind fails explicitly; it is
+        // never injected into the new session nor dropped in silence (RC-4, OPUS-07/08).
+        let actor = msg.to_agent_id.clone().unwrap_or_else(|| my_id.clone());
+        if actor != my_id {
+            return self.post_ack(
+                &msg,
+                &actor,
+                ChannelDeliveryState::Failed,
+                format!("{PRE_NATIVE_FAILURE} {actor} was rebound to {my_id}; the message was not injected."),
+            )
+            .await;
+        }
+        let Some(bound) = self.native_session.read().await.clone() else {
+            return self.post_ack(
+                &msg,
+                &actor,
+                ChannelDeliveryState::Failed,
+                format!("{PRE_NATIVE_FAILURE} {actor} has no bound native session."),
+            )
+            .await;
+        };
+        if let Some(target_sid) = msg
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("targetSessionId"))
+            .and_then(|v| v.as_str())
+        {
+            if target_sid != bound.session_id {
+                return self.post_ack(
+                    &msg,
+                    &actor,
+                    ChannelDeliveryState::Failed,
+                    format!(
+                        "{PRE_NATIVE_FAILURE} Target session {target_sid} != active session {}",
+                        bound.session_id
+                    ),
+                )
+                .await;
+            }
+        }
+
+        self.post_ack(
+            &msg,
+            &actor,
+            ChannelDeliveryState::DeliveredToBridge,
+            "Received by local MCP connector".into(),
+        )
+        .await?;
+
+        let prompt = build_injection_prompt(&msg, "reply (open-agent-bridge MCP tool)", relayed);
+        let outcome = self
+            .connectors
+            .deliver_turn(&bound.harness, &bound.endpoint, &msg.message_id, &prompt)
+            .await;
+        if outcome.ok {
+            self.post_ack(&msg, &actor, ChannelDeliveryState::DisplayedToClient, outcome.detail)
+                .await
+        } else {
+            let prefix = match outcome.kind {
+                PipeOutcomeKind::Unknown => DELIVERY_UNKNOWN,
+                _ => PRE_NATIVE_FAILURE,
+            };
+            self.post_ack(
+                &msg,
+                &actor,
+                ChannelDeliveryState::Failed,
+                format!("{prefix} {}", outcome.detail),
+            )
+            .await
+        }
+    }
+
+    pub async fn activate_and_spawn_loops(self: Arc<Self>, cname: String, cver: String) {
+        *self.client_name.write().await = cname;
+        *self.client_version.write().await = cver;
+        if let Err(e) = crate::ensure_backend(&self.http, &self.opts.backend_url, self.opts.auto_start_backend, None).await {
+            eprintln!("[oab-mcp] backend unavailable at startup (will retry in background): {e:#}");
+        }
+        if let Err(e) = self.rebind_if_changed().await {
+            eprintln!("[oab-mcp] initial register: {e:#}");
+        }
+
+        // Watcher: re-bind session when IDE/CLI creates or updates native session record
+        let rt_watch = Arc::clone(&self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut last_err: Option<String> = None;
+            loop {
+                ticker.tick().await;
+                match rt_watch.rebind_if_changed().await {
+                    Ok(()) => last_err = None,
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if last_err.as_deref() != Some(msg.as_str()) {
+                            eprintln!("[oab-mcp] rebind: {msg}");
+                            last_err = Some(msg);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Heartbeat every 20s
+        let rt_hb = Arc::clone(&self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(20));
+            loop {
+                ticker.tick().await;
+                if let Some(aid) = rt_hb.client_agent_id.read().await.clone() {
+                    let url = format!(
+                        "{}/agents/{}/heartbeat",
+                        rt_hb.opts.backend_url.trim_end_matches('/'),
+                        aid
+                    );
+                    if let Ok(r) = rt_hb.http.post(url).send().await {
+                        if r.status() == reqwest::StatusCode::NOT_FOUND {
+                            if let Err(e) = rt_hb.register_with_backend().await { eprintln!("[oab-mcp] register: {e:#}"); }
+                        }
+                    }
+                }
+            }
+        });
+
+        // WS event receiver for inbound channel.message
+        let rt_ws = Arc::clone(&self);
+        tokio::spawn(async move {
+            let mut backoff_ms = 250u64;
+            loop {
+                let ws_url = format!(
+                    "{}/ws",
+                    rt_ws
+                        .opts
+                        .backend_url
+                        .trim_end_matches('/')
+                        .replacen("http", "ws", 1)
+                );
+                if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
+                    backoff_ms = 250;
+                    let _ = rt_ws.refresh_host_binding().await;
+                    // The hub dropped this client's registration when the previous
+                    // connection closed; register again before identifying (RC-4, OPUS-16).
+                    match rt_ws.register_with_backend().await {
+                        Ok(()) => rt_ws.registered.store(true, Ordering::SeqCst),
+                        Err(e) => eprintln!("[oab-mcp] register: {e:#}"),
+                    }
+                    if let Some(aid) = rt_ws.client_agent_id.read().await.clone() {
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({ "type": "identify", "agentId": aid })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    let mut hb = tokio::time::interval(Duration::from_secs(15));
+                    loop {
+                        tokio::select! {
+                            _ = rt_ws.rebound.notified() => {
+                                if let Some(aid) = rt_ws.client_agent_id.read().await.clone() {
+                                    if ws.send(WsMsg::Text(json!({ "type": "identify", "agentId": aid }).to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ = hb.tick() => {
+                                if let Some(aid) = rt_ws.client_agent_id.read().await.clone() {
+                                    if ws.send(WsMsg::Text(json!({ "type": "identify", "agentId": aid }).to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            frame = ws.next() => {
+                                match frame {
+                                    Some(Ok(WsMsg::Text(txt))) => {
+                                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                            let ev = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                                            if ev == "error" {
+                                                eprintln!("[oab-mcp] hub refused a frame: {}", v["error"]);
+                                            }
+                                            if ev == "channel.message" {
+                                                if let Ok(msg) = serde_json::from_value::<ChannelMessage>(v["data"].clone()) {
+                                                    rt_ws.handle_incoming_message(msg, false).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(_)) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5_000);
+            }
+        });
+    }
+
+    async fn delegate_to_backend_mcp(&self, name: &str, args: Value) -> Value {
+        let url = format!("{}/mcp", self.opts.backend_url.trim_end_matches('/'));
+        let caller_id = self.client_agent_id.read().await.clone();
+        let proj_path_val = self.resolved_project_path.read().await.clone();
+        let caller_name = self
+            .native_session
+            .read()
+            .await
+            .as_ref()
+            .and_then(|b| b.name.clone())
+            .or_else(|| {
+                Some(
+                    Path::new(&proj_path_val)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("oab")
+                        .to_string(),
+                )
+            });
+
+        let mut req = self.http.post(url).json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": args
+            }
+        }));
+        if let Some(cid) = caller_id {
+            req = req.header("x-oab-agent-id", cid);
+        }
+        if let Some(cname) = caller_name {
+            req = req.header("x-oab-agent-name", cname);
+        }
+        match req.send().await {
+            Ok(res) => {
+                let status = res.status();
+                let val: Value = res.json().await.unwrap_or_default();
+                if status.is_success() {
+                    val.get("result").cloned().unwrap_or(val)
+                } else {
+                    json!({
+                        "content": [{ "type": "text", "text": format!("Backend /mcp HTTP {status}: {val}") }],
+                        "isError": true
+                    })
+                }
+            }
+            Err(e) => json!({
+                "content": [{ "type": "text", "text": format!("Backend /mcp unreachable ({}): {e}", self.opts.backend_url) }],
+                "isError": true
+            }),
+        }
+    }
+}
+
+pub async fn run_mcp_stdio(opts: McpOptions) -> Result<()> {
+    run_mcp_streams(opts, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+pub async fn run_mcp_streams<R, W>(opts: McpOptions, reader: R, mut writer: W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let runtime = BridgeRuntime::new(opts);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(line) = out_rx.recv().await {
+            if writer.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if writer.write_all(b"\n").await.is_err() {
+                break;
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    let mut lines = BufReader::new(reader);
+    let mut line = String::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut initialized = false;
+    let read_result = loop {
+        match oab_sys::pipe_io::bounded_line(&mut lines, &mut line, oab_sys::pipe_io::MAX_LINE).await {
+            Ok(0) => break Ok(()), Err(e) => break Err(e), Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            "initialize" => {
+                let cname = params
+                    .get("clientInfo")
+                    .and_then(|c| c.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let cver = params
+                    .get("clientInfo")
+                    .and_then(|c| c.get("version"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0.0.0")
+                    .to_string();
+                if let Some(root_uri) = params
+                    .get("roots")
+                    .and_then(|r| r.get(0))
+                    .and_then(|r| r.get("uri"))
+                    .and_then(|u| u.as_str())
+                {
+                    if let Some(p) = decode_file_uri(root_uri) {
+                        *runtime.resolved_project_path.write().await = p;
+                    }
+                }
+                if !initialized {
+                    initialized = true;
+                    let rt = Arc::clone(&runtime);
+                    tokio::spawn(async move { rt.activate_and_spawn_loops(cname, cver).await; });
+                }
+
+                if let Some(id_val) = id {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18"),
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": { "name": "open-agent-bridge", "version": "2.0.0" }
+                        }
+                    });
+                    let _ = out_tx.send(resp.to_string()).await;
+                }
+            }
+            "notifications/initialized" => {}
+            "ping" => {
+                if let Some(id_val) = id {
+                    let _ = out_tx.send(json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }).to_string()).await;
+                }
+            }
+            "tools/list" => {
+                if let Some(id_val) = id {
+                    let _ = out_tx.send(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": { "tools": mcp_tool_definitions() }
+                        })
+                        .to_string(),
+                    ).await;
+                }
+            }
+            "tools/call" => {
+                let rt = Arc::clone(&runtime);
+                let tx = out_tx.clone();
+                let permit = permits.clone().acquire_owned().await.expect("semaphore stays open");
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    if let Err(e) = rt.rebind_if_changed().await {
+                        eprintln!("[oab-mcp] rebind: {e:#}");
+                    }
+                    if args.get("identity").is_none() {
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.insert("identity".into(), json!(rt.opts.identity));
+                        }
+                    }
+                    if tool_name == "session_info" || tool_name == "manage_session" {
+                        // Ensure local stdio client updates its own registration immediately if metadata changed
+                        let res = rt.delegate_to_backend_mcp(tool_name, args.clone()).await;
+                        if tool_name == "session_info"
+                            && res.get("isError").is_none()
+                            && (args.get("name").is_some() || args.get("remarks").is_some())
+                        {
+                            if let Some(bound) = rt.native_session.write().await.as_mut() {
+                                if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+                                    bound.name = Some(n.to_string());
+                                }
+                                if let Some(r) = args.get("remarks").and_then(|v| v.as_str()) {
+                                    bound.remarks = Some(r.to_string());
+                                }
+                            }
+                            if let Err(e) = rt.register_with_backend().await {
+                                eprintln!("[oab-mcp] register: {e:#}");
+                            }
+                        }
+                        if let Some(id_val) = id {
+                            let _ = tx.send(
+                                json!({ "jsonrpc": "2.0", "id": id_val, "result": res }).to_string(),
+                            ).await;
+                        }
+                        return;
+                    }
+                    let result = rt.delegate_to_backend_mcp(tool_name, args).await;
+                    if let Some(id_val) = id {
+                        let _ = tx.send(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id_val,
+                                "result": result
+                            })
+                            .to_string(),
+                        ).await;
+                    }
+                });
+            }
+            _ => {
+                if let Some(id_val) = id {
+                    let _ = out_tx.send(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                        })
+                        .to_string(),
+                    ).await;
+                }
+            }
+        }
+    };
+
+    if let Some(aid) = runtime.client_agent_id.read().await.clone() {
+        let _ = runtime
+            .http
+            .delete(format!(
+                "{}/agents/{}",
+                runtime.opts.backend_url.trim_end_matches('/'),
+                aid
+            ))
+            .send()
+            .await;
+    }
+    drop(out_tx);
+    writer_task.await?;
+    Ok(read_result?)
+}
+
+fn decode_file_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut decoded = rest.replace("%20", " ").replace("%3A", ":").replace("%3a", ":");
+    #[cfg(windows)]
+    {
+        if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+            decoded = decoded[1..].to_string();
+        }
+        decoded = decoded.replace('/', "\\");
+    }
+    Some(decoded)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_file_uri_handles_windows_drive() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                decode_file_uri("file:///C:/work/my%20proj").as_deref(),
+                Some("C:\\work\\my proj")
+            );
+        }
+        assert!(decode_file_uri("http://example.com").is_none());
+    }
+
+    /// A fake hub that records every POST body sent to `/channel/ack`.
+    async fn ack_recorder() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.starts_with("POST /channel/ack") {
+                    let body = req.split("\r\n\r\n").nth(1).unwrap();
+                    sink.lock().unwrap().push(serde_json::from_str::<Value>(body).unwrap());
+                }
+                sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+        });
+        (base, seen)
+    }
+
+    fn message_to(to: &str) -> ChannelMessage {
+        serde_json::from_value(json!({
+            "conversationId": "c-rc4", "messageId": format!("m-{to}"), "fromAgentId": "rc4-sender",
+            "toAgentId": to, "content": "hi", "createdAt": 1
+        }))
+        .unwrap()
+    }
+
+    /// RC-4 (OPUS-07/08): mail the connector cannot inject is acknowledged as failed by the
+    /// id it was addressed to, instead of being dropped without a trace.
+    #[tokio::test]
+    async fn undeliverable_mail_is_acked_failed_by_its_addressee() {
+        let (base, seen) = ack_recorder().await;
+        let rt = BridgeRuntime::new(McpOptions {
+            backend_url: base,
+            project_path: ".".into(),
+            identity: "global".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        });
+        *rt.client_agent_id.write().await = Some("client-claude-rc4new".into());
+
+        rt.deliver_incoming(message_to("client-claude-rc4old"), false).await.unwrap();
+        rt.deliver_incoming(message_to("client-claude-rc4new"), false).await.unwrap();
+
+        let acks = seen.lock().unwrap().clone();
+        assert_eq!(acks.len(), 2, "{acks:?}");
+        assert_eq!(acks[0]["actorId"], "client-claude-rc4old");
+        assert_eq!(acks[0]["state"], "failed");
+        assert!(acks[0]["detail"].as_str().unwrap().starts_with(PRE_NATIVE_FAILURE));
+        assert_eq!(acks[1]["actorId"], "client-claude-rc4new");
+        assert_eq!(acks[1]["state"], "failed");
+        assert!(acks[1]["detail"].as_str().unwrap().contains("no bound native session"));
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_initialize_and_tools_list_work() {
+        let reqs = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"1.0\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+        );
+        let (writer, mut reader) = tokio::io::duplex(8192);
+        let opts = McpOptions {
+            backend_url: "http://127.0.0.1:1".into(),
+            project_path: ".".into(),
+            identity: "global".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        };
+        run_mcp_streams(opts, reqs.as_bytes(), writer).await.unwrap();
+        let mut text = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut text)
+            .await
+            .unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "open-agent-bridge");
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
+    }
+
+    #[tokio::test]
+    async fn r4_opus_08_and_r3_03_tool_call_rebinds_and_injects_identity_for_session_info() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = raw.lines().next().unwrap_or("").to_string();
+                let body = raw
+                    .split("\r\n\r\n")
+                    .nth(1)
+                    .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                    .unwrap_or(Value::Null);
+                rec_clone.lock().unwrap().push((first_line.clone(), body.clone()));
+                let resp_body = if first_line.starts_with("GET /health") {
+                    r#"{"status":"ok","product":"open-agent-bridge","protocolMajor":2}"#.to_string()
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "content": [{ "type": "text", "text": "ok" }] }
+                    })
+                    .to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let reqs = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"2.0\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_info\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"manage_session\",\"arguments\":{\"action\":\"inspect\"}}}\n"
+        );
+        let (writer, mut reader) = tokio::io::duplex(8192);
+        let opts = McpOptions {
+            backend_url: base.clone(),
+            project_path: ".".into(),
+            identity: "team-r4".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        };
+        run_mcp_streams(opts, reqs.as_bytes(), writer).await.unwrap();
+        let mut out = String::new();
+        reader.read_to_string(&mut out).await.unwrap();
+
+        let calls = recorded.lock().unwrap().clone();
+        // OPUS-08: tools/call registered with backend immediately via rebind_if_changed
+        assert!(
+            calls.iter().any(|(line, _)| line.starts_with("POST /agents/register")),
+            "expected immediate POST /agents/register on tools/call, got {calls:?}"
+        );
+        // R3-03: both session_info and manage_session received the non-default identity
+        let mcp_calls: Vec<&Value> = calls
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /mcp"))
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(mcp_calls.len(), 2, "{calls:?}");
+        for b in mcp_calls {
+            assert_eq!(b["params"]["arguments"]["identity"], "team-r4", "{b}");
+        }
+
+        // OPUS-08 direct check: when session changes on a live runtime, rebind_if_changed
+        // registers AND notifies `rebound` immediately instead of swallowing `changed == true`.
+        recorded.lock().unwrap().clear();
+        let rt2 = BridgeRuntime::new(McpOptions {
+            backend_url: base,
+            project_path: ".".into(),
+            identity: "team-r4".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        });
+        *rt2.client_name.write().await = "claude-code".into();
+        let wait_rebound = rt2.rebound.notified();
+        tokio::pin!(wait_rebound);
+        wait_rebound.as_mut().enable();
+        rt2.rebind_if_changed().await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), wait_rebound)
+            .await
+            .expect("rebind_if_changed must notify WS loop immediately");
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(line, _)| line.starts_with("POST /agents/register"))
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_opus_16_stdio_spawns_recovery_loops_when_hub_starts_late() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Reserve a loopback port and close it so initial ensure_backend fails
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let base = format!("http://{addr}");
+
+        let rt = BridgeRuntime::new(McpOptions {
+            backend_url: base,
+            project_path: ".".into(),
+            identity: "late-ns".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        });
+        // Activate while Hub is unreachable — must NOT abort background recovery loops
+        Arc::clone(&rt)
+            .activate_and_spawn_loops("claude-code".into(), "2.0".into())
+            .await;
+
+        let registered = Arc::new(tokio::sync::Notify::new());
+        let reg_signal = Arc::clone(&registered);
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if raw.starts_with("POST /agents/register") {
+                    reg_signal.notify_one();
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(4), registered.notified())
+            .await
+            .expect("late-starting hub never received background registration from stdio");
+    }
+}
