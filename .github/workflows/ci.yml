@@ -7,28 +7,63 @@ on:
     branches: [production, main]
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
+  backend:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: backend
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - run: cargo build --workspace --all-targets
+      - run: cargo test --workspace --no-fail-fast
+      - run: cargo clippy --workspace --all-targets
 
+  frontend:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend
+      - run: cargo build --all-targets
+      - run: cargo test
+      - run: cargo clippy --all-targets
+
+  dsh:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dsh
+    steps:
+      - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
           version: 10
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "pnpm"
+          cache: pnpm
+          cache-dependency-path: dsh/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node --expose-gc --test --test-concurrency=4
 
-      - name: Install dependencies
-        run: pnpm install
-
-      - name: Build
-        run: pnpm build
-
-      - name: Test
-        run: pnpm test
-
-      - name: Lint (errors only)
-        run: pnpm biome check src/ --diagnostic-level=error
+  herdr-mods:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --experimental-vm-modules --test "integrations/herdr/mods/**/*.test.mjs"
