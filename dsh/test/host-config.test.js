@@ -45,7 +45,9 @@ test("autoResumeOffline:false does not resume an unloaded session", async () => 
 	);
 	apply(ctx);
 	try {
-		await waitFor(() => registry.connections.size === 1, { label: "plugin socket", timeout: 3_000 });
+		// Wait for the hello, not just the socket: a hello processed later replaces
+		// the catalog with the plugin's empty one and the message never routes.
+		await waitFor(() => registry.connections.values().next().value?.helloSent === true, { label: "plugin hello", timeout: 3_000 });
 		const connection = registry.connections.values().next().value;
 		connection.catalog.add("sess-cold");
 		const created = await fetch(`${registry.url}/channel/messages`, {

@@ -56,7 +56,8 @@ async function renderView(title, name = "Claude", named = false, overlays = [], 
   view.init({}, { spawn() {} });
   return { root: view.render() }; // the node proxy is a thenable: never return it bare from async
 }
-const renderedTab = async (...args) => text(find((await renderView(...args)).root, "tab-t1"));
+// The visible label; a hidden bold copy beside it only reserves width.
+const renderedTab = async (...args) => text(find((await renderView(...args)).root, "tab-name-t1"));
 
 test("unnamed agent tabs keep a leading emoji in the live title", async () => {
   assert.equal(await renderedTab("🚀 Deploy"), "🚀 Deploy");
