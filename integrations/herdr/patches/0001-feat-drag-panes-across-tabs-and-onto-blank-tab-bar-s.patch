@@ -1,0 +1,738 @@
+From 7611d11dcf2f6a337f8a81de74fcc024899acdd8 Mon Sep 17 00:00:00 2001
+From: Herdr local sync <herdr-sync@localhost>
+Date: Mon, 7 Dec 2026 13:44:59 +0800
+Subject: [PATCH] feat: drag panes across tabs and onto blank tab bar space
+
+---
+ crates/herdr-shell/src/engine/quickjs/mod.rs |   4 +-
+ defaults/AGENTS.md                           |   4 +
+ docs/mods.md                                 |   6 +
+ src/main.rs                                  |   3 +-
+ src/model.rs                                 | 159 ++++++++++++++++++-
+ src/mods.rs                                  |   2 +-
+ src/mods/render_tests.rs                     |   2 +-
+ src/pane_drop_tab.rs                         |  62 ++++++++
+ src/window.rs                                |   7 +-
+ src/window/pane_drag.rs                      |  75 +++++++--
+ src/window/pane_drag_tests.rs                | 157 ++++++++++++++++++
+ 11 files changed, 455 insertions(+), 26 deletions(-)
+ create mode 100644 src/pane_drop_tab.rs
+ create mode 100644 src/window/pane_drag_tests.rs
+
+diff --git a/crates/herdr-shell/src/engine/quickjs/mod.rs b/crates/herdr-shell/src/engine/quickjs/mod.rs
+index 440631b..98ea5f5 100644
+--- a/crates/herdr-shell/src/engine/quickjs/mod.rs
++++ b/crates/herdr-shell/src/engine/quickjs/mod.rs
+@@ -2148,8 +2148,8 @@ impl ShellRuntime {
+     /// host replacing one whose copies are still closing. [`Self::new`] refuses
+     /// while the previous runtime is alive. Its copies keep it until they finish
+     /// closing, and it is freed when the last of them drops it.
+-    pub fn replace_default(cx: &mut App) -> Result<Rc<Self>> {
+-        let runtime = Self::new_isolated_with_components(FrozenComponentRegistry::default())?;
++    pub fn replace_default(cx: &mut App, components: FrozenComponentRegistry) -> Result<Rc<Self>> {
++        let runtime = Self::new_isolated_with_components(components)?;
+         runtime.set_global(cx);
+         Ok(runtime)
+     }
+diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
+index 9db5374..621d5ef 100644
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -50,6 +50,10 @@ https://gpui-kit.com. The Herdr app carries its own copy with additions
+ `gpui-kit.d.ts` for elements and `herdr.d.ts` for the app's data and
+ commands. They're rewritten on every start to match this version.
+ 
++A tab bar mod joins native pane dragging with `PaneDropTab(tab.id)` (a child
++of each relatively positioned tab) and `PaneDropBlank()` (a child of the
++bar's unused room, for a new tab), both imported from `herdr-ui`.
++
+ ## Changing things safely
+ 
+ - Edits apply at once. If a file is invalid, the app keeps the last good
+diff --git a/docs/mods.md b/docs/mods.md
+index dbfb502..e5ef66c 100644
+--- a/docs/mods.md
++++ b/docs/mods.md
+@@ -24,6 +24,12 @@ herdr-app status
+ 
+ The check loads a mod and renders it once. It does not replace looking at the result in the window.
+ 
++Custom tab bars can take part in native pane dragging: import `PaneDropTab` and
++`PaneDropBlank` from `herdr-ui`. Add `.child(PaneDropTab(tab.id))` to each
++relatively positioned tab, and `.child(PaneDropBlank())` to a relatively
++positioned element covering the unused room of the bar. Holding a dragged pane
++over a tab shows it; releasing on the unused room moves the pane to a new tab.
++
+ Mods can run programs, read files and use the network. Only install code you trust.
+ See [security and privacy](security.md).
+ 
+diff --git a/src/main.rs b/src/main.rs
+index 59d36d3..599b0e3 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -16,6 +16,7 @@ mod model;
+ mod mirror;
+ mod mirror_sync;
+ mod place;
++mod pane_drop_tab;
+ mod persist;
+ #[cfg(any(target_os = "macos", test))]
+ #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+@@ -132,7 +133,7 @@ fn main() {
+                 }
+             }
+         }
+-        herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
++        herdr_shell::host::main_with_components(pane_drop_tab::components());
+         return;
+     }
+     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
+diff --git a/src/model.rs b/src/model.rs
+index c27edee..8a5dca6 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -347,16 +347,61 @@ impl Model {
+         true
+     }
+ 
+-    /// Rearranges existing panes in one tab without changing their terminal addresses.
++    /// Moves existing panes without changing their terminal addresses.
+     /// No edge swaps their places; an edge places the source beside the target.
+     pub fn move_pane(&mut self, source: &str, target: &str, edge: Option<crate::layout::Edge>) -> bool {
+         if source == target {
+             return false;
+         }
+-        let Some(tab) = self.tab_of(source) else { return false };
+-        if !tab.root.find(source).is_some_and(Node::is_pane) || !tab.root.find(target).is_some_and(Node::is_pane) {
++        let (Some(tab), Some(destination)) = (self.tab_of(source), self.tab_of(target)) else { return false };
++        if !tab.root.find(source).is_some_and(Node::is_pane) || !destination.root.find(target).is_some_and(Node::is_pane) {
+             return false;
+         }
++        if tab.id != destination.id {
++            // Machine documents own their panes; don't transfer one into another machine's document.
++            if self.space_of(source).unwrap().machine != self.space_of(target).unwrap().machine {
++                return false;
++            }
++            let (source_tab, target_tab) = (tab.id.clone(), destination.id.clone());
++            let mut incoming = tab.root.find(source).unwrap().clone();
++            if let Some(edge) = edge {
++                use crate::layout::Edge;
++                incoming.size = None;
++                let axis = if matches!(edge, Edge::Left | Edge::Right) { Axis::Row } else { Axis::Column };
++                let machine = self.space_of(target).unwrap().machine.clone();
++                let container = self.fresh_id_on("s", machine.as_deref());
++                let root = &mut self.tab_mut(&target_tab).unwrap().root;
++                if !root.split(target, axis, incoming, container) { return false; }
++                if matches!(edge, Edge::Left | Edge::Top) { root.swap(source, target); }
++                // Remove by the original tab: the destination now contains the same pane ID.
++                let original = self.tab_mut(&source_tab).unwrap();
++                original.root.remove(source);
++                original.before.retain(|p| p != source);
++                original.zoomed = None;
++                if original.focused.as_deref() == Some(source) {
++                    original.focused = original.before.pop().or_else(|| original.root.panes().first().map(|n| n.id.clone()));
++                }
++                if original.root.panes().is_empty() { self.remove_tab(&source_tab); }
++            } else {
++                let mut outgoing = self.tab(&target_tab).unwrap().root.find(target).unwrap().clone();
++                let slot_size = outgoing.size;
++                outgoing.size = incoming.size;
++                incoming.size = slot_size;
++                *self.tab_mut(&source_tab).unwrap().root.find_mut(source).unwrap() = outgoing;
++                *self.tab_mut(&target_tab).unwrap().root.find_mut(target).unwrap() = incoming;
++                let original = self.tab_mut(&source_tab).unwrap();
++                original.before.retain(|p| p != source);
++                if original.focused.as_deref() == Some(source) { original.focused = Some(target.to_owned()); }
++                original.zoomed = None;
++            }
++            let destination = self.tab_mut(&target_tab).unwrap();
++            destination.before.retain(|p| p != target || edge.is_some());
++            if destination.focused.as_deref() == Some(target) && edge.is_none() { destination.focused = None; }
++            destination.zoomed = None;
++            destination.focus(source);
++            self.select_tab(&target_tab);
++            return true;
++        }
+         let mut root = tab.root.clone();
+         if let Some(edge) = edge {
+             use crate::layout::Edge;
+@@ -380,6 +425,30 @@ impl Model {
+         true
+     }
+ 
++    /// Detaches a pane into a new tab without starting another terminal.
++    pub fn move_pane_to_new_tab(&mut self, source: &str) -> Option<String> {
++        let tab = self.tab_of(source)?;
++        let space = self.space_of(source)?;
++        if !tab.root.find(source)?.is_pane()
++            || (tab.root.panes().len() == 1 && space.tabs.len() == 1)
++        { return None; }
++        let (source_tab, space_id, machine) = (tab.id.clone(), space.id.clone(), space.machine.clone());
++        let tab_id = self.fresh_id_on("tb", machine.as_deref());
++        let original = self.tab_mut(&source_tab).unwrap();
++        let mut pane = original.root.remove(source)?;
++        pane.size = None;
++        original.before.retain(|p| p != source);
++        original.zoomed = None;
++        if original.focused.as_deref() == Some(source) {
++            original.focused = original.before.pop().or_else(|| original.root.panes().first().map(|n| n.id.clone()));
++        }
++        let empty = original.root.panes().is_empty();
++        self.add_tab(&space_id, Tab::with_pane(&tab_id, "", pane));
++        if empty { self.remove_tab(&source_tab); }
++        self.select_tab(&tab_id);
++        Some(tab_id)
++    }
++
+     pub fn swap_panes(&mut self, pane: &str, target: &str) -> Result<(), String> {
+         let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
+         if !is_pane(self, pane) {
+@@ -922,6 +991,43 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn cross_tab_moves_keep_addresses_and_repair_source_focus() {
++        use crate::layout::Edge;
++        for edge in [Some(Edge::Left), Some(Edge::Right), Some(Edge::Top), Some(Edge::Bottom)] {
++            let mut m = model_with_one();
++            m.split("x1", Axis::Row, "x3", "t3");
++            m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
++            m.focus_pane("x1");
++            assert!(m.move_pane("x1", "x2", edge));
++            assert_eq!(m.tab_of("x1").unwrap().id, "c2");
++            assert_eq!(m.tab("c1").unwrap().focused_pane().as_deref(), Some("x3"));
++            assert_eq!(m.focused_pane().as_deref(), Some("x1"));
++            assert_eq!(m.address_of("x1").as_deref(), Some("t1"));
++            assert_eq!(m.address_of("x2").as_deref(), Some("t2"));
++            let parent = m.tab("c2").unwrap().root.parent_of("x1").unwrap();
++            assert_eq!(parent.axis(), Some(if matches!(edge, Some(Edge::Left | Edge::Right)) { Axis::Row } else { Axis::Column }));
++            assert_eq!(parent.children()[0].id, if matches!(edge, Some(Edge::Left | Edge::Top)) { "x1" } else { "x2" });
++        }
++    }
++
++    #[test]
++    fn cross_tab_center_swaps_and_last_pane_edge_move_closes_only_empty_tab() {
++        use crate::layout::Edge;
++        let mut m = model_with_one();
++        m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
++        assert!(m.move_pane("x1", "x2", None));
++        assert_eq!(m.tab_of("x1").unwrap().id, "c2");
++        assert_eq!(m.tab_of("x2").unwrap().id, "c1");
++        assert_eq!(m.tab("c1").unwrap().focused_pane().as_deref(), Some("x2"));
++        assert!(m.move_pane("x2", "x1", Some(Edge::Right)));
++        assert!(m.tab("c1").is_none());
++        assert_eq!(m.spaces.len(), 1);
++        assert_eq!(m.focused_pane().as_deref(), Some("x2"));
++        assert_eq!(m.address_of("x1").as_deref(), Some("t1"));
++        assert_eq!(m.address_of("x2").as_deref(), Some("t2"));
++    }
++
+     #[test]
+     fn cross_axis_pane_moves_split_equally_not_with_the_old_slot_size() {
+         use crate::layout::{Edge, Size};
+@@ -941,12 +1047,27 @@ mod tests {
+         let mut m = model_with_one();
+         m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
+         let before = format!("{:?}", m.spaces);
+-        for (source, target) in [("x1", "x1"), ("x1", "missing"), ("missing", "x1"), ("x1", "x2"), ("c1", "x1")] {
++        for (source, target) in [("x1", "x1"), ("x1", "missing"), ("missing", "x1"), ("c1", "x1")] {
+             assert!(!m.move_pane(source, target, None));
+             assert_eq!(format!("{:?}", m.spaces), before);
+         }
+     }
+ 
++    #[test]
++    fn cross_tab_moves_never_transfer_panes_between_machines() {
++        use crate::layout::Edge;
++        let mut m = model_with_one();
++        m.add_space("remote", "remote", "", Tab::new("r/c1", "remote", "r/x1", "r/t1"));
++        m.spaces.last_mut().unwrap().machine = Some("r".into());
++        let before = format!("{:?}", m.spaces);
++        for edge in [None, Some(Edge::Left), Some(Edge::Right), Some(Edge::Top), Some(Edge::Bottom)] {
++            assert!(!m.move_pane("x1", "r/x1", edge));
++            assert_eq!(format!("{:?}", m.spaces), before);
++            assert_eq!(m.address_of("x1").as_deref(), Some("t1"));
++            assert_eq!(m.address_of("r/x1").as_deref(), Some("r/t1"));
++        }
++    }
++
+     #[test]
+     fn new_tabs_go_after_the_selected_one() {
+         let mut m = model_with_one();
+@@ -1141,4 +1262,34 @@ mod tests {
+         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
+         assert_eq!(m.active_tab().map(|c| addresses(c.shown())).unwrap_or_default(), ["t1"]);
+     }
++
++    #[test]
++    fn blank_drop_moves_the_existing_pane_into_a_selected_tab() {
++        let mut m = model_with_one();
++        m.split("x1", Axis::Row, "x2", "t2");
++        m.pane_folders.insert("x1".into(), "/work/api".into());
++        m.set_word("t1", Some("working".into()), Some("omp".into()), false);
++        let tab = m.move_pane_to_new_tab("x1").unwrap();
++        assert_eq!(m.tab("c1").unwrap().root.panes().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["x2"]);
++        assert_eq!(m.tab_of("x1").unwrap().id, tab);
++        assert_eq!(m.active_tab().unwrap().id, tab);
++        assert_eq!(m.focused_pane().as_deref(), Some("x1"));
++        assert_eq!(m.all_addresses().into_iter().collect::<std::collections::BTreeSet<_>>(), ["t1".to_owned(), "t2".to_owned()].into());
++        assert_eq!(m.pane_folders["x1"], "/work/api");
++        assert_eq!(m.status("t1"), Some("working"));
++        assert_eq!(m.tab("c1").unwrap().focused.as_deref(), Some("x2"));
++    }
++
++    #[test]
++    fn blank_drop_replaces_an_empty_source_tab_but_keeps_a_lone_pane() {
++        let mut m = model_with_one();
++        assert!(m.move_pane_to_new_tab("x1").is_none());
++        m.add_tab("p1", Tab::new("c2", "other", "x2", "t2"));
++        let tab = m.move_pane_to_new_tab("x1").unwrap();
++        assert!(m.tab("c1").is_none());
++        assert_eq!(m.space("p1").unwrap().tabs.len(), 2);
++        assert_eq!(m.tab_of("x1").unwrap().id, tab);
++        assert_eq!(m.all_addresses().into_iter().collect::<std::collections::BTreeSet<_>>(), ["t1".to_owned(), "t2".to_owned()].into());
++        assert!(m.move_pane_to_new_tab("missing").is_none());
++    }
+ }
+diff --git a/src/mods.rs b/src/mods.rs
+index fcbe5c5..c200ae7 100644
+--- a/src/mods.rs
++++ b/src/mods.rs
+@@ -106,7 +106,7 @@ pub fn write_workspace() -> std::io::Result<()> {
+         let _ = std::fs::remove_file(dir.join("CLAUDE.md"));
+     }
+     write_if_changed(&dir.join("herdr.d.ts"), DECLARATIONS)?;
+-    let types = herdr_shell::type_declarations(&herdr_shell::FrozenComponentRegistry::default());
++    let types = herdr_shell::type_declarations(&crate::pane_drop_tab::components());
+     write_if_changed(&dir.join("gpui-kit.d.ts"), &types)?;
+     let _ = std::fs::remove_dir_all(frame_dir());
+     for (path, bytes) in FRAME_MODS {
+diff --git a/src/mods/render_tests.rs b/src/mods/render_tests.rs
+index 6e27679..c9ed301 100644
+--- a/src/mods/render_tests.rs
++++ b/src/mods/render_tests.rs
+@@ -572,7 +572,7 @@ fn describe_with_values(
+         .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
+         .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+         .with_host_module(module(values, calls.clone()))?;
+-    let runtime = ShellRuntime::new_isolated()?;
++    let runtime = ShellRuntime::new_isolated_with_components(crate::pane_drop_tab::components())?;
+     let root = setup.map(|s| staged.wrapper(entry, s)).unwrap_or_else(|| staged.0.join(entry));
+     let window = cx.add_window(|_, _| Empty);
+     let result = window.update(cx, |_, window, cx| {
+diff --git a/src/pane_drop_tab.rs b/src/pane_drop_tab.rs
+new file mode 100644
+index 0000000..f25ea0c
+--- /dev/null
++++ b/src/pane_drop_tab.rs
+@@ -0,0 +1,62 @@
++//! A geometry marker inside a mod's tab row; native pane dragging owns the gesture.
++use gpui::*;
++use herdr_shell::{ArgumentDescriptor, ArgumentSchema, ComponentArgument, ComponentDescriptor,
++    ComponentMaterializer, ComponentPayload, ComponentRegistry, ConstructorDescriptor,
++    FrozenComponentRegistry, MaterializeRequest, COMPONENT_REGISTRY_API_VERSION};
++use std::sync::Arc;
++
++pub fn components() -> FrozenComponentRegistry {
++    let mut registry = ComponentRegistry::new(COMPONENT_REGISTRY_API_VERSION, "herdr-ui").unwrap();
++    registry.register(ComponentDescriptor::new("PaneDropTab", Arc::new(PaneDropTab))
++        .with_documentation("An absolute child filling a tab row. Hovering it during a pane drag previews that tab; it has no ordinary mouse actions.")
++        .with_constructors(vec![ConstructorDescriptor::new("PaneDropTab",
++            vec![ArgumentDescriptor::new("tab", ArgumentSchema::String)], |args| {
++                let [ComponentArgument::String(tab)] = args else { return Err("expected tab ID".into()) };
++                Ok(ComponentPayload::new(tab.clone()))
++            })])).unwrap();
++    registry.register(ComponentDescriptor::new("PaneDropBlank", Arc::new(PaneDropBlank))
++        .with_documentation("An absolute child filling only the unused tab-bar space. Releasing a pane here moves it to a new tab.")
++        .with_constructors(vec![ConstructorDescriptor::new("PaneDropBlank", Vec::new(), |_| {
++            Ok(ComponentPayload::new(()))
++        })])).unwrap();
++    registry.freeze().unwrap()
++}
++
++struct PaneDropTab;
++impl ComponentMaterializer for PaneDropTab {
++    fn materialize(&self, request: MaterializeRequest<'_>) -> anyhow::Result<AnyElement> {
++        let tab = request.payload().downcast_ref::<String>().unwrap().clone();
++        request.finish(div().absolute().inset_0().child(canvas(
++            |bounds, window, _| bounds.intersect(&window.content_mask().bounds),
++            move |_, bounds, window, _| {
++                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
++                    if phase == DispatchPhase::Capture && bounds.contains(&ev.position)
++                        && ev.pressed_button == Some(MouseButton::Left)
++                        && let Some(root) = window.root::<crate::window::AppWindow>().flatten()
++                    {
++                        root.update(cx, |this, cx| this.pane_drag_tab(&tab, bounds, window, cx));
++                    }
++                });
++            },
++        ).size_full()))
++    }
++}
++
++struct PaneDropBlank;
++impl ComponentMaterializer for PaneDropBlank {
++    fn materialize(&self, request: MaterializeRequest<'_>) -> anyhow::Result<AnyElement> {
++        request.finish(div().absolute().inset_0().child(canvas(
++            |bounds, window, _| bounds.intersect(&window.content_mask().bounds),
++            move |_, bounds, window, _| {
++                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
++                    if phase == DispatchPhase::Capture && bounds.contains(&ev.position)
++                        && ev.pressed_button == Some(MouseButton::Left)
++                        && let Some(root) = window.root::<crate::window::AppWindow>().flatten()
++                    {
++                        root.update(cx, |this, _| this.pane_drag_blank(bounds));
++                    }
++                });
++            },
++        ).size_full()))
++    }
++}
+diff --git a/src/window.rs b/src/window.rs
+index 6ee39e0..7ec1a46 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -583,7 +583,7 @@ impl AppWindow {
+     }
+ 
+     fn with_file_events(core: Arc<Core>, requests: async_channel::Receiver<Request>, file_events: Option<crate::files::FileEvents>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+-        let runtime = ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
++        let runtime = ShellRuntime::new_with_components(cx, crate::pane_drop_tab::components()).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
+         if let (Some(runtime), Some(events)) = (&runtime, &file_events) {
+             runtime.set_source_revision_provider(events.revision_provider());
+         }
+@@ -4680,7 +4680,7 @@ impl AppWindow {
+     /// dialogs and windows too (toasts close). Hidden copies start fresh when
+     /// shown. Terminals, the core and the layout stay.
+     fn restart_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+-        let fresh = match ShellRuntime::replace_default(cx) {
++        let fresh = match ShellRuntime::replace_default(cx, crate::pane_drop_tab::components()) {
+             Ok(fresh) => fresh,
+             Err(e) => {
+                 tracing::error!("could not start a new script runtime: {e:#}");
+@@ -6240,7 +6240,7 @@ impl Render for AppWindow {
+             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                 if ev.keystroke.key == "escape" {
+                     if this.pane_drag.is_some() {
+-                        this.cancel_pane_drag(cx);
++                        this.cancel_pane_drag(window, cx);
+                         cx.stop_propagation();
+                     } else if cx.stop_active_drag(window) {
+                         cx.stop_propagation();
+@@ -9065,6 +9065,7 @@ export default class Probe extends View {
+     }
+ 
+     include!("window/pane_size_tests.rs");
++    include!("window/pane_drag_tests.rs");
+ 
+     /// What a `{"command":"tab.move","args":{"by":-1}}` key runs.
+     #[test]
+diff --git a/src/window/pane_drag.rs b/src/window/pane_drag.rs
+index aca54ae..de6d07b 100644
+--- a/src/window/pane_drag.rs
++++ b/src/window/pane_drag.rs
+@@ -8,6 +8,9 @@ pub(super) struct PaneDrag {
+     down: Point<Pixels>,
+     moving: bool,
+     target: Option<(String, Option<Edge>)>,
++    hover: Option<(String, Bounds<Pixels>)>,
++    hover_task: Option<Task<()>>,
++    blank: Option<Bounds<Pixels>>,
+ }
+ 
+ /// The outer quarter of a pane chooses its nearest edge; the middle swaps.
+@@ -36,8 +39,9 @@ fn inherited_movable(root: &Node, id: &str) -> Option<bool> {
+ 
+ impl AppWindow {
+     pub(super) fn pane_movable(&self, pane: &str) -> bool {
+-        let Some(tab) = self.model.active_tab() else { return false };
+-        if tab.zoomed.is_some() || tab.root.panes().len() < 2 || !tab.root.find(pane).is_some_and(Node::is_pane) {
++        let Some(tab) = self.model.tab_of(pane) else { return false };
++        let other_tab = self.model.tabs().any(|t| t.id != tab.id && self.model.space_of(&t.id).unwrap().machine == self.model.space_of(pane).unwrap().machine);
++        if tab.zoomed.is_some() || (tab.root.panes().len() < 2 && !other_tab) || !tab.root.find(pane).is_some_and(Node::is_pane) {
+             return false;
+         }
+         let owner = self.shown_chrome().visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Context { .. })));
+@@ -91,7 +95,7 @@ impl AppWindow {
+         if self.pane_movable(pane) {
+             self.pane_drag = Some(PaneDrag {
+                 pane: pane.to_owned(), tab: self.model.active_tab().unwrap().id.clone(),
+-                down: at, moving: false, target: None,
++                down: at, moving: false, target: None, hover: None, hover_task: None, blank: None,
+             });
+             cx.notify();
+         }
+@@ -99,29 +103,65 @@ impl AppWindow {
+ 
+     fn pane_target(&self, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
+         let d = self.pane_drag.as_ref()?;
+-        let tab = self.model.active_tab().filter(|t| t.id == d.tab && t.zoomed.is_none())?;
++        let tab = self.model.active_tab().filter(|t| t.zoomed.is_none())?;
++        if !self.pane_movable(&d.pane) || self.model.space_of(&d.pane)?.machine != self.model.space_of(&tab.id)?.machine { return None; }
+         let bounds = self.bounds.borrow();
+         tab.shown().visible_blocks().into_iter().filter(|n| n.is_pane() && n.id != d.pane)
+             .find_map(|n| Some((n.id.clone(), drop_zone(*bounds.get(&n.id)?, at)?)))
+     }
+ 
+-    fn pane_move(&mut self, at: Point<Pixels>, pressed: bool, cx: &mut Context<Self>) {
++    fn pane_move(&mut self, at: Point<Pixels>, pressed: bool, window: &mut Window, cx: &mut Context<Self>) {
++        self.pointer = at;
+         let Some(d) = self.pane_drag.as_mut() else { return };
+         if !pressed {
+-            self.cancel_pane_drag(cx);
++            self.cancel_pane_drag(window, cx);
+             return;
+         }
+         if !d.moving && (at.x - d.down.x).abs().max((at.y - d.down.y).abs()) < settings::z(4.) {
+             return;
+         }
+         d.moving = true;
++        if d.blank.is_some_and(|bounds| !bounds.contains(&at)) { d.blank = None; }
++        if d.hover.as_ref().is_some_and(|(_, bounds)| !bounds.contains(&at)) {
++            d.hover = None;
++            d.hover_task = None;
++        }
+         let target = self.pane_target(at);
+         self.pane_drag.as_mut().unwrap().target = target;
+         cx.notify();
+     }
+ 
+-    pub(super) fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) {
+-        if self.pane_drag.take().is_some() {
++    pub(crate) fn pane_drag_tab(&mut self, tab: &str, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(d) = self.pane_drag.as_ref() else { return };
++        if self.model.active_tab().is_some_and(|t| t.id == tab)
++            || d.hover.as_ref().is_some_and(|(id, _)| id == tab)
++            || self.model.space_of(&d.pane).zip(self.model.space_of(tab)).is_none_or(|(a, b)| a.machine != b.machine)
++            || self.model.tab(tab).is_none_or(|t| t.zoomed.is_some())
++        { return; }
++        let tab = tab.to_owned();
++        self.pane_drag.as_mut().unwrap().hover = Some((tab.clone(), bounds));
++        let task = cx.spawn_in(window, async move |this, cx| {
++            cx.background_executor().timer(Duration::from_millis(350)).await;
++            let _ = this.update_in(cx, |this, window, cx| {
++                let ready = this.pane_drag.as_ref().is_some_and(|d| d.moving
++                    && d.hover.as_ref().is_some_and(|(id, bounds)| *id == tab && bounds.contains(&window.mouse_position())));
++                if ready && this.model.select_tab(&tab) {
++                    this.pane_drag.as_mut().unwrap().target = None;
++                    this.sync(window, cx);
++                }
++            });
++        });
++        self.pane_drag.as_mut().unwrap().hover_task = Some(task);
++    }
++
++    pub(crate) fn pane_drag_blank(&mut self, bounds: Bounds<Pixels>) {
++        if let Some(d) = self.pane_drag.as_mut() { d.blank = Some(bounds); }
++    }
++
++    pub(super) fn cancel_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if let Some(d) = self.pane_drag.take() {
++            if self.model.select_tab(&d.tab) { self.sync(window, cx); }
++            cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));
+             cx.notify();
+         }
+     }
+@@ -133,10 +173,17 @@ impl AppWindow {
+             cx.notify();
+             return true;
+         }
+-        if self.pane_movable(&d.pane)
+-            && let Some((target, edge)) = target
+-            && self.model.move_pane(&d.pane, &target, edge)
+-        {
++        let blank = d.blank.is_some_and(|bounds| bounds.contains(&at))
++            && self.model.space_of(&d.pane).zip(self.model.active.as_deref())
++                .is_some_and(|(space, active)| space.id == active);
++        let moved = self.pane_movable(&d.pane) && if blank {
++            self.model.move_pane_to_new_tab(&d.pane).is_some()
++        } else {
++            target.is_some_and(|(target, edge)| self.model.move_pane(&d.pane, &target, edge))
++        };
++        if moved {
++            self.sync(window, cx);
++        } else if self.model.select_tab(&d.tab) {
+             self.sync(window, cx);
+         }
+         cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));
+@@ -164,11 +211,11 @@ impl AppWindow {
+             |_, _, _| {},
+             move |_, _, window, _| {
+                 let t = this.clone();
+-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
++                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                     if phase == DispatchPhase::Capture {
+                         let _ = t.update(cx, |this, cx| {
+                             this.pane_hover(ev.position, cx);
+-                            this.pane_move(ev.position, ev.pressed_button == Some(MouseButton::Left), cx);
++                            this.pane_move(ev.position, ev.pressed_button == Some(MouseButton::Left), window, cx);
+                         });
+                     }
+                 });
+diff --git a/src/window/pane_drag_tests.rs b/src/window/pane_drag_tests.rs
+new file mode 100644
+index 0000000..1aba40a
+--- /dev/null
++++ b/src/window/pane_drag_tests.rs
+@@ -0,0 +1,157 @@
++#[test]
++fn cross_tab_drag_previews_and_commits_only_on_release() {
++    in_own_process("cross_tab_drag");
++}
++
++#[gpui::test]
++fn cross_tab_drag(cx: &mut gpui::TestAppContext) {
++    use gpui::MouseButton;
++    use serde_json::json;
++    if !running_alone("cross_tab_drag") { return; }
++    let probe = r#"import { View, div } from "gpui-kit";
++import { spaces, props } from "herdr";
++import { PaneDropTab } from "herdr-ui";
++export default class Probe extends View {
++  render() {
++    if (props()?.body) return div().size_full().child(props().body);
++    return div().size_full().flex().children((spaces().find(s => s.active)?.tabs ?? []).map(t =>
++      div().relative().w(180).h(50).child(t.name).child(PaneDropTab(t.id))));
++  }
++}"#;
++    let (view, cx) = open_window(cx, "drag-probe", probe, json!({
++        "id": "root", "type": "column", "children": [
++            {"id": "bar", "type": "block", "size": {"px": 50}, "content": {"mod": "drag-probe"}},
++            {"id": "main", "type": "block", "content": {"tab": "active"}}
++        ]
++    }));
++    cx.update(|window, cx| view.update(cx, |this, cx| {
++        let pane = |id: &str| crate::layout::Node::block(id, crate::layout::Content::Mod {
++            name: "drag-probe".into(), props: json!({"body": id})
++        });
++        this.model.add_space("s1", "test", "", crate::model::Tab::with_pane("a", "source", pane("pa")));
++        this.model.add_tab("s1", crate::model::Tab::with_pane("b", "target", pane("pb")));
++        this.model.select_tab("a");
++        this.sync(window, cx);
++        // A fresh VM must still materialize the tab markers used by the gesture below.
++        assert!(this.restart_mods(window, cx));
++    }));
++    cx.run_until_parked();
++    cx.update(|window, cx| window.draw(cx).clear(cx));
++    let source = view.update(cx, |this, _| {
++        let b = this.bounds.borrow()["pa"];
++        point(b.origin.x + b.size.width / 2., b.origin.y + px(9.))
++    });
++    for cancel in [true, false] {
++        cx.simulate_mouse_move(source, None, Default::default());
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        cx.simulate_mouse_down(source, MouseButton::Left, Default::default());
++        assert!(view.update(cx, |this, _| this.pane_drag.is_some()), "grip press must start the gesture at {source:?}");
++        let tab = view.update(cx, |this, _| {
++            let b = this.bounds.borrow()["bar"];
++            point(b.origin.x + px(270.), b.origin.y + b.size.height / 2.)
++        });
++        cx.simulate_mouse_move(tab, MouseButton::Left, Default::default());
++        cx.executor().advance_clock(std::time::Duration::from_millis(400));
++        cx.run_until_parked();
++        assert_eq!(view.update(cx, |this, _| this.model.active_tab().unwrap().id.clone()), "b");
++        assert_eq!(view.update(cx, |this, _| this.model.tab_of("pa").unwrap().id.clone()), "a", "hover must not move the source");
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        let destination = view.update(cx, |this, _| {
++            let b = this.bounds.borrow()["pb"];
++            point(b.origin.x + px(5.), b.origin.y + b.size.height / 2.)
++        });
++        cx.simulate_mouse_move(destination, MouseButton::Left, Default::default());
++        if cancel {
++            cx.simulate_keystrokes("escape");
++            cx.simulate_mouse_up(destination, MouseButton::Left, Default::default());
++            assert_eq!(view.update(cx, |this, _| this.model.active_tab().unwrap().id.clone()), "a");
++            assert_eq!(view.update(cx, |this, _| this.model.tab_of("pa").unwrap().id.clone()), "a");
++        } else {
++            cx.simulate_mouse_up(destination, MouseButton::Left, Default::default());
++            assert_eq!(view.update(cx, |this, _| this.model.tab_of("pa").unwrap().id.clone()), "b");
++            assert_eq!(view.update(cx, |this, _| this.model.focused_pane()), Some("pa".into()));
++            assert!(view.update(cx, |this, _| this.model.tab("a").is_none()));
++        }
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++    }
++}
++
++#[test]
++fn blank_drop_creates_a_tab_only_when_released_on_blank_space() {
++    in_own_process("blank_drop_drag");
++}
++
++#[gpui::test]
++fn blank_drop_drag(cx: &mut gpui::TestAppContext) {
++    use gpui::MouseButton;
++    use serde_json::json;
++    if !running_alone("blank_drop_drag") { return; }
++    let probe = r#"import { View, div } from "gpui-kit";
++import { spaces, props } from "herdr";
++import { PaneDropTab, PaneDropBlank } from "herdr-ui";
++export default class Probe extends View {
++  render() {
++    if (props()?.body) return div().size_full().child(props().body);
++    return div().size_full().flex().children((spaces().find(s => s.active)?.tabs ?? []).map(t =>
++      div().relative().w(180).flex_none().h_full().child(t.name).child(PaneDropTab(t.id))))
++      .child(div().relative().flex_1().h_full().child(PaneDropBlank()))
++      .child(div().w(26).flex_none().h_full().child("+"));
++  }
++}"#;
++    let (view, cx) = open_window(cx, "blank-probe", probe, json!({
++        "id": "root", "type": "column", "children": [
++            {"id": "bar", "type": "block", "size": {"px": 50}, "content": {"mod": "blank-probe"}},
++            {"id": "main", "type": "block", "content": {"tab": "active"}}
++        ]
++    }));
++    cx.update(|window, cx| view.update(cx, |this, cx| {
++        let pane = |id: &str| crate::layout::Node::block(id, crate::layout::Content::Mod {
++            name: "blank-probe".into(), props: json!({"body": id})
++        });
++        this.model.add_space("s1", "test", "", crate::model::Tab::with_pane("a", "source", pane("pa")));
++        this.model.split_with("pa", crate::layout::Axis::Row, pane("pc"));
++        this.model.add_tab("s1", crate::model::Tab::with_pane("b", "target", pane("pb")));
++        this.model.select_tab("a");
++        this.sync(window, cx);
++    }));
++    cx.run_until_parked();
++    cx.update(|window, cx| window.draw(cx).clear(cx));
++    // Leaving the blank marker for a button or existing tab must clear the target.
++    for destination in ["cancel", "button", "tab", "blank"] {
++        let (source, blank, target) = view.update(cx, |this, _| {
++            let b = this.bounds.borrow();
++            let pane = b["pa"];
++            let bar = b["bar"];
++            let blank = point(bar.right() - px(60.), bar.origin.y + bar.size.height / 2.);
++            let target = match destination {
++                "button" => point(bar.right() - px(13.), blank.y),
++                "tab" => point(bar.origin.x + px(90.), blank.y),
++                _ => blank,
++            };
++            (point(pane.origin.x + pane.size.width / 2., pane.origin.y + px(9.)), blank, target)
++        });
++        cx.simulate_mouse_move(source, None, Default::default());
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        cx.simulate_mouse_down(source, MouseButton::Left, Default::default());
++        assert!(view.update(cx, |this, _| this.pane_drag.is_some()));
++        cx.simulate_mouse_move(blank, MouseButton::Left, Default::default());
++        assert_eq!(view.update(cx, |this, _| this.model.space("s1").unwrap().tabs.len()), 2);
++        cx.simulate_mouse_move(target, MouseButton::Left, Default::default());
++        if destination == "cancel" { cx.simulate_keystrokes("escape"); }
++        cx.simulate_mouse_up(target, MouseButton::Left, Default::default());
++        view.update(cx, |this, _| {
++            if destination == "blank" {
++                assert_eq!(this.model.space("s1").unwrap().tabs.len(), 3);
++                assert_ne!(this.model.tab_of("pa").unwrap().id, "a");
++                assert_eq!(this.model.focused_pane().as_deref(), Some("pa"));
++                assert_eq!(this.model.tab_of("pc").unwrap().id, "a");
++            } else {
++                assert_eq!(this.model.space("s1").unwrap().tabs.len(), 2);
++                assert_eq!(this.model.tab_of("pa").unwrap().id, "a");
++            }
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++    }
++}
+-- 
+2.54.0.windows.1
+
