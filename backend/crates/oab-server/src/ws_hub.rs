@@ -176,22 +176,15 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
                 let _ = tx.send(json!({ "type": "identified", "agentId": aid }).to_string()).await;
             }
             "agent.message" => {
-                if let Some(to_id) = frame
-                    .get("data")
-                    .and_then(|d| d.get("toAgentId"))
-                    .and_then(|v| v.as_str())
-                {
-                    // Relayed to the target's connection only (RC-6).
-                    let target_conn = state.agent_ws.read().await.get(to_id).copied();
-                    if let Some(target_conn) = target_conn {
-                        let target_tx = state.ws_clients.read().await.get(&target_conn).cloned();
-                        if let Some(target_tx) = target_tx {
-                            if target_tx.try_send(text.to_string()).is_err() {
-                                let _ = tx.send(json!({ "type": "error", "error": "target queue unavailable" }).to_string()).await;
-                            }
-                        }
-                    }
-                }
+                let _ = tx
+                    .send(
+                        json!({
+                            "type": "error",
+                            "error": "Unsupported WebSocket frame `agent.message`; use `channel.message`."
+                        })
+                        .to_string(),
+                    )
+                    .await;
             }
             "hello" | "catalog" => {
                 let mut dsh_state = state.dsh_conns.write().await;

@@ -843,6 +843,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn create_message_rejects_message_id_reuse_across_identity_or_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("ownership.sqlite")).unwrap();
+        let mut original = rc7_message("r5o-shared-id");
+        original.conversation_id = "r5o-owner-conversation".into();
+        original.content = "original secret".into();
+        store.create_message(original.clone()).unwrap();
+
+        for (conversation_id, identity) in [
+            ("r5o-owner-conversation", "r5o-foreign"),
+            ("r5o-foreign-conversation", "global"),
+        ] {
+            let mut duplicate = original.clone();
+            duplicate.conversation_id = conversation_id.into();
+            duplicate.identity = Some(identity.into());
+            duplicate.content = "replacement secret".into();
+            let error = store.create_message(duplicate).unwrap_err();
+            assert!(
+                error.downcast_ref::<ConversationIdentityConflict>().is_some(),
+                "unexpected error: {error:#}"
+            );
+        }
+
+        let stored = store.get_conversation("r5o-owner-conversation").unwrap().unwrap();
+        assert_eq!(stored.messages.len(), 1);
+        assert_eq!(stored.messages[0].content, "original secret");
+        assert!(store.get_conversation("r5o-foreign-conversation").unwrap().is_none());
+    }
+
     /// RC-7 (OPUS-14): an unreadable row is an error that names the row, never skipped.
     #[test]
     fn rc7_unreadable_rows_are_errors_not_skipped() {

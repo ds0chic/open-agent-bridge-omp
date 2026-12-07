@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use oab_connectors::antigravity::{
     agy_conversation_path, agy_need_attach_flag_path, agy_prompted_lock_path,
     cascade_workspace_path, read_agy_conversation, write_agy_conversation, AgyConversation,
@@ -138,18 +138,8 @@ pub async fn cmd_hook_stop(
     identity: &str,
 ) -> Result<()> {
     let payload = read_stdin_payload();
-    let (attached, agy_pid) = record_agy_conversation(&payload, project_opt.clone());
-    let project = project_opt
-        .or_else(|| payload.workspace_paths.as_ref().and_then(|w| w.first()).cloned())
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        });
-
-    let pending = fetch_pending_for_project(backend_url, &project, identity).await;
+    let (attached, agy_pid) = record_agy_conversation(&payload, project_opt);
     let runtime_dir = session_runtime_dir();
-
     let should_prompt_reattach = if !attached {
         if let Some(pid) = agy_pid {
             let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
@@ -172,7 +162,16 @@ pub async fn cmd_hook_stop(
         false
     };
 
-    let out = build_stop_output(&pending, should_prompt_reattach);
+    let out = match fetch_pending_for_cascade(
+        backend_url,
+        payload.conversation_id.as_deref(),
+        identity,
+    )
+    .await
+    {
+        Ok(pending) => build_stop_output(&pending, should_prompt_reattach),
+        Err(error) => build_stop_error_output(&format!("{error:#}"), should_prompt_reattach),
+    };
     print!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
@@ -238,6 +237,18 @@ pub fn build_stop_output(
     }
 }
 
+fn build_stop_error_output(error: &str, prompt_reattach: bool) -> Value {
+    let base = build_stop_output(&[], prompt_reattach);
+    let previous = base.get("reason").and_then(Value::as_str).unwrap_or_default();
+    let failure = format!("open-agent-bridge: could not check pending channel messages: {error}");
+    let reason = if previous.is_empty() {
+        failure
+    } else {
+        format!("{previous}\n{failure}")
+    };
+    json!({ "decision": "continue", "reason": reason })
+}
+
 async fn fetch_pending_for_project(
     backend_url: &str,
     project: &str,
@@ -295,6 +306,65 @@ async fn fetch_pending_for_project(
         .collect()
 }
 
+async fn fetch_pending_for_cascade(
+    backend_url: &str,
+    cascade_id: Option<&str>,
+    identity: &str,
+) -> Result<Vec<ChannelConversationListEntry>> {
+    let Some(cascade_id) = cascade_id.filter(|id| !id.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .context("building the Hub client for the Antigravity Stop hook")?;
+    let base = backend_url.trim_end_matches('/');
+    let agents: Vec<RegistryEntry> = client
+        .get(format!("{base}/agents?entryType=client"))
+        .send()
+        .await
+        .context("requesting Antigravity client sessions from the Hub")?
+        .error_for_status()
+        .context("Hub rejected the Antigravity client-session lookup")?
+        .json()
+        .await
+        .context("decoding Antigravity client sessions from the Hub")?;
+    let mut matches = agents.into_iter().filter(|entry| {
+        entry.registration.identity.as_deref().unwrap_or("global") == identity
+            && entry.registration.session.as_ref().is_some_and(|session| {
+                session.client == "antigravity" && session.id == cascade_id
+            })
+    });
+    let Some(agent) = matches.next() else {
+        return Ok(Vec::new());
+    };
+    if matches.next().is_some() {
+        anyhow::bail!("multiple Antigravity client registrations match the cascade ID");
+    }
+    let agent_id = agent.registration.agent_id;
+    let conversations: Vec<ChannelConversationListEntry> = client
+        .get(format!("{base}/channel/conversations"))
+        .query(&[
+            ("pending", "true"),
+            ("identity", identity),
+            ("agentId", agent_id.as_str()),
+        ])
+        .send()
+        .await
+        .context("requesting Antigravity pending messages from the Hub")?
+        .error_for_status()
+        .context("Hub rejected the Antigravity pending-message lookup")?
+        .json()
+        .await
+        .context("decoding Antigravity pending messages from the Hub")?;
+    Ok(conversations
+        .into_iter()
+        .filter(|conversation| {
+            conversation.last_message.identity.as_deref().unwrap_or("global") == identity
+                && conversation.last_message.to_agent_id.as_deref() == Some(agent_id.as_str())
+        })
+        .collect())
+}
 fn norm_path(p: &str) -> String {
     let s = Path::new(p).to_string_lossy().replace('\\', "/");
     let trimmed = s.trim_end_matches('/');

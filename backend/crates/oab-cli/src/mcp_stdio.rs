@@ -445,7 +445,7 @@ impl BridgeRuntime {
                                             if ev == "error" {
                                                 eprintln!("[oab-mcp] hub refused a frame: {}", v["error"]);
                                             }
-                                            if ev == "channel.message" || ev == "agent.message" {
+                                            if ev == "channel.message" {
                                                 if let Ok(msg) = serde_json::from_value::<ChannelMessage>(v["data"].clone()) {
                                                     rt_ws.handle_incoming_message(msg, false).await;
                                                 }

@@ -521,16 +521,28 @@ pub fn build_stable_client_agent_id(
 
 pub const SURROGATE_URL: &str = "surrogate://hub";
 
-pub fn surrogate_registration(
-    agent_id: &str,
-    harness: &str,
-    session_id: &str,
-    project_path: &str,
-    pid: u32,
-    name: Option<String>,
-    transport: SessionTransport,
-    identity: &str,
-) -> AgentRegistration {
+pub struct SurrogateRegistrationArgs<'a> {
+    pub agent_id: &'a str,
+    pub harness: &'a str,
+    pub session_id: &'a str,
+    pub project_path: &'a str,
+    pub pid: u32,
+    pub name: Option<String>,
+    pub transport: SessionTransport,
+    pub identity: &'a str,
+}
+
+pub fn surrogate_registration(args: SurrogateRegistrationArgs<'_>) -> AgentRegistration {
+    let SurrogateRegistrationArgs {
+        agent_id,
+        harness,
+        session_id,
+        project_path,
+        pid,
+        name,
+        transport,
+        identity,
+    } = args;
     let project_name = Path::new(project_path)
         .file_name()
         .and_then(|s| s.to_str())

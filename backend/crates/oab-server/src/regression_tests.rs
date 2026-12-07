@@ -648,32 +648,201 @@ async fn rc6_channel_message_reaches_only_its_target() {
     assert!(got_o.is_empty(), "other-identity watcher got frames: {got_o:?}");
 }
 
-/// RC-6: the `agent.message` relay delivers once to its target and is not rebroadcast.
+/// R5O-02: the legacy WS `agent.message` frame is rejected instead of bypassing storage,
+/// sender identity, namespace isolation and delivery receipts.
 #[tokio::test]
-async fn rc6_agent_message_relay_reaches_only_its_target() {
-    let (base, _state, _d) = server().await;
+async fn r5o02_ws_agent_message_is_explicitly_rejected_and_unstored() {
+    let (base, state, _d) = server().await;
     let c = reqwest::Client::new();
-    for (aid, sid) in [("client-claude-rc6r1", "6f0c7a52-0000-4000-8000-00000000c6d1"), ("client-claude-rc6r2", "6f0c7a52-0000-4000-8000-00000000c6d2"), ("client-claude-rc6r3", "6f0c7a52-0000-4000-8000-00000000c6d3")] {
-        register(&c, &base, aid, "claude", sid, ID).await;
-    }
-    let mut from = identify(&base, "client-claude-rc6r1").await;
-    let mut to = identify(&base, "client-claude-rc6r2").await;
-    let mut other = identify(&base, "client-claude-rc6r3").await;
-    for ws in [&mut from, &mut to, &mut other] {
-        text_frames(ws, Duration::from_millis(200)).await;
-    }
-    from.send(WsMsg::Text(
-        json!({ "type": "agent.message", "data": { "toAgentId": "client-claude-rc6r2", "content": "rc6-relay-body" } })
+    register(&c, &base, "client-claude-r5o02", "claude", "6f0c7a52-0000-4000-8000-00000000a502", ID).await;
+    let mut source = watcher(&base, ID).await;
+    let mut target = identify(&base, "client-claude-r5o02").await;
+    text_frames(&mut source, Duration::from_millis(150)).await;
+    text_frames(&mut target, Duration::from_millis(150)).await;
+
+    source
+        .send(WsMsg::Text(
+            json!({
+                "type": "agent.message",
+                "data": {
+                    "messageId": "r5o02-untracked",
+                    "conversationId": "r5o02-untracked-conversation",
+                    "fromAgentId": "spoofed-sender",
+                    "toAgentId": "client-claude-r5o02",
+                    "identity": "foreign-identity",
+                    "content": "r5o02-private-body"
+                }
+            })
             .to_string()
             .into(),
-    ))
-    .await
-    .unwrap();
-    let wait = Duration::from_millis(600);
-    let got_to = text_frames(&mut to, wait).await;
-    assert_eq!(got_to.iter().filter(|f| f.contains("rc6-relay-body")).count(), 1, "target frames: {got_to:?}");
-    let got_other = text_frames(&mut other, wait).await;
-    assert!(!got_other.iter().any(|f| f.contains("rc6-relay-body")), "relay leaked: {got_other:?}");
+        ))
+        .await
+        .unwrap();
+
+    let source_frames = text_frames(&mut source, Duration::from_millis(500)).await;
+    assert!(
+        source_frames.iter().any(|frame| frame.contains("\"type\":\"error\"")),
+        "unsupported relay was not rejected: {source_frames:?}"
+    );
+    let target_frames = text_frames(&mut target, Duration::from_millis(500)).await;
+    assert!(
+        !target_frames.iter().any(|frame| frame.contains("r5o02-private-body")),
+        "untracked message reached the target: {target_frames:?}"
+    );
+    assert!(state.store.get_conversation("r5o02-untracked-conversation").unwrap().is_none());
+}
+
+
+/// R5O-01: compat and V2 send reject an exact agentId owned by another identity before storage.
+#[tokio::test]
+async fn r5o01_compat_and_v2_send_reject_cross_identity_targets() {
+    let (base, state, _d) = server().await;
+    let c = reqwest::Client::new();
+    let target = "client-claude-r5o01-foreign";
+    register(
+        &c,
+        &base,
+        target,
+        "claude",
+        "6f0c7a52-0000-4000-8000-00000000a501",
+        "r5o-target-identity",
+    )
+    .await;
+    let mut target_ws = identify(&base, target).await;
+    text_frames(&mut target_ws, Duration::from_millis(150)).await;
+
+    let compat = c
+        .post(format!("{base}/channel/messages"))
+        .json(&json!({
+            "fromAgentId": "r5o-sender",
+            "toAgentId": target,
+            "content": "r5o-cross-identity",
+            "identity": "r5o-sender-identity"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let compat_status = compat.status().as_u16();
+    let compat_body = compat.text().await.unwrap();
+
+    let v2 = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "target": target,
+            "message": "r5o-v2-cross-identity",
+            "identity": "r5o-sender-identity",
+            "autoHeal": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let v2_status = v2.status().as_u16();
+    let v2_body = v2.text().await.unwrap();
+    assert_eq!(
+        [compat_status, v2_status],
+        [409, 409],
+        "compat response {compat_body}; V2 response {v2_body}"
+    );
+    assert_eq!(stored_conversations(&state), 0);
+    let frames = text_frames(&mut target_ws, Duration::from_millis(300)).await;
+    assert!(!frames.iter().any(|frame| frame.contains("r5o-cross-identity")));
+}
+
+/// R5O-01: a delivery-status query treats a live target from another identity as unavailable.
+#[tokio::test]
+async fn r5o01_message_target_liveness_is_identity_scoped() {
+    let (base, state, _d) = server().await;
+    let c = reqwest::Client::new();
+    let target = "client-claude-r5o01-live";
+    register(
+        &c,
+        &base,
+        target,
+        "claude",
+        "6f0c7a52-0000-4000-8000-00000000a503",
+        "r5o-target-identity",
+    )
+    .await;
+    let mut target_ws = identify(&base, target).await;
+    text_frames(&mut target_ws, Duration::from_millis(150)).await;
+
+    let mut msg = stored_message("r5o-liveness", "r5o-liveness-message", target, None);
+    msg.identity = Some("r5o-sender-identity".into());
+    let (live, _reason) = state.message_target_liveness(&msg).await;
+    assert!(!live, "foreign-identity target was marked resendable");
+}
+
+/// R5O-01: V2 cannot append to a conversation owned by another identity.
+#[tokio::test]
+async fn r5o01_v2_send_rejects_foreign_conversation_owner() {
+    let (base, state, _d) = server().await;
+    let c = reqwest::Client::new();
+    let target = "client-claude-r5o01-conversation";
+    register(
+        &c,
+        &base,
+        target,
+        "claude",
+        "6f0c7a52-0000-4000-8000-00000000a504",
+        ID,
+    )
+    .await;
+    let mut target_ws = identify(&base, target).await;
+    text_frames(&mut target_ws, Duration::from_millis(150)).await;
+    let mut original = stored_message("r5o-shared-conversation", "r5o-owner-message", target, None);
+    original.identity = Some("r5o-owner-identity".into());
+    original.content = "r5o-stored-secret".into();
+    state.store.create_message(original).unwrap();
+
+    let response = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "target": target,
+            "conversationId": "r5o-shared-conversation",
+            "message": "r5o-replacement",
+            "identity": ID,
+            "autoHeal": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 409, "foreign conversation was writable: {body}");
+    assert!(!body.contains("r5o-stored-secret"));
+    assert_eq!(stored_conversations(&state), 1);
+}
+
+/// R5O-01: reusing a stored messageId across identities or conversations is a conflict,
+/// and the compat response never returns the previously stored content.
+#[tokio::test]
+async fn r5o01_compat_message_id_reuse_is_a_content_free_conflict() {
+    let (base, state, _d) = server().await;
+    let mut original = stored_message("r5o-owner-conversation", "r5o-shared-message-id", "unused", None);
+    original.identity = Some("r5o-owner-identity".into());
+    original.content = "r5o-stored-secret".into();
+    state.store.create_message(original).unwrap();
+
+    let response = reqwest::Client::new()
+        .post(format!("{base}/channel/messages"))
+        .json(&json!({
+            "messageId": "r5o-shared-message-id",
+            "conversationId": "r5o-foreign-conversation",
+            "fromAgentId": "r5o-foreign-sender",
+            "content": "r5o-replacement-secret",
+            "identity": "r5o-foreign-identity"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 409, "messageId reuse was accepted: {body}");
+    assert!(!body.contains("r5o-stored-secret"));
+    assert_eq!(stored_conversations(&state), 1);
+    let stored = state.store.get_conversation("r5o-owner-conversation").unwrap().unwrap();
+    assert_eq!(stored.messages[0].content, "r5o-stored-secret");
+    assert!(state.store.get_conversation("r5o-foreign-conversation").unwrap().is_none());
 }
 
 /// RC-5/RC-6 (AST-02): the connect-time snapshot and registry events are partitioned by

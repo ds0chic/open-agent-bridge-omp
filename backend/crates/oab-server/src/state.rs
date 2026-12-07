@@ -3,7 +3,7 @@ use oab_connectors::prompt::build_injection_prompt;
 use oab_connectors::selector::resolve_target;
 use oab_connectors::{
     surrogate_registration, ConnectorRegistry, DeliveryEndpoint, HealPlan, PipeOutcomeKind,
-    SystemSnapshot, SURROGATE_URL,
+    SurrogateRegistrationArgs, SystemSnapshot, SURROGATE_URL,
 };
 use oab_protocol::api::{
     BridgeState, ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport,
@@ -394,16 +394,16 @@ impl AppState {
         project_path: &str,
         name: Option<String>,
     ) -> anyhow::Result<RegistryEntry> {
-        let reg = surrogate_registration(
+        let reg = surrogate_registration(SurrogateRegistrationArgs {
             agent_id,
-            &surr.harness,
-            &surr.session_id,
+            harness: &surr.harness,
+            session_id: &surr.session_id,
             project_path,
-            surr.pid,
+            pid: surr.pid,
             name,
-            endpoint_to_transport(&surr.endpoint),
-            &surr.identity,
-        );
+            transport: endpoint_to_transport(&surr.endpoint),
+            identity: &surr.identity,
+        });
         self.surrogates.write().await.insert(agent_id.to_string(), surr);
         let entry = self.register_agent(reg).await;
         if entry.is_err() {
@@ -527,6 +527,11 @@ impl AppState {
                 None
             });
         };
+        if target.registration.identity.as_deref().unwrap_or("global") != identity {
+            return Ok(Some(format!(
+                "Client session {target_id} is offline (not registered); the message was not stored."
+            )));
+        }
         if target.registration.entry_type.as_deref() != Some("client") {
             return Ok(None);
         }
@@ -574,6 +579,9 @@ impl AppState {
         let Some(target) = target else {
             return (false, Some(format!("Original target {to_agent_id} is offline.")));
         };
+        if target.registration.identity.as_deref().unwrap_or("global") != msg_ident {
+            return (false, Some(format!("Original target {to_agent_id} is offline.")));
+        }
         if target.registration.entry_type.as_deref() != Some("client") {
             return (true, None);
         }
@@ -964,7 +972,11 @@ impl AppState {
                 format!("Unknown harness: {harness_id}"),
             ));
         };
-        let oab_bin = sibling_oab_bin();
+        if req.project_path.as_deref().is_none_or(|path| path.trim().is_empty()) {
+            return Err((StatusCode::BAD_REQUEST, "projectPath is required for connector setup.".into()));
+        }
+        let oab_bin = sibling_oab_bin()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let connectors_dir = find_connectors_dir();
         driver
             .setup(req, &oab_bin, connectors_dir.as_deref())
@@ -1803,9 +1815,10 @@ impl AppState {
                 });
                 continue;
             }
-            let Some(driver) = self.connectors.by_id(&item.harness) else {
-                continue;
-            };
+            let driver = self
+                .connectors
+                .by_id(&item.harness)
+                .expect("a discovered session must have a registered connector driver");
             let plan = driver.heal(item, &snap).await;
             match plan {
                 HealPlan::AlreadyOnline { agent_id } => {
@@ -2052,13 +2065,12 @@ pub fn deterministic_conv_id(a: &str, b: &str) -> String {
     .to_string()
 }
 
-pub fn sibling_oab_bin() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        let candidate = exe.with_file_name(if cfg!(windows) { "oab.exe" } else { "oab" });
-        if candidate.exists() {
-            return candidate;
-        }
-        return exe;
+pub fn sibling_oab_bin() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let candidate = exe.with_file_name(if cfg!(windows) { "oab.exe" } else { "oab" });
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        anyhow::bail!("sibling oab CLI executable not found at {}", candidate.display())
     }
-    PathBuf::from(if cfg!(windows) { "oab.exe" } else { "oab" })
 }
