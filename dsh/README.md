@@ -3,30 +3,9 @@
 Cross-process messaging for **DeepSeek Harness** (DSH): MCP tools, WebSocket
 routing, delivery receipts and SQLite persistence.
 
-`dsh-agent-message` already lets sessions inside **one** DSH process message each
-other. This package makes the same thing work **across processes** (two `dsh`
-windows, a web profile plus a CLI session, several machines sharing a hub) and
-exposes the network to non-DSH agents over MCP.
+The DSH plugin connects to the Rust OAB V2 backend by default. It shares the backend and identity used by the other OAB clients. Each connected DSH process advertises its sessions over WebSocket. V2 delivers to an exact session on a live connection and records the native receipt in SQLite. Disconnected recipients are refused and reconnecting does not replay messages.
 
-```
-   Claude Code / OMP / Codex ──MCP stdio──┐
-                                          v
-   DSH process A ──WS──►  dsh-bridge hub :7517  ◄──WS── DSH process B
-     session 1                HTTP + WS                 session 3
-     session 2               SQLite + ACKs              session 4
-                                    ▲
-                                    └── dsh-bridge CLI (send / inbox / receipts)
-```
-
-## What it provides
-
-| Requirement | How |
-| :--- | :--- |
-| **MCP** | `dsh-bridge mcp` is a stdio MCP server with `agent_bridge_guide`, `list_agents`, `message_client_session`, `channel_inbox`, `reply`, `channel_receipts`, `channel_clear`. Zero SDK dependency, newline-delimited JSON-RPC. |
-| **WebSocket routing** | Every DSH process holds one socket. A message goes to the live session, else to a process whose catalog contains that session (which resumes it), else it waits. Broadcast reaches every other session in the same identity. |
-| **Message receipts** | `queued → routed → accepted → claimed → settled`, plus `read`, `failed`, `discarded`. Each hop is one append-only row; `dsh-bridge receipts <id>` shows the trail. |
-| **SQLite persistence** | `node:sqlite` (Node 24 built-in): sessions, conversations, messages, acks. A message for an offline session survives restarts and is delivered when a process that can resume it connects. |
-| **Native session control** | `agent.followup()` (default), `agent.steer()` and `agent.inject()` on a running target; `agent.whenIdle()` marks the delivery settled. |
+Choose `backend: standalone` for a separate DSH-only deployment. The included `dsh-bridge` CLI and stdio adapter target this Node service, which supports offline queuing and detailed DSH inbox transitions.
 
 ## Install
 
@@ -36,35 +15,21 @@ dsh plugin --profile web add /path/to/open-agent-bridge/dsh
 # or: dsh plugin --profile web add github:<owner>/open-agent-bridge#dsh  (after publishing)
 ```
 
-The plugin self-registers through `cordis.patch.yml`. It starts the hub on first
-use (`127.0.0.1:7517`) unless one is already healthy, then every live session
-joins automatically. A hub it starts is owned by that profile: the plugin stops
-and reaps it when the plugin is disposed (profile exit), while an already-healthy
-external/standalone hub is never stopped. With `autoStart: false` the plugin
-never spawns one. Restart the profile after installing.
+The plugin self-registers through `cordis.patch.yml`. Restart the profile after installing. With `autoStart` enabled, a missing local backend starts on first use. V2 launches `OAB_SERVER_BIN` or `oab-server` from PATH. Standalone mode launches the bundled Node daemon. The profile reaps the child it started when it exits.
 
 Settings (`Settings → Plugin configuration`) or environment variables:
 
 | Setting | Env | Default |
 | :--- | :--- | :--- |
-| `registryUrl` | `DSH_BRIDGE_URL` | `http://127.0.0.1:7517` |
+| `backend` | `DSH_BRIDGE_BACKEND` | `v2` |
+| `registryUrl` | V2 checks `OAB_BACKEND_URL`, `AGENT_BRIDGE_REGISTRY_URL`, then `DSH_BRIDGE_URL`. Standalone uses `DSH_BRIDGE_URL`. | V2 `http://127.0.0.1:4999`, standalone `http://127.0.0.1:7517` |
 | `identity` | `DSH_BRIDGE_IDENTITY` | `global` |
-| `autoStart` | — | `true` (spawn the hub when it is down) |
+| `autoStart` | — | `true` for a local hub |
 | `autoResumeOffline` | — | `true` (resume an unloaded target before delivery) |
 
-### Hub isolation (operational consequence)
+An explicit `registryUrl` overrides the environment. The plugin checks the selected product and protocol at `/health`. Standalone stores data in `~/.dsh-open-agent-bridge/bridge.sqlite` by default. Each service has its own sessions, messages and database.
 
-`dsh-bridge` runs its **own** hub, separate from the root `open-agent-bridge`
-registry: default `http://127.0.0.1:7517` (override with `--registry-url` /
-`DSH_BRIDGE_URL` or the plugin's `registryUrl` setting) and SQLite at
-`~/.dsh-open-agent-bridge/bridge.sqlite` (override `serve --db <path>`). The root
-hub's `:4999` registry, identities, agent lists and channel receipts are **not
-shared** with this one, and messages do not cross between them. Point every peer
-— DSH plugins, MCP clients and the CLI — at the same service, and never run two
-hubs against one database. There is no silent dual-registry or pretend
-interoperability: configure the bridge you intend to use.
-
-### MCP client config
+### Standalone MCP client config
 
 ```json
 {
@@ -82,7 +47,7 @@ Add the same block to `.mcp.json` (Claude Code), `.omp/mcp.json` (OMP) or
 `~/.codex/config.toml` (`codex mcp add`). The adapter registers itself as
 `mcp-<pid>`, so DSH agents can message it and it can message them.
 
-## CLI
+## Standalone CLI
 
 ```sh
 dsh-bridge serve [--host 127.0.0.1] [--port 7517] [--db <path>]
@@ -104,10 +69,11 @@ dsh-bridge receipts <messageId>
 | `bridge_receipts` | Full receipt trail for one message. |
 | `bridge_clear` | Mark conversations read (all, or one). |
 
-The calling session always comes from `exec.agent`, never from a parameter, so a
-session cannot spoof another sender.
+The host supplies the calling session through `exec.agent`. In V2, `expectsResponse` defaults to true. `bridge_clear` marks existing messages read for that recipient. Other recipients keep their own read state and new arrivals appear in the next inbox query.
 
 ## Receipts
+
+V2 writes `displayed_to_client` after the native DSH call accepts the message. An actual reply adds `answered`. A delivery error adds `failed` for the matching attempt. Read markers are stored separately. The following states belong to the standalone service.
 
 | State | Meaning |
 | :--- | :--- |
@@ -125,15 +91,9 @@ answer was good.
 
 ## Protocol (WebSocket)
 
-Server → client: `{type:"deliver", sessionId, message:{messageId, conversationId,
-fromAgentId, fromAgentName, content, kind, mode, identity, createdAt, meta}}`,
-`{type:"ping"}`, `{type:"welcome"}`.
+Server → client: `{type:"deliver", sessionId, message:{messageId, conversationId, fromAgentId, fromAgentName, content, kind, mode, identity, createdAt, meta}}`. V2 also includes `attemptCount` so a delayed receipt stays associated with its delivery attempt.
 
-Client → server: `hello` (pid, identity, `sessions` = live ids, `catalog` = every
-session this process can resume, names/projects), `catalog` updates, `ack`
-(`messageId`, `state`, `detail`), `pong`.
-
-Identity is a hard wall: routing, inbox and receipts are all scoped by it.
+Client → server: `hello` supplies the PID, identity, live session IDs, resumable catalog, names and projects. The plugin posts V2 receipts to `POST /channel/ack` and standalone receipts to `POST /channel/acks`.
 
 ## Verify
 

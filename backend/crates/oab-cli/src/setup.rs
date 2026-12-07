@@ -1,0 +1,191 @@
+use anyhow::Result;
+use oab_connectors::{ConnectorRegistry, SystemSnapshot};
+use oab_protocol::api::{ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession};
+use oab_sys::proc_tree::find_connectors_dir;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub fn sibling_bin(name: &str) -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        let candidate = exe.with_file_name(&exe_name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
+pub fn cmd_setup(
+    harness: &str,
+    project: Option<PathBuf>,
+    identity: &str,
+    desktop: bool,
+    backend_url: &str,
+) -> Result<()> {
+    let registry = ConnectorRegistry::new();
+    let oab_bin = std::env::current_exe().unwrap_or_else(|_| sibling_bin("oab"));
+    let connectors_dir = find_connectors_dir();
+    let req = ConnectorSetupRequest {
+        project_path: project.map(|p| p.display().to_string()),
+        identity: Some(identity.to_string()),
+        desktop: Some(desktop),
+        backend_url: Some(backend_url.to_string()),
+    };
+
+    if harness.eq_ignore_ascii_case("http-mcp") {
+        let d = oab_connectors::http_mcp_descriptor(backend_url);
+        println!("✓ {} [Direct HTTP MCP]", d.display_name);
+        println!("  {}", d.status_detail);
+        println!("{}", d.config_snippet);
+        return Ok(());
+    }
+
+    if harness.eq_ignore_ascii_case("all") {
+        let results = registry
+            .connectors()
+            .iter()
+            .map(|c| (c.id(), c.setup(&req, &oab_bin, connectors_dir.as_deref())))
+            .collect();
+        return report_setup_all(results);
+    }
+
+    let Some(driver) = registry.by_id(harness) else {
+        anyhow::bail!(
+            "Unknown harness `{harness}`. Valid values: all, http-mcp, claude, omp, opencode, antigravity, codex, grok, dsh"
+        );
+    };
+    let res = driver.setup(&req, &oab_bin, connectors_dir.as_deref())?;
+    println!("✓ [{}] {}", res.harness, res.detail);
+    for p in &res.written_paths {
+        println!("  wrote: {p}");
+    }
+    Ok(())
+}
+
+/// Print every harness's real outcome; any failure makes the whole run fail (RC-8, AST-18).
+fn report_setup_all(results: Vec<(&str, Result<ConnectorSetupResponse>)>) -> Result<()> {
+    let mut failed = Vec::new();
+    for (id, res) in results {
+        match res {
+            Ok(res) => {
+                println!("✓ [{}] {}", res.harness, res.detail);
+                for p in &res.written_paths {
+                    println!("  wrote: {p}");
+                }
+            }
+            Err(e) => {
+                println!("✗ [{id}] failed: {e:#}");
+                failed.push(id);
+            }
+        }
+    }
+    if !failed.is_empty() {
+        anyhow::bail!("setup failed for: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
+    let base = backend_url.trim_end_matches('/');
+    println!("open-agent-bridge V2 Doctor");
+    println!("────────────────────────────────────────");
+    let exe = std::env::current_exe()?;
+    println!("✓ CLI Binary:    {}", exe.display());
+    let server_bin = sibling_bin("oab-server");
+    println!(
+        "{} Server Binary: {}",
+        if server_bin.exists() { "✓" } else { "!" },
+        server_bin.display()
+    );
+    let panel_bin = sibling_bin("oab-panel");
+    println!(
+        "{} Panel Binary:  {} {}",
+        if panel_bin.exists() { "✓" } else { "·" },
+        panel_bin.display(),
+        if panel_bin.exists() { "" } else { "(optional — backend-only mode supported)" }
+    );
+    if let Some(cdir) = find_connectors_dir() {
+        println!("✓ Connectors:    {}", cdir.display());
+    } else {
+        println!("! Connectors dir not found beside executable");
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let status_res = client.get(format!("{base}/api/v1/status")).send().await;
+    let backend_ok = match status_res {
+        Ok(r) if r.status().is_success() => {
+            let v: serde_json::Value = r.json().await.unwrap_or_default();
+            println!(
+                "✓ Backend online at {base} (HTTP MCP: {})",
+                v.get("httpMcpEndpoint").and_then(|x| x.as_str()).unwrap_or("")
+            );
+            true
+        }
+        _ => {
+            println!("✗ Backend offline at {base} (start headless with `oab up` or `oab-server`)");
+            false
+        }
+    };
+
+    let registry = ConnectorRegistry::new();
+    println!("\nHarness Connectors (Tool Plane vs Wake Plane):");
+    for d in registry.descriptors(base) {
+        let icon = if d.installed { "✓" } else { "·" };
+        println!(
+            "  {icon} {:<12} {:<30} plainMCP={:<3} mode={:?}",
+            d.id,
+            d.display_name,
+            if d.plain_mcp_supported { "yes" } else { "NO" },
+            d.connector_mode
+        );
+        println!("      status: {}", d.status_detail);
+        println!("      wake:   {}", d.wake_mechanism);
+    }
+
+    let snap = SystemSnapshot::capture(Vec::new(), "global");
+    let discovered: Vec<DiscoveredSession> = registry.discover_all(&snap).await;
+    println!("\nLocal runtime scan: {} session(s) detected.", discovered.len());
+    for s in discovered {
+        println!(
+            "  - #{:<8} {:<11} {:<18} pid={:<6} state={:?}",
+            s.short_id,
+            s.harness,
+            s.project_name,
+            s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+            s.bridge_state
+        );
+    }
+    if !backend_ok {
+        anyhow::bail!("Backend offline at {base}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RC-8 (AST-18): one failed harness fails `setup all` and is named in the error.
+    #[test]
+    fn setup_all_fails_when_any_harness_fails() {
+        let ok = || {
+            Ok(ConnectorSetupResponse {
+                ok: true,
+                harness: "claude".into(),
+                written_paths: vec![],
+                detail: "done".into(),
+            })
+        };
+        assert!(report_setup_all(vec![("claude", ok())]).is_ok());
+        let err = report_setup_all(vec![("claude", ok()), ("codex", Err(anyhow::anyhow!("bad toml")))])
+            .unwrap_err();
+        assert!(err.to_string().contains("codex"), "{err}");
+    }
+}

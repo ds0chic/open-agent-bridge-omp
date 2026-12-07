@@ -1,0 +1,19 @@
+[package]
+name = "oab-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs.workspace = true
+tempfile.workspace = true
+oab-protocol = { path = "../oab-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

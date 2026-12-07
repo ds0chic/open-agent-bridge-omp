@@ -1,0 +1,218 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    #[serde(default)]
+    pub jsonrpc: Option<String>,
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+pub fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "hub_status",
+            "description": "Inspect backend Hub status, uptime, counts (online, surrogates, recoverable, pending replies, suppressed), and HTTP MCP endpoint.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "find_sessions",
+            "description": "Discover live AND dropped-but-recoverable agent sessions with their exact agentId / native session id, PID, OS process chain, and bridge state. The query filter is for browsing only; send, heal and manage_session take exact ids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Filter by shortId, PID, project, or session name" },
+                    "harness": { "type": "string", "description": "Filter by harness id (claude, omp, opencode, antigravity, codex, grok, dsh)" },
+                    "includeDropped": { "type": "boolean", "description": "Include dropped/unattached local sessions (default: true)" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "list_agents",
+            "description": "V1-compatible alias returning currently registered Hub agents and client sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "skill": { "type": "string" },
+                    "project": { "type": "string" },
+                    "healthyOnly": { "type": "boolean" },
+                    "includeClients": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "send",
+            "description": "Send a message to one live session addressed by its EXACT agentId or native session id (`target`) or native session id (`sessionId`), or broadcast=true to all live sessions. Prefixes, names, PIDs and projects are never resolved. An offline target fails explicitly; nothing is stored for replay. autoHeal=true (opt-in) first tries to recover a dropped session with that exact id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message"],
+                "properties": {
+                    "target": { "type": "string", "description": "Full agentId or full native session id" },
+                    "sessionId": { "type": "string", "description": "Full native session id" },
+                    "broadcast": { "type": "boolean", "description": "Broadcast to all live sessions in this identity" },
+                    "message": { "type": "string" },
+                    "autoHeal": { "type": "boolean", "description": "Opt-in: recover a dropped session with this exact id before sending (default false)" },
+                    "expectsResponse": { "type": "boolean" },
+                    "conversationId": { "type": "string" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "message_client_session",
+            "description": "V1-compatible send tool. Address the target by exact `clientId` (agentId) or exact native `sessionId`. `project` (+ `clientType`) is accepted only for sessions that are not session-bound and must match exactly one; Claude/Codex/OMP/Grok/Antigravity sessions must be addressed exactly. An offline target fails explicitly; nothing is stored for replay.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message"],
+                "properties": {
+                    "clientId": { "type": "string", "description": "Exact agentId" },
+                    "sessionId": { "type": "string", "description": "Exact native session id" },
+                    "target": { "type": "string", "description": "Exact agentId or native session id" },
+                    "project": { "type": "string" },
+                    "clientType": { "type": "string" },
+                    "conversationId": { "type": "string" },
+                    "message": { "type": "string" },
+                    "expectsResponse": { "type": "boolean" },
+                    "autoHeal": { "type": "boolean", "description": "Opt-in heal of a dropped session with this exact id (default false)" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "reply",
+            "description": "Reply to an incoming message or conversation thread. Only `message` is required when unambiguous; pass `conversationId` or `to` or explicit IDs to disambiguate.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message"],
+                "properties": {
+                    "message": { "type": "string" },
+                    "agentId": { "type": "string" },
+                    "conversationId": { "type": "string" },
+                    "replyTo": { "type": "string" },
+                    "to": { "type": "string" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "heal_session",
+            "description": "Recover dropped peer bridges (OMP rebind, Hub surrogates, Antigravity auto-attach hook) and/or run stale sidecar GC (gc=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "all": { "type": "boolean" },
+                    "gc": { "type": "boolean", "description": "Clean up dead PID sidecars and stale Hub entries" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "manage_session",
+            "description": "Inspect, rename/annotate (`action='update'`), or remove from Hub (`action='remove'`) a session addressed by exact agentId or native session id (or self when target omitted).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["inspect", "update", "remove"] },
+                    "target": { "type": "string", "description": "Exact agentId or native session id; omit for current session" },
+                    "name": { "type": "string" },
+                    "remarks": { "type": "string" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "session_info",
+            "description": "V1-compatible alias for inspecting or updating the current session's name and remarks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "remarks": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "channel_inbox",
+            "description": "List conversations (pending, active, or archived when includeSuppressed=true) or read one conversation's messages and ACK receipts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pendingOnly": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 200, "default": 50 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "includeSuppressed": { "type": "boolean" },
+                    "conversationId": { "type": "string" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "channel_clear",
+            "description": "Archive (suppress) one or all conversations, or restore an archived conversation with revive=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conversationId": { "type": "string" },
+                    "all": { "type": "boolean" },
+                    "revive": { "type": "boolean", "description": "Restore a previously archived conversation" }
+                }
+            }
+        }),
+        json!({
+            "name": "message_status",
+            "description": "Inspect delivery state and resendability of a sent message.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["messageId"],
+                "properties": {
+                    "messageId": { "type": "string" },
+                    "conversationId": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "resend_message",
+            "description": "Resend a message that failed pre-native.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["messageId"],
+                "properties": {
+                    "messageId": { "type": "string" },
+                    "conversationId": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "manage_connectors",
+            "description": "List/diagnose why each Harness needs its wake connector beyond plain MCP (`action='list'|'doctor'`), or install/configure a harness (`action='setup'`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "doctor", "setup"] },
+                    "harness": { "type": "string", "description": "claude, omp, opencode, antigravity, codex, grok, dsh" },
+                    "projectPath": { "type": "string", "description": "Target project directory for project-scoped install" },
+                    "identity": { "type": "string" },
+                    "desktop": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "agent_bridge_guide",
+            "description": "Quick architecture & tool reference (Tool Plane vs Wake Plane, TargetSelector, 1:1 UI parity tools).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "topic": { "type": "string" } }
+            }
+        }),
+    ]
+}

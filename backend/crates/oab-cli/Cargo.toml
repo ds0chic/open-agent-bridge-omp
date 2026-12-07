@@ -1,0 +1,35 @@
+[package]
+name = "oab-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oab"
+path = "src/bin/oab.rs"
+
+[[bin]]
+name = "open-agent-bridge"
+path = "src/bin/open-agent-bridge.rs"
+
+[dependencies]
+anyhow.workspace = true
+command-group = "5.0.1"
+tempfile.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+oab-connectors = { path = "../oab-connectors" }
+oab-protocol = { path = "../oab-protocol" }
+oab-sys = { path = "../oab-sys" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+

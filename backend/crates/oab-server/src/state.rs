@@ -1,0 +1,2064 @@
+use axum::http::StatusCode;
+use oab_connectors::prompt::build_injection_prompt;
+use oab_connectors::selector::resolve_target;
+use oab_connectors::{
+    surrogate_registration, ConnectorRegistry, DeliveryEndpoint, HealPlan, PipeOutcomeKind,
+    SystemSnapshot, SURROGATE_URL,
+};
+use oab_protocol::api::{
+    BridgeState, ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport,
+    HarnessDescriptor, HealOutcome, HealReport, MetadataUpdateRequest, ReplyRequest, SendRequest,
+    ServerStatusResponse, StatusCounts,
+};
+use oab_protocol::compat::{
+    AgentRegistration, ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot,
+    ChannelDeliveryState, ChannelMessage, ChannelMessageKind, ClientSessionMetadata,
+    MessageStatusView, RegistryEntry, RegistryEvent, SessionTransport, DELIVERY_UNKNOWN,
+    PRE_NATIVE_FAILURE,
+};
+use oab_store::{classify_message_status, now_ms, BridgeStore};
+use oab_sys::proc_tree::{find_connectors_dir, session_runtime_dir, ProcessSnapshot};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, RwLock};
+use uuid::Uuid;
+
+fn delivery_meta(session_id: Option<String>, mode: Option<oab_protocol::api::DshMode>) -> Option<HashMap<String, Value>> {
+    let mut meta = HashMap::new();
+    if let Some(sid) = session_id { meta.insert("targetSessionId".into(), Value::String(sid)); }
+    if let Some(mode) = mode { meta.insert("dshMode".into(), json!(mode)); }
+    (!meta.is_empty()).then_some(meta)
+}
+
+/// Harnesses whose sessions are bound to a native session id and must be
+/// addressed exactly (never by project or directory).
+pub fn is_exact_harness(client: &str) -> bool {
+    matches!(client, "claude" | "codex" | "omp" | "grok" | "antigravity")
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQuery {
+    pub skill: Option<String>,
+    pub project: Option<String>,
+    pub entry_type: Option<String>,
+    pub healthy: Option<bool>,
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SurrogateTarget {
+    pub harness: String,
+    pub endpoint: DeliveryEndpoint,
+    pub pid: u32,
+    pub identity: String,
+    /// The native session the surrogate was mounted for. Delivery is refused once
+    /// the process no longer hosts it.
+    pub session_id: String,
+    pub sidecar_path: Option<PathBuf>,
+}
+
+/// A hub event and who may receive it over the WebSocket (RC-5/RC-6).
+#[derive(Debug, Clone)]
+pub struct HubEvent {
+    /// Namespace of the event; connections scoped to another identity never see it.
+    pub identity: String,
+    /// `Some`: only these identified agents receive the body. `None`: every identified
+    /// agent in the namespace does. Anonymous watchers only get a content-free notice.
+    pub agents: Option<Vec<String>>,
+    pub event: RegistryEvent,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DshConnState {
+    pub pid: Option<u32>,
+    pub host: Option<String>,
+    pub identity: String,
+    pub process_name: String,
+    pub sessions: HashSet<String>,
+    pub catalog: HashSet<String>,
+}
+
+pub struct AppState {
+    pub store: Arc<BridgeStore>,
+    pub connectors: Arc<ConnectorRegistry>,
+    pub agents: RwLock<HashMap<String, RegistryEntry>>,
+    pub ws_clients: RwLock<HashMap<usize, mpsc::Sender<String>>>,
+    pub agent_ws: RwLock<HashMap<String, usize>>,
+    pub dsh_conns: RwLock<HashMap<usize, DshConnState>>,
+    pub dsh_session_ws: RwLock<HashMap<String, usize>>,
+    pub surrogates: RwLock<HashMap<String, SurrogateTarget>>,
+    pub event_tx: broadcast::Sender<HubEvent>,
+    pub next_ws_id: AtomicUsize,
+    pub shutdown_tx: mpsc::UnboundedSender<()>,
+    pub started_at_ms: i64,
+    pub backend_base_url: RwLock<String>,
+    pub isolated_dirs: Option<PathBuf>,
+}
+
+impl AppState {
+    pub fn new(store: Arc<BridgeStore>, shutdown_tx: mpsc::UnboundedSender<()>) -> Arc<Self> {
+        Self::with_isolation(store, shutdown_tx, None)
+    }
+
+    pub fn new_isolated(
+        store: Arc<BridgeStore>,
+        shutdown_tx: mpsc::UnboundedSender<()>,
+        root: PathBuf,
+    ) -> Arc<Self> {
+        Self::with_isolation(store, shutdown_tx, Some(root))
+    }
+
+    fn with_isolation(
+        store: Arc<BridgeStore>,
+        shutdown_tx: mpsc::UnboundedSender<()>,
+        isolated_dirs: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(512);
+        Arc::new(Self {
+            store,
+            connectors: Arc::new(ConnectorRegistry::new()),
+            agents: RwLock::new(HashMap::new()),
+            ws_clients: RwLock::new(HashMap::new()),
+            agent_ws: RwLock::new(HashMap::new()),
+            dsh_conns: RwLock::new(HashMap::new()),
+            dsh_session_ws: RwLock::new(HashMap::new()),
+            surrogates: RwLock::new(HashMap::new()),
+            event_tx,
+            next_ws_id: AtomicUsize::new(1),
+            shutdown_tx,
+            started_at_ms: now_ms(),
+            backend_base_url: RwLock::new("http://127.0.0.1:4999".to_string()),
+            isolated_dirs,
+        })
+    }
+
+    pub async fn set_backend_base_url(&self, base: String) {
+        *self.backend_base_url.write().await = base;
+    }
+
+    pub async fn backend_url(&self) -> String {
+        self.backend_base_url.read().await.clone()
+    }
+
+    pub fn runtime_dir_path(&self) -> PathBuf {
+        match &self.isolated_dirs {
+            Some(root) => root.join("run"),
+            None => session_runtime_dir(),
+        }
+    }
+
+    pub fn capture_snapshot(&self, live: Vec<RegistryEntry>, identity: &str) -> SystemSnapshot {
+        match &self.isolated_dirs {
+            // Isolated (test) hubs see only their own directories: no machine-wide
+            // named pipes or processes, so discovery and heal never reach a real session.
+            Some(root) => SystemSnapshot {
+                proc_snap: ProcessSnapshot::default(),
+                pipes: HashSet::new(),
+                live_agents: live,
+                identity: identity.to_string(),
+                runtime_dir: root.join("run"),
+                state_dir: root.join("state"),
+                claude_config_dir: root.join("claude"),
+                grok_home_dir: root.join("grok"),
+            },
+            None => SystemSnapshot::capture(live, identity),
+        }
+    }
+
+/// Publish a hub event to the WS connections of `identity` (see [`HubEvent`]).
+    pub fn publish(&self, identity: &str, agents: Option<Vec<String>>, event_type: &str, data: Value) {
+        let event = HubEvent {
+            identity: identity.to_string(),
+            agents,
+            event: RegistryEvent {
+                event_type: event_type.to_string(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                data,
+            },
+        };
+        // `send` only fails when no WS connection is subscribed, which is not an error.
+        let _ = self.event_tx.send(event);
+    }
+
+    /// A conversation as seen from `scope` (RC-5). `None` is the unscoped V1 compat read
+    /// (V1 clients send no identity); a conversation of another identity is not found.
+    pub fn conversation_in(
+        &self,
+        conv_id: &str,
+        scope: Option<&str>,
+        include_suppressed: bool,
+    ) -> anyhow::Result<Option<ChannelConversationSnapshot>> {
+        let snap = self.store.get_conversation_ex(conv_id, include_suppressed)?;
+        Ok(snap.filter(|s| scope.is_none_or(|id| snapshot_identity(s) == id)))
+    }
+
+    /// Conversation list of `scope` (`None`: unscoped V1 compat read).
+    pub fn conversations_in(
+        &self,
+        scope: Option<&str>,
+        pending_only: bool,
+        include_suppressed: bool,
+    ) -> anyhow::Result<Vec<ChannelConversationListEntry>> {
+        self.store.conversation_page(scope, None, pending_only, include_suppressed, u32::MAX, 0)
+    }
+
+    /// Archive (`archived=true`) or revive a conversation of `scope`. Returns whether the
+    /// archive state changed; a conversation of another identity is never touched.
+    pub fn set_conversation_archived(
+        &self,
+        conv_id: &str,
+        scope: Option<&str>,
+        archived: bool,
+    ) -> anyhow::Result<bool> {
+        let Some(snap) = self.conversation_in(conv_id, scope, true)? else {
+            return Ok(false);
+        };
+        let changed = if archived {
+            self.store.suppress_conversation(conv_id)?
+        } else {
+            self.store.revive_conversation(conv_id)?
+        };
+        if changed {
+            let event = if archived {
+                "channel.conversation.suppressed"
+            } else {
+                "channel.conversation.revived"
+            };
+            self.publish(snapshot_identity(&snap), None, event, json!({ "conversationId": conv_id }));
+        }
+        Ok(changed)
+    }
+
+    /// The namespace of a registered agent; agents that are not registered belong to none.
+    pub async fn agent_identity(&self, agent_id: &str) -> Option<String> {
+        self.agents
+            .read()
+            .await
+            .get(agent_id)
+            .map(|e| e.registration.identity.clone().unwrap_or_else(|| "global".into()))
+    }
+
+    /// Restore persisted name/remarks and record that this identity owns the session: a
+    /// bound session registered here is the only kind another identity can never heal
+    /// or message (RC-5, OPUS-12).
+    pub async fn enrich_registration(&self, mut reg: AgentRegistration) -> anyhow::Result<AgentRegistration> {
+        let bound = reg.session_status.as_deref() != Some("unbound");
+        if let Some(session) = &mut reg.session {
+            let identity = reg.identity.as_deref().unwrap_or("global");
+            if let Some(persisted) =
+                self.store
+                    .get_client_session_metadata(&session.client, identity, &session.id)?
+            {
+                if session.name.is_none() {
+                    session.name = persisted.name;
+                }
+                if session.remarks.is_none() {
+                    session.remarks = persisted.remarks;
+                }
+            }
+            if bound && !session.id.is_empty() {
+                self.store.upsert_client_session_metadata(
+                    &session.client,
+                    identity,
+                    &session.id,
+                    session.name.as_deref(),
+                    session.remarks.as_deref(),
+                )?;
+            }
+        }
+        Ok(reg)
+    }
+
+    pub async fn register_agent(&self, reg: AgentRegistration) -> anyhow::Result<RegistryEntry> {
+        let reg = self.enrich_registration(reg).await?;
+        let unmounted = self.unmount_surrogates_for(&reg).await;
+        let mut removed: Vec<String> = unmounted
+            .into_iter()
+            .filter(|id| id != &reg.agent_id)
+            .collect();
+        let mut guard = self.agents.write().await;
+        for (existing_id, existing) in guard.iter() {
+            if existing_id == &reg.agent_id || removed.contains(existing_id) {
+                continue;
+            }
+            let reg_is_client = reg.entry_type.as_deref() == Some("client");
+            let ex_is_client = existing.registration.entry_type.as_deref() == Some("client");
+            let same_client = reg_is_client
+                && ex_is_client
+                && existing.registration.client_info.as_ref().map(|c| &c.client_name)
+                    == reg.client_info.as_ref().map(|c| &c.client_name)
+                && existing.registration.identity.as_deref().unwrap_or("global")
+                    == reg.identity.as_deref().unwrap_or("global")
+                && reg.session_status.as_deref() != Some("unbound")
+                && existing.registration.session_status.as_deref() != Some("unbound")
+                && match (&reg.session, &existing.registration.session) {
+                    (Some(rs), Some(es)) => rs.client == es.client && rs.id == es.id,
+                    (None, None) => existing.registration.project_path == reg.project_path,
+                    _ => false,
+                };
+            let same_project_agent = reg.entry_type.as_deref().unwrap_or("agent") == "agent"
+                && existing.registration.entry_type.as_deref().unwrap_or("agent") == "agent"
+                && existing.registration.identity.as_deref().unwrap_or("global")
+                    == reg.identity.as_deref().unwrap_or("global")
+                && existing.registration.project_path == reg.project_path;
+            if same_client || same_project_agent {
+                removed.push(existing_id.clone());
+            }
+        }
+        for id in &removed {
+            guard.remove(id);
+        }
+        let entry = RegistryEntry {
+            registration: reg.clone(),
+            last_heartbeat: now_ms(),
+            healthy: true,
+            ws_connected: None,
+        };
+        guard.insert(reg.agent_id.clone(), entry.clone());
+        drop(guard);
+
+        let identity = reg.identity.as_deref().unwrap_or("global");
+        for id in removed {
+            self.publish(identity, None, "agent.deregistered", json!({ "agentId": id }));
+        }
+        self.publish(identity, None, "agent.registered", json!(entry));
+        Ok(entry)
+    }
+
+    pub async fn deregister_agent_ids(&self, ids: &[String]) -> usize {
+        let mut removed = Vec::new();
+        {
+            let mut guard = self.agents.write().await;
+            for id in ids {
+                if let Some(e) = guard.remove(id) {
+                    removed.push((id.clone(), e.registration.identity.unwrap_or_else(|| "global".into())));
+                }
+            }
+        }
+        {
+            let mut surr = self.surrogates.write().await;
+            for id in ids {
+                surr.remove(id);
+            }
+        }
+        {
+            let mut aws = self.agent_ws.write().await;
+            for id in ids {
+                aws.remove(id);
+            }
+        }
+        {
+            let mut dsh_ws = self.dsh_session_ws.write().await;
+            for id in ids {
+                dsh_ws.remove(id);
+            }
+        }
+        for (id, identity) in &removed {
+            self.publish(identity, None, "agent.deregistered", json!({ "agentId": id }));
+        }
+        removed.len()
+    }
+
+    /// A real client registering a native session takes over from any Hub surrogate
+    /// mounted for the same (harness, session id, identity). Returns the unmounted ids.
+    async fn unmount_surrogates_for(&self, reg: &AgentRegistration) -> Vec<String> {
+        if reg.url == SURROGATE_URL {
+            return Vec::new();
+        }
+        let Some(session) = reg.session.as_ref().filter(|s| !s.id.is_empty()) else {
+            return Vec::new();
+        };
+        let identity = reg.identity.as_deref().unwrap_or("global");
+        let mut surr = self.surrogates.write().await;
+        let ids: Vec<String> = surr
+            .iter()
+            .filter(|(_, t)| t.harness == session.client && t.session_id == session.id && t.identity == identity)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            surr.remove(id);
+        }
+        ids
+    }
+
+    /// Mount a Hub surrogate and register it under `agent_id`.
+    pub async fn mount_surrogate(
+        &self,
+        agent_id: &str,
+        surr: SurrogateTarget,
+        project_path: &str,
+        name: Option<String>,
+    ) -> anyhow::Result<RegistryEntry> {
+        let reg = surrogate_registration(
+            agent_id,
+            &surr.harness,
+            &surr.session_id,
+            project_path,
+            surr.pid,
+            name,
+            endpoint_to_transport(&surr.endpoint),
+            &surr.identity,
+        );
+        self.surrogates.write().await.insert(agent_id.to_string(), surr);
+        let entry = self.register_agent(reg).await;
+        if entry.is_err() {
+            self.surrogates.write().await.remove(agent_id);
+        }
+        entry
+    }
+
+    fn check_surrogate(&self, surr: &SurrogateTarget) -> Result<(), String> {
+        self.connectors
+            .by_id(&surr.harness)
+            .expect("surrogate harness comes from a registered connector")
+            .verify_surrogate_session(&surr.session_id, surr.pid, surr.sidecar_path.as_deref())
+    }
+
+    /// `None` when `agent_id` is not a Hub surrogate; otherwise whether its process
+    /// still hosts the mounted native session. Surrogates send no heartbeats, so this
+    /// replaces the heartbeat check for them.
+    pub async fn surrogate_liveness(&self, agent_id: &str) -> Option<Result<(), String>> {
+        let surr = self.surrogates.read().await.get(agent_id).cloned()?;
+        Some(self.check_surrogate(&surr))
+    }
+
+    pub async fn is_agent_ws_live(&self, agent_id: &str) -> bool {
+        self.is_agent_ws_live_in(agent_id, None).await
+    }
+
+    pub async fn is_agent_ws_live_in(&self, agent_id: &str, identity: Option<&str>) -> bool {
+        if self.agent_ws.read().await.contains_key(agent_id) {
+            return true;
+        }
+        if self.surrogates.read().await.contains_key(agent_id) {
+            return true;
+        }
+        let dsh_conns = self.dsh_conns.read().await;
+        dsh_conns.values().any(|c| {
+            identity.is_none_or(|id| c.identity == id) && c.sessions.contains(agent_id)
+        })
+    }
+
+    pub async fn list_agents_enriched(&self, filter: &AgentQuery) -> Vec<RegistryEntry> {
+        let entries: Vec<RegistryEntry> = self.agents.read().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(entries.len());
+        for mut entry in entries {
+            let reg = &entry.registration;
+            if let Some(ref skill) = filter.skill {
+                let s_low = skill.to_lowercase();
+                if !reg
+                    .card
+                    .skills
+                    .iter()
+                    .any(|sk| sk.id.to_lowercase() == s_low || sk.name.to_lowercase() == s_low)
+                {
+                    continue;
+                }
+            }
+            if let Some(ref proj) = filter.project {
+                let p_low = proj.to_lowercase();
+                if !reg.project_name.to_lowercase().contains(&p_low)
+                    && !reg.project_path.to_lowercase().contains(&p_low)
+                {
+                    continue;
+                }
+            }
+            if let Some(ref et) = filter.entry_type {
+                if reg.entry_type.as_deref().unwrap_or("agent") != et {
+                    continue;
+                }
+            }
+            if let Some(ref ident) = filter.identity {
+                if reg.identity.as_deref().unwrap_or("global") != ident {
+                    continue;
+                }
+            }
+            let (ws_conn, live) = match self.surrogate_liveness(&reg.agent_id).await {
+                Some(check) => (true, check.is_ok()),
+                None => {
+                    let reg_ident = reg.identity.as_deref().unwrap_or("global");
+                    let ws_conn = self.is_agent_ws_live_in(&reg.agent_id, Some(reg_ident)).await;
+                    let live = if reg.entry_type.as_deref() == Some("client") {
+                        entry.healthy && ws_conn
+                    } else {
+                        entry.healthy
+                    };
+                    (ws_conn, live)
+                }
+            };
+            entry.ws_connected = Some(ws_conn);
+            entry.healthy = live;
+            if let Some(wanted_healthy) = filter.healthy {
+                if entry.healthy != wanted_healthy {
+                    continue;
+                }
+            }
+            out.push(entry);
+        }
+        out
+    }
+
+    pub async fn offline_target_error(&self, to_agent_id: Option<&str>, identity: &str) -> anyhow::Result<Option<String>> {
+        let Some(target_id) = to_agent_id else { return Ok(None) };
+        {
+            let dsh_conns = self.dsh_conns.read().await;
+            if dsh_conns
+                .values()
+                .any(|c| c.identity == identity && c.sessions.contains(target_id))
+            {
+                return Ok(None);
+            }
+        }
+        if self.store.known_dsh_session(target_id)? {
+            return Ok(Some(format!("DSH session {target_id} is offline in this namespace; the message was not stored.")));
+        }
+        let target = self.agents.read().await.get(target_id).cloned();
+        let Some(target) = target else {
+            return Ok(if target_id.starts_with("client-") {
+                Some(format!(
+                    "Client session {target_id} is offline (not registered); the message was not stored."
+                ))
+            } else {
+                None
+            });
+        };
+        if target.registration.entry_type.as_deref() != Some("client") {
+            return Ok(None);
+        }
+        if let Some(check) = self.surrogate_liveness(target_id).await {
+            return Ok(check.err().map(|why| {
+                format!("Client session {target_id} is offline ({why}); the message was not stored or replayed.")
+            }));
+        }
+        if !target.healthy || now_ms() - target.last_heartbeat > 60_000 {
+            return Ok(Some(format!(
+                "Client session {target_id} is offline; the message was not stored or replayed."
+            )));
+        }
+        // A client without a bound native session cannot receive, whatever its client name (RC-4, OPUS-07).
+        if target.registration.session.as_ref().is_none_or(|s| s.id.is_empty())
+            || target.registration.session_status.as_deref() == Some("unbound")
+        {
+            return Ok(Some(format!(
+                "Client session {target_id} has no bound native session id; it is not addressable and the message was not stored."
+            )));
+        }
+        if self.is_exact_client(&target) && !self.is_agent_ws_live(target_id).await {
+            return Ok(Some(format!(
+                "Client session {target_id} is not connected to this registry yet (reconnecting); the message was not stored."
+            )));
+        }
+        Ok(None)
+    }
+
+    pub async fn message_target_liveness(&self, msg: &ChannelMessage) -> (bool, Option<String>) {
+        let Some(to_agent_id) = msg.to_agent_id.as_deref() else {
+            return (false, Some("Broadcast message has no single target.".into()));
+        };
+        let msg_ident = message_identity(msg);
+        if self
+            .dsh_conns
+            .read()
+            .await
+            .values()
+            .any(|c| c.identity == msg_ident && c.sessions.contains(to_agent_id))
+        {
+            return (true, None);
+        }
+        let target = self.agents.read().await.get(to_agent_id).cloned();
+        let Some(target) = target else {
+            return (false, Some(format!("Original target {to_agent_id} is offline.")));
+        };
+        if target.registration.entry_type.as_deref() != Some("client") {
+            return (true, None);
+        }
+        match self.surrogate_liveness(to_agent_id).await {
+            Some(Err(why)) => {
+                return (false, Some(format!("Original target {to_agent_id} is offline ({why}).")))
+            }
+            Some(Ok(())) => {}
+            None => {
+                if !target.healthy || now_ms() - target.last_heartbeat > 60_000 {
+                    return (false, Some(format!("Original target {to_agent_id} is offline.")));
+                }
+            }
+        }
+        if target.registration.session_status.as_deref() == Some("unbound")
+            || target.registration.session.as_ref().is_none_or(|s| s.id.is_empty())
+        {
+            return (
+                false,
+                Some(format!("Original target {to_agent_id} has no bound native session id.")),
+            );
+        }
+        if let Some(orig_sid) = msg
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("targetSessionId"))
+            .and_then(|v| v.as_str())
+        {
+            let current_sid = target.registration.session.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+            if orig_sid != current_sid {
+                return (
+                    false,
+                    Some(format!(
+                        "Original target session {orig_sid} is not live (now {current_sid}); a different session or same-directory peer is never substituted."
+                    )),
+                );
+            }
+        }
+        if !self.is_agent_ws_live(to_agent_id).await {
+            return (
+                false,
+                Some(format!("Original target {to_agent_id} is not connected to this registry.")),
+            );
+        }
+        (true, None)
+    }
+
+    pub async fn dispatch_message_to_targets(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<()> {
+        if let Some(to_id) = msg.to_agent_id.as_deref() {
+            let surr = self.surrogates.read().await.get(to_id).cloned();
+            if let Some(surr) = surr {
+                if !self.prepare_surrogate_delivery(&surr, msg, to_id)? {
+                    return Ok(());
+                }
+                let state = Arc::clone(self);
+                let msg_clone = msg.clone();
+                let to_owned = to_id.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = state.finish_surrogate_delivery(&surr, &msg_clone, &to_owned).await {
+                        tracing::error!(message_id = %msg_clone.message_id, "surrogate post-native ACK failed: {e:#}");
+                    }
+                });
+                return Ok(());
+            }
+
+            let identity = message_identity(msg);
+            let dsh_ws_id = self.dsh_conns.read().await.iter().find_map(|(id, c)| {
+                (c.identity == identity && c.sessions.contains(to_id)).then_some(*id)
+            });
+            if let Some(ws_id) = dsh_ws_id {
+                let tx = self.ws_clients.read().await.get(&ws_id).cloned();
+                let frame = json!({
+                    "type": "deliver",
+                    "sessionId": to_id,
+                    "message": {
+                        "messageId": msg.message_id,
+                        "conversationId": msg.conversation_id,
+                        "fromAgentId": msg.from_agent_id,
+                        "fromAgentName": msg.from_agent_name,
+                        "content": msg.content,
+                        "kind": msg.kind,
+                        "mode": msg.meta.as_ref().and_then(|m| m.get("dshMode")).and_then(Value::as_str).unwrap_or("followup"),
+                        "attemptCount": msg.attempt_count.unwrap_or(1),
+                        "identity": msg.identity.as_deref().unwrap_or("global"),
+                        "createdAt": msg.created_at,
+                        "meta": msg.meta,
+                    }
+                });
+                let routed = tx.is_some_and(|tx| tx.try_send(frame.to_string()).is_ok());
+                return self.record_and_broadcast_ack(ChannelAck {
+                    conversation_id: msg.conversation_id.clone(), message_id: msg.message_id.clone(),
+                    state: if routed { ChannelDeliveryState::DeliveredToBridge } else { ChannelDeliveryState::Failed },
+                    actor_id: "hub".into(), actor_type: "bridge".into(), timestamp: now_ms(),
+                    detail: Some(if routed { "routed to DSH WebSocket".into() } else { format!("{PRE_NATIVE_FAILURE} DSH connection unavailable or full") }),
+                    attempt_count: msg.attempt_count,
+                });
+            }
+            return self.push_to_agent(msg, to_id).await;
+        }
+        // An untargeted message goes to every identified agent of its namespace.
+        let identity = msg.identity.as_deref().unwrap_or("global");
+        self.publish(identity, None, "channel.message", json!(msg));
+        Ok(())
+    }
+
+    /// Validate surrogate binding/liveness and persist the pre-native `DeliveredToBridge`
+    /// receipt synchronously so a pre-native DB failure fails `send` with zero native calls (OPUS-14).
+    fn prepare_surrogate_delivery(&self, surr: &SurrogateTarget, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<bool> {
+        let target_sid = msg
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("targetSessionId"))
+            .and_then(|v| v.as_str());
+        let refusal = match target_sid {
+            Some(sid) if sid != surr.session_id => Some(format!(
+                "message targets session {sid}, but the surrogate is mounted on session {}; a different session is never substituted",
+                surr.session_id
+            )),
+            _ => self.check_surrogate(surr).err(),
+        };
+        if let Some(why) = refusal {
+            self.record_and_broadcast_ack(ChannelAck {
+                conversation_id: msg.conversation_id.clone(),
+                message_id: msg.message_id.clone(),
+                state: ChannelDeliveryState::Failed,
+                actor_id: to_id.to_owned(),
+                actor_type: "bridge".into(),
+                timestamp: now_ms(),
+                detail: Some(format!("{PRE_NATIVE_FAILURE} {why}")),
+                attempt_count: msg.attempt_count,
+            })?;
+            return Ok(false);
+        }
+        self.record_and_broadcast_ack(ChannelAck {
+            conversation_id: msg.conversation_id.clone(),
+            message_id: msg.message_id.clone(),
+            state: ChannelDeliveryState::DeliveredToBridge,
+            actor_id: to_id.to_owned(),
+            actor_type: "bridge".into(),
+            timestamp: now_ms(),
+            detail: Some("Message received by Hub surrogate".into()),
+            attempt_count: msg.attempt_count,
+        })?;
+        Ok(true)
+    }
+
+    async fn finish_surrogate_delivery(&self, surr: &SurrogateTarget, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<()> {
+        let prompt =
+            build_injection_prompt(msg, "reply (open-agent-bridge MCP tool)", false);
+        let outcome = self
+            .connectors
+            .deliver_turn(&surr.harness, &surr.endpoint, &msg.message_id, &prompt)
+            .await;
+        // A Claude inbox pipe write is fire-and-forget: Claude never confirms
+        // display, so the message stays at delivered_to_bridge.
+        if outcome.ok && matches!(surr.endpoint, DeliveryEndpoint::ClaudePipe { .. }) {
+            return Ok(());
+        }
+        let ack = if outcome.ok {
+            ChannelAck {
+                conversation_id: msg.conversation_id.clone(),
+                message_id: msg.message_id.clone(),
+                state: ChannelDeliveryState::DisplayedToClient,
+                actor_id: to_id.to_owned(),
+                actor_type: "client".into(),
+                timestamp: now_ms(),
+                detail: Some(outcome.detail),
+                attempt_count: msg.attempt_count,
+            }
+        } else {
+            let prefix = match outcome.kind {
+                PipeOutcomeKind::Unknown => DELIVERY_UNKNOWN,
+                _ => PRE_NATIVE_FAILURE,
+            };
+            ChannelAck {
+                conversation_id: msg.conversation_id.clone(),
+                message_id: msg.message_id.clone(),
+                state: ChannelDeliveryState::Failed,
+                actor_id: to_id.to_owned(),
+                actor_type: "bridge".into(),
+                timestamp: now_ms(),
+                detail: Some(format!("{prefix} {}", outcome.detail)),
+                attempt_count: msg.attempt_count,
+            }
+        };
+        self.record_and_broadcast_ack(ack)
+    }
+
+    /// Exact-harness clients are reachable only through their live WS connection.
+    fn is_exact_client(&self, entry: &RegistryEntry) -> bool {
+        entry.registration.entry_type.as_deref() == Some("client")
+            && entry
+                .registration
+                .session
+                .as_ref()
+                .is_some_and(|s| self.connectors.by_id(&s.client).is_some())
+    }
+
+    /// Deliver a targeted channel message on the target's own WS connection only (RC-6),
+    /// never through the shared event bus that every connection reads.
+    async fn push_to_agent(&self, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<()> {
+        let identity = msg.identity.as_deref().unwrap_or("global");
+        // Anonymous watchers of the namespace learn that something changed, not what.
+        self.publish(identity, Some(Vec::new()), "channel.message", Value::Null);
+        let conn = self.agent_ws.read().await.get(to_id).copied();
+        let tx = match conn {
+            Some(id) => self.ws_clients.read().await.get(&id).cloned(),
+            None => None,
+        };
+        let frame = json!(RegistryEvent {
+            event_type: "channel.message".into(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            data: json!(msg),
+        })
+        .to_string();
+        if tx.is_some_and(|tx| tx.try_send(frame).is_ok()) {
+            return Ok(());
+        }
+        let target = self.agents.read().await.get(to_id).cloned();
+        if target.is_some_and(|t| self.is_exact_client(&t)) || self.store.known_dsh_session(to_id)? {
+            // The session disconnected between the liveness check and this push.
+            self.record_and_broadcast_ack(ChannelAck {
+                conversation_id: msg.conversation_id.clone(),
+                message_id: msg.message_id.clone(),
+                state: ChannelDeliveryState::Failed,
+                actor_id: to_id.to_string(),
+                actor_type: "bridge".into(),
+                timestamp: now_ms(),
+                detail: Some(format!(
+                    "{PRE_NATIVE_FAILURE} session {to_id} disconnected or its queue was full before delivery"
+                )),
+                attempt_count: msg.attempt_count,
+            })?;
+        }
+        // Any other target reads the stored message from its inbox (V1 contract).
+        Ok(())
+    }
+
+    pub fn record_and_broadcast_ack(&self, ack: ChannelAck) -> anyhow::Result<()> {
+        let (saved, created) = self.store.add_ack(ack)?;
+        if created { self.publish_ack(&saved)?; }
+        Ok(())
+    }
+
+    /// An ack is visible only to the two parties of its message.
+    pub fn publish_ack(&self, ack: &ChannelAck) -> anyhow::Result<()> {
+        if let Some(m) = self.store.get_message(&ack.message_id)? {
+            let mut parties = vec![m.from_agent_id.clone()];
+            parties.extend(m.to_agent_id.clone());
+            self.publish(m.identity.as_deref().unwrap_or("global"), Some(parties), "channel.ack", json!(ack));
+        }
+        Ok(())
+    }
+
+    /// Local sessions as seen from `identity` (RC-5, OPUS-12). Sessions live here, or
+    /// registered under this identity before, are returned as discovered. A session that
+    /// only another identity ever registered is not returned. A session nobody registered
+    /// is listed read-only (unbridged, not healable, so not addressable by `send`).
+    pub async fn discover_sessions(&self, identity: &str) -> anyhow::Result<Vec<DiscoveredSession>> {
+        let live = self
+            .list_agents_enriched(&AgentQuery {
+                identity: Some(identity.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let snap = self.capture_snapshot(live, identity);
+        let mut out = Vec::new();
+        for mut s in self.connectors.discover_all(&snap).await {
+            if s.agent_id.is_some() {
+                out.push(s);
+                continue;
+            }
+            let owners = match &s.native_session_id {
+                Some(sid) => self.store.session_identities(sid)?,
+                None => Vec::new(),
+            };
+            if owners.iter().any(|o| o == identity) {
+                out.push(s);
+                continue;
+            }
+            if !owners.is_empty() {
+                continue;
+            }
+            s.bridge_state = BridgeState::Unbridged;
+            s.healable = false;
+            s.heal_reason = Some(format!(
+                "never registered under identity `{identity}`; listed read-only, it cannot be healed or messaged from here"
+            ));
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    pub async fn http_mcp_endpoint(&self) -> String {
+        format!("{}/mcp", self.backend_url().await.trim_end_matches('/'))
+    }
+
+    pub async fn server_status(&self, identity: &str) -> anyhow::Result<ServerStatusResponse> {
+        let sessions = self.discover_sessions(identity).await?;
+        let mut counts = StatusCounts::default();
+        for s in &sessions {
+            match s.bridge_state {
+                BridgeState::Online => counts.online += 1,
+                BridgeState::SurrogateOnline => counts.surrogates += 1,
+                BridgeState::DroppedRecoverable => counts.recoverable += 1,
+                BridgeState::NeedsAttach => counts.needs_attach += 1,
+                BridgeState::Unbridged => counts.unbridged += 1,
+            }
+        }
+        (counts.pending_replies, counts.suppressed_conversations) = self.store.inbox_counts(identity)?;
+        counts.ws_connections = self.ws_clients.read().await.len();
+
+        Ok(ServerStatusResponse {
+            status: "ok".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            uptime_ms: (now_ms() - self.started_at_ms).max(0),
+            identity: identity.to_string(),
+            counts,
+            db_path: self.store.db_path().display().to_string(),
+            runtime_dir: self.runtime_dir_path().display().to_string(),
+            http_mcp_endpoint: self.http_mcp_endpoint().await,
+        })
+    }
+
+    pub async fn list_harnesses(&self, _identity: &str) -> Vec<HarnessDescriptor> {
+        let base = self.backend_url().await;
+        let mut list = self.connectors.descriptors(&base);
+        // Enrich Antigravity / Claude installation detection dynamically when possible
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        for d in &mut list {
+            match d.id.as_str() {
+                "antigravity" => {
+                    let plugin_dir = home.join(".gemini").join("config").join("plugins").join("oab");
+                    if plugin_dir.exists() {
+                        d.installed = true;
+                        d.status_detail = format!("Plugin installed at {}", plugin_dir.display());
+                    }
+                }
+                "claude" => {
+                    let mcp_global = home.join(".claude.json");
+                    if mcp_global.exists() {
+                        d.installed = true;
+                    }
+                }
+                "codex" => {
+                    let cfg = home.join(".codex").join("config.toml");
+                    if cfg.exists() {
+                        if let Ok(raw) = std::fs::read_to_string(&cfg) {
+                            if raw.contains("open-agent-bridge") {
+                                d.installed = true;
+                                d.status_detail = format!("Configured in {}", cfg.display());
+                            }
+                        }
+                    }
+                }
+                "omp" => {
+                    let ext = home.join(".omp").join("agent").join("extensions");
+                    if ext.exists() {
+                        d.installed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        list
+    }
+
+    pub async fn setup_harness(
+        &self,
+        harness_id: &str,
+        req: &ConnectorSetupRequest,
+    ) -> Result<ConnectorSetupResponse, (StatusCode, String)> {
+        if harness_id.eq_ignore_ascii_case("http-mcp") {
+            let base = self.backend_url().await;
+            return Ok(ConnectorSetupResponse {
+                ok: true,
+                harness: "http-mcp".into(),
+                written_paths: vec![],
+                detail: format!(
+                    "Backend HTTP MCP is active at {}/mcp (no local connector files required).",
+                    base.trim_end_matches('/')
+                ),
+            });
+        }
+        let Some(driver) = self.connectors.by_id(harness_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("Unknown harness: {harness_id}"),
+            ));
+        };
+        let oab_bin = sibling_oab_bin();
+        let connectors_dir = find_connectors_dir();
+        driver
+            .setup(req, &oab_bin, connectors_dir.as_deref())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    }
+
+    pub async fn update_session_metadata(
+        &self,
+        req: &MetadataUpdateRequest,
+    ) -> Result<ClientSessionMetadata, (StatusCode, String)> {
+        let identity = req.identity.as_deref().unwrap_or("global");
+        let (client, session_id) = if let (Some(c), Some(sid)) = (&req.client, &req.session_id) {
+            (c.clone(), sid.clone())
+        } else if let Some(target) = req.target.as_deref() {
+            let reg_match = self.agents.read().await.get(target).and_then(|e| {
+                let reg = &e.registration;
+                (reg.identity.as_deref().unwrap_or("global") == identity
+                    && reg.session_status.as_deref() != Some("unbound"))
+                .then_some(reg.session.as_ref())
+                .flatten()
+                .filter(|s| !s.id.is_empty())
+                .map(|s| (s.client.clone(), s.id.clone()))
+            });
+            if let Some(pair) = reg_match {
+                pair
+            } else {
+                let sessions = self
+                    .discover_sessions(identity)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let resolved = resolve_target(target, &sessions)
+                    .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+                let sid = resolved
+                    .native_session_id
+                    .clone()
+                    .or_else(|| resolved.agent_id.clone())
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            format!("Session {} has no bound session ID yet", resolved.short_id),
+                        )
+                    })?;
+                (resolved.harness.clone(), sid)
+            }
+        } else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Provide `target` or both `client` and `sessionId`.".into(),
+            ));
+        };
+
+        let meta = self
+            .store
+            .upsert_client_session_metadata(
+                &client,
+                identity,
+                &session_id,
+                req.name.as_deref(),
+                req.remarks.as_deref(),
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let mut updated_entries = Vec::new();
+        {
+            let mut guard = self.agents.write().await;
+            for entry in guard.values_mut() {
+                let reg = &mut entry.registration;
+                if reg.identity.as_deref().unwrap_or("global") != identity {
+                    continue;
+                }
+                if let Some(sess) = &mut reg.session {
+                    if sess.client == client && sess.id == session_id {
+                        if let Some(n) = &meta.name {
+                            sess.name = Some(n.clone());
+                            reg.name = n.clone();
+                        }
+                        if let Some(r) = &meta.remarks {
+                            sess.remarks = Some(r.clone());
+                        }
+                        updated_entries.push(entry.clone());
+                    }
+                }
+            }
+        }
+        for entry in updated_entries {
+            let identity = entry.registration.identity.as_deref().unwrap_or("global");
+            self.publish(identity, None, "agent.registered", json!(entry));
+        }
+        Ok(meta)
+    }
+
+    pub async fn remove_session(
+        &self,
+        target: &str,
+        identity: &str,
+    ) -> Result<Vec<String>, (StatusCode, String)> {
+        let agent_owner = self
+            .agents
+            .read()
+            .await
+            .get(target)
+            .map(|e| e.registration.identity.clone().unwrap_or_else(|| "global".into()));
+        let surr_owner = self
+            .surrogates
+            .read()
+            .await
+            .get(target)
+            .map(|s| s.identity.clone());
+        if let Some(owner) = agent_owner.or(surr_owner) {
+            if owner != identity {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Session `{target}` belongs to another namespace and cannot be removed from `{identity}`."),
+                ));
+            }
+            let ids = vec![target.to_string()];
+            self.deregister_agent_ids(&ids).await;
+            return Ok(ids);
+        }
+
+        let sessions = self
+            .discover_sessions(identity)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let resolved =
+            resolve_target(target, &sessions).map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+        let Some(agent_id) = resolved.agent_id.clone() else {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Session {} ({}) is not registered in Hub (state={:?})",
+                    resolved.short_id, resolved.harness, resolved.bridge_state
+                ),
+            ));
+        };
+        let ids = vec![agent_id.clone()];
+        self.deregister_agent_ids(&ids).await;
+        Ok(ids)
+    }
+
+    pub async fn send_v2(self: &Arc<Self>, req: SendRequest) -> Result<Value, (StatusCode, String)> {
+        let identity = req.identity.as_deref().unwrap_or("global");
+        if req.message.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "`message` must not be empty.".into()));
+        }
+
+        let expects_response = req.expects_response.unwrap_or(true);
+        if req.broadcast.unwrap_or(false) {
+            let sessions = self
+            .discover_sessions(identity)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let from_id = req.from_agent_id.clone().unwrap_or_else(|| "oab-panel".into());
+            let targets: Vec<DiscoveredSession> = sessions
+                .into_iter()
+                .filter(|s| {
+                    matches!(s.bridge_state, BridgeState::Online | BridgeState::SurrogateOnline)
+                        && s.agent_id.as_deref().is_some_and(|aid| aid != from_id)
+                })
+                .collect();
+            if targets.is_empty() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("No live sessions available in identity `{identity}` for broadcast."),
+                ));
+            }
+            let mut deliveries = Vec::new();
+            for item in targets {
+                let Some(to_agent_id) = item.agent_id else {
+                    continue;
+                };
+                let conv_id = req.conversation_id.clone().unwrap_or_else(|| {
+                    deterministic_conv_id(&from_id, &to_agent_id)
+                });
+                let msg = ChannelMessage {
+                    conversation_id: conv_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    reply_to: None,
+                    from_agent_id: from_id.clone(),
+                    from_agent_name: req.from_agent_name.clone().or_else(|| Some("oab".into())),
+                    to_agent_id: Some(to_agent_id.clone()),
+                    task_id: None,
+                    kind: ChannelMessageKind::Chat,
+                    content: req.message.clone(),
+                    meta: delivery_meta(item.native_session_id, req.mode),
+                    created_at: now_ms(),
+                    expires_at: expects_response.then(|| now_ms() + 300_000),
+                    attempt_count: Some(1),
+                    requires_ack: Some(true),
+                    expects_response: Some(expects_response),
+                    identity: Some(identity.to_string()),
+                };
+                let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
+                if created { self.dispatch_message_to_targets(&saved).await.map_err(internal_error)?; }
+                deliveries.push(json!({ "targetAgentId": to_agent_id, "shortId": item.short_id, "message": saved }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "broadcast": true,
+                "sentCount": deliveries.len(),
+                "deliveries": deliveries
+            }));
+        }
+
+        let (to_agent_id, target_native_sid) = self
+            .resolve_send_target(
+                req.target.as_deref(),
+                req.session_id.as_deref(),
+                req.auto_heal.unwrap_or(false),
+                identity,
+            )
+            .await?;
+
+        let from_agent_id = req.from_agent_id.unwrap_or_else(|| "oab-panel".into());
+        let conv_id = req
+            .conversation_id
+            .unwrap_or_else(|| deterministic_conv_id(&from_agent_id, &to_agent_id));
+
+        let msg = ChannelMessage {
+            conversation_id: conv_id,
+            message_id: Uuid::new_v4().to_string(),
+            reply_to: None,
+            from_agent_id,
+            from_agent_name: req.from_agent_name.or_else(|| Some("oab".into())),
+            to_agent_id: Some(to_agent_id.clone()),
+            task_id: None,
+            kind: ChannelMessageKind::Chat,
+            content: req.message,
+            meta: delivery_meta(target_native_sid, req.mode),
+            created_at: now_ms(),
+            expires_at: expects_response.then(|| now_ms() + 300_000),
+            attempt_count: Some(1),
+            requires_ack: Some(true),
+            expects_response: Some(expects_response),
+            identity: Some(identity.to_string()),
+        };
+
+        let (saved, created) = self
+            .store
+            .create_message(msg)
+            .map_err(store_write_error)?;
+        if created {
+            self.dispatch_message_to_targets(&saved).await.map_err(internal_error)?;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "targetAgentId": to_agent_id,
+            "message": saved
+        }))
+    }
+
+    /// Resolve a single send target by EXACT agentId or native session id among the
+    /// sessions registered in `identity`. Nothing else is resolved. A target that is
+    /// not live fails explicitly unless the caller opted into `auto_heal`, in which
+    /// case the dropped session with that exact id is healed first.
+    async fn resolve_send_target(
+        self: &Arc<Self>,
+        target: Option<&str>,
+        session_id: Option<&str>,
+        auto_heal: bool,
+        identity: &str,
+    ) -> Result<(String, Option<String>), (StatusCode, String)> {
+        let (query, session_only) = match (target, session_id) {
+            (Some(_), Some(_)) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Pass either `target` or `sessionId`, not both.".into(),
+                ))
+            }
+            (Some(t), None) => (t.trim(), false),
+            (None, Some(sid)) => (sid.trim(), true),
+            (None, None) => ("", false),
+        };
+        if query.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "An exact `target` (agentId or native session id) or `sessionId` is required unless `broadcast` is true.".into(),
+            ));
+        }
+
+        let matches: Vec<RegistryEntry> = self
+            .agents
+            .read()
+            .await
+            .values()
+            .filter(|e| {
+                let reg = &e.registration;
+                reg.identity.as_deref().unwrap_or("global") == identity
+                    && ((!session_only && reg.agent_id == query)
+                        || reg.session.as_ref().is_some_and(|s| s.id == query))
+            })
+            .cloned()
+            .collect();
+        if matches.len() > 1 {
+            let ids: Vec<&str> = matches.iter().map(|e| e.registration.agent_id.as_str()).collect();
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "`{query}` is bound to {} registered sessions ({}); refusing to guess. Pass the exact agentId.",
+                    ids.len(),
+                    ids.join(", ")
+                ),
+            ));
+        }
+        let offline = match matches.first() {
+            Some(entry) => {
+                let aid = entry.registration.agent_id.clone();
+                match self.offline_target_error(Some(&aid), identity).await.map_err(internal_error)? {
+                    None => {
+                        let sid = entry
+                            .registration
+                            .session
+                            .as_ref()
+                            .map(|s| s.id.clone())
+                            .filter(|s| !s.is_empty());
+                        return Ok((aid, sid));
+                    }
+                    Some(err) => err,
+                }
+            }
+            None => {
+                if !session_only
+                    && self
+                        .dsh_conns
+                        .read()
+                        .await
+                        .values()
+                        .any(|c| c.identity == identity && c.sessions.contains(query))
+                {
+                    return Ok((query.to_string(), None));
+                }
+                format!(
+                    "No live session in identity `{identity}` has agentId or native session id exactly `{query}`; the message was not stored. Prefixes, names, PIDs and projects are not resolved."
+                )
+            }
+        };
+        if !auto_heal {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("{offline} To recover a dropped session call heal_session(target=<exact id>) first."),
+            ));
+        }
+
+        let sessions = self
+            .discover_sessions(identity)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let resolved = resolve_target(query, &sessions)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
+            .clone();
+        if !resolved.healable {
+            return Err((StatusCode::CONFLICT, offline));
+        }
+        let (report, _) = self
+            .heal_with_sessions(&sessions, Some(query), false, false, identity)
+            .await;
+        let healed = report.results.into_iter().next();
+        let Some(aid) = healed.as_ref().and_then(|r| r.agent_id.clone()) else {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "{offline} Heal did not bring it online: {}",
+                    healed.map(|r| r.detail).unwrap_or_default()
+                ),
+            ));
+        };
+        if let Some(err) = self.offline_target_error(Some(&aid), identity).await.map_err(internal_error)? {
+            return Err((StatusCode::CONFLICT, err));
+        }
+        Ok((aid, resolved.native_session_id))
+    }
+
+    /// `project` (+ `clientType`) addressing, kept only for clients that are not
+    /// session-bound. A project containing any exact-harness session is refused,
+    /// and the match must be unique.
+    pub async fn resolve_project_target(
+        &self,
+        project: &str,
+        client_type: Option<&str>,
+        identity: &str,
+    ) -> Result<String, (StatusCode, String)> {
+        let p = project.trim().to_lowercase();
+        if p.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "`project` must not be empty.".into()));
+        }
+        let matches: Vec<RegistryEntry> = self
+            .agents
+            .read()
+            .await
+            .values()
+            .filter(|e| {
+                let reg = &e.registration;
+                reg.entry_type.as_deref() == Some("client")
+                    && reg.identity.as_deref().unwrap_or("global") == identity
+                    && (reg.project_path.to_lowercase().contains(&p)
+                        || reg.project_name.to_lowercase().contains(&p))
+            })
+            .cloned()
+            .collect();
+        if matches.iter().any(|e| {
+            e.registration
+                .session
+                .as_ref()
+                .is_some_and(|s| is_exact_harness(&s.client))
+        }) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Project `{project}` contains a Claude/Codex/OMP/Grok/Antigravity session, which must be addressed exactly. Pass clientId or sessionId from list_agents; same-directory resolution is disabled."
+                ),
+            ));
+        }
+        let typed: Vec<&RegistryEntry> = matches
+            .iter()
+            .filter(|e| {
+                client_type.is_none_or(|ct| {
+                    e.registration
+                        .client_info
+                        .as_ref()
+                        .is_some_and(|c| c.client_name.to_lowercase().contains(&ct.to_lowercase()))
+                })
+            })
+            .collect();
+        match typed.as_slice() {
+            [one] => Ok(one.registration.agent_id.clone()),
+            [] => Err((
+                StatusCode::CONFLICT,
+                format!("No client session found for project `{project}` in identity `{identity}`."),
+            )),
+            many => Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Project `{project}` matches {} sessions ({}); refusing to guess. Pass clientId.",
+                    many.len(),
+                    many.iter().map(|e| e.registration.agent_id.as_str()).collect::<Vec<_>>().join(", ")
+                ),
+            )),
+        }
+    }
+
+    pub async fn reply_v2(self: &Arc<Self>, req: ReplyRequest) -> Result<Value, (StatusCode, String)> {
+        let identity = req.identity.as_deref().unwrap_or("global");
+        if req.message.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "`message` must not be empty.".into()));
+        }
+        let sender_id = req
+            .from_agent_id
+            .clone()
+            .unwrap_or_else(|| "oab-panel".into());
+
+        let mut to_agent_id = req.agent_id.clone();
+        let mut conv_id = req.conversation_id.clone();
+        let mut reply_to = req.reply_to.clone();
+
+        // If conversationId is specified without replyTo / agentId, inspect that conversation
+        if let Some(cid) = conv_id.as_deref() {
+            let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            let scoped = self.conversation_in(cid, Some(identity), true).map_err(internal)?;
+            if scoped.is_none() && self.store.get_conversation_ex(cid, true).map_err(internal)?.is_some() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("Conversation {cid} not found in identity `{identity}`."),
+                ));
+            }
+            if reply_to.is_none() {
+                let Some(snap) = scoped else {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        format!("Conversation {cid} not found in identity `{identity}`."),
+                    ));
+                };
+                let pending_ids: HashSet<String> = self
+                    .store
+                    .pending_message_ids(cid)
+                    .map_err(internal)?
+                    .into_iter()
+                    .collect();
+                let eligible: Vec<&ChannelMessage> = snap
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        pending_ids.contains(&m.message_id)
+                            && m.from_agent_id != sender_id
+                            && (req.from_agent_id.is_none()
+                                || m.to_agent_id.as_deref().is_none()
+                                || m.to_agent_id.as_deref() == Some(sender_id.as_str()))
+                    })
+                    .collect();
+                match eligible.as_slice() {
+                    [m] => {
+                        reply_to = Some(m.message_id.clone());
+                        if to_agent_id.is_none() {
+                            to_agent_id = Some(m.from_agent_id.clone());
+                        }
+                    }
+                    [] => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            format!("Conversation {cid} has no pending inbound question awaiting reply."),
+                        ));
+                    }
+                    many => {
+                        let ids: Vec<&str> = many.iter().map(|m| m.message_id.as_str()).collect();
+                        return Err((
+                            StatusCode::CONFLICT,
+                            format!(
+                                "Conversation {cid} has {} pending inbound questions ({}); pass explicit `replyTo`.",
+                                many.len(),
+                                ids.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Still missing conv_id or reply_to? Auto-fill from single unambiguous pending inbound question
+        if conv_id.is_none() || reply_to.is_none() {
+            let convs = self
+                .store
+                .conversation_page(Some(identity), None, true, false, u32::MAX, 0)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let to_filter = req.to.as_deref().map(str::to_lowercase);
+            let mut candidates: Vec<(String, ChannelMessage)> = Vec::new();
+            for c in &convs {
+                if let Some(cid) = conv_id.as_deref() {
+                    if c.conversation_id != cid {
+                        continue;
+                    }
+                }
+                let Some(snap) = self
+                    .conversation_in(&c.conversation_id, Some(identity), false)
+                    .map_err(internal_error)?
+                else {
+                    continue;
+                };
+                let pending_ids: HashSet<&str> = c
+                    .pending_message_ids
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for m in snap.messages {
+                    if !pending_ids.contains(m.message_id.as_str()) {
+                        continue;
+                    }
+                    if m.from_agent_id == sender_id {
+                        continue;
+                    }
+                    if req.from_agent_id.is_some()
+                        && m.to_agent_id.as_deref().is_some_and(|to| to != sender_id)
+                    {
+                        continue;
+                    }
+                    if let Some(ref f) = to_filter {
+                        let matches_sender = m.from_agent_id.to_lowercase().contains(f)
+                            || m.from_agent_name
+                                .as_deref()
+                                .is_some_and(|n| n.to_lowercase().contains(f));
+                        if !matches_sender {
+                            continue;
+                        }
+                    }
+                    candidates.push((c.conversation_id.clone(), m));
+                }
+            }
+            match candidates.len() {
+                0 => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "No pending inbound message found to auto-reply to. Pass explicit agentId/conversationId/replyTo or use `send`.".into(),
+                    ));
+                }
+                1 => {
+                    let (cid, m) = candidates.into_iter().next().unwrap();
+                    if to_agent_id.is_none() {
+                        to_agent_id = Some(m.from_agent_id);
+                    }
+                    if conv_id.is_none() {
+                        conv_id = Some(cid);
+                    }
+                    if reply_to.is_none() {
+                        reply_to = Some(m.message_id);
+                    }
+                }
+                n => {
+                    let listing: Vec<String> = candidates
+                        .iter()
+                        .map(|(cid, m)| format!("- from={} conv={} msg={}", m.from_agent_id, cid, m.message_id))
+                        .collect();
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Multiple pending inbound questions ({n}); specify `conversationId` and `replyTo`:\n{}",
+                            listing.join("\n")
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let orig_id = reply_to
+            .clone()
+            .ok_or_else(|| (StatusCode::CONFLICT, "`replyTo` is required.".into()))?;
+        let final_conv = match conv_id {
+            Some(c) => c,
+            None => self
+                .store
+                .get_message(&orig_id)
+                .map_err(internal_error)?
+                .map(|m| m.conversation_id)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("replyTo {orig_id} not found in identity `{identity}`."),
+                    )
+                })?,
+        };
+        let (orig_sender_id, original_attempt) =
+            self.check_reply_binding(&orig_id, &final_conv, &sender_id, req.from_agent_id.is_some(), identity)?;
+        if let Some(explicit_to) = to_agent_id.as_deref() {
+            if explicit_to != orig_sender_id {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Reply target `{explicit_to}` does not match original sender `{orig_sender_id}` of message {orig_id}."
+                    ),
+                ));
+            }
+        }
+        let target_id = orig_sender_id;
+
+        if let Some(err) = self.offline_target_error(Some(&target_id), identity).await.map_err(internal_error)? {
+            return Err((StatusCode::CONFLICT, err));
+        }
+
+        let msg = ChannelMessage {
+            conversation_id: final_conv.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            reply_to: Some(orig_id.clone()),
+            from_agent_id: sender_id.clone(),
+            from_agent_name: req.from_agent_name.or_else(|| Some("oab".into())),
+            to_agent_id: Some(target_id.clone()),
+            task_id: None,
+            kind: ChannelMessageKind::Chat,
+            content: req.message,
+            meta: None,
+            created_at: now_ms(),
+            expires_at: None,
+            attempt_count: Some(1),
+            requires_ack: Some(true),
+            expects_response: Some(false),
+            identity: Some(identity.to_string()),
+        };
+        let answered_ack = ChannelAck {
+            conversation_id: final_conv,
+            message_id: orig_id,
+            state: ChannelDeliveryState::Answered,
+            actor_id: sender_id,
+            actor_type: "client".into(),
+            timestamp: now_ms(),
+            detail: Some("replied".into()),
+            attempt_count: original_attempt,
+        };
+        let (saved, saved_ack, ack_created) = self
+            .store
+            .create_reply(msg, answered_ack)
+            .map_err(store_write_error)?;
+        self.dispatch_message_to_targets(&saved).await.map_err(internal_error)?;
+        if ack_created {
+            self.publish_ack(&saved_ack).map_err(internal_error)?;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "targetAgentId": target_id,
+            "message": saved
+        }))
+    }
+
+    /// A reply answers a message that exists in this conversation and identity, was
+    /// addressed to the replier (or to everyone), and expects a response (RC-4, OPUS-11).
+    fn check_reply_binding(
+        &self,
+        orig_id: &str,
+        conv_id: &str,
+        sender_id: &str,
+        enforce_recipient: bool,
+        identity: &str,
+    ) -> Result<(String, Option<u32>), (StatusCode, String)> {
+        let orig = self
+            .store
+            .get_message(orig_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .filter(|m| m.conversation_id == conv_id && message_identity(m) == identity)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("replyTo {orig_id} is not a message of conversation {conv_id} in identity `{identity}`."),
+                )
+            })?;
+        if enforce_recipient {
+            if let Some(to) = orig.to_agent_id.as_deref() {
+                if to != sender_id {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("Message {orig_id} was addressed to {to}; only its recipient may answer it."),
+                    ));
+                }
+            }
+        }
+        if orig.expects_response == Some(false) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("Message {orig_id} expects no response; send a new message instead."),
+            ));
+        }
+        Ok((orig.from_agent_id, orig.attempt_count))
+    }
+
+    /// Detach `agent_id` from WS connection `conn_id` when that connection still holds it:
+    /// the connection closed or re-identified under another id. A client entry is removed
+    /// (its successor registers anew); any other entry is marked unhealthy. A successor that
+    /// already holds the id on another connection is left alone (RC-4).
+    pub async fn release_agent_connection(&self, agent_id: &str, conn_id: usize) {
+        {
+            let mut map = self.agent_ws.write().await;
+            if map.get(agent_id) != Some(&conn_id) {
+                return;
+            }
+            map.remove(agent_id);
+        }
+        let removed_client = {
+            let mut agents = self.agents.write().await;
+            if agents
+                .get(agent_id)
+                .is_some_and(|e| e.registration.entry_type.as_deref() == Some("client"))
+            {
+                agents.remove(agent_id)
+            } else {
+                if let Some(e) = agents.get_mut(agent_id) {
+                    e.healthy = false;
+                }
+                None
+            }
+        };
+        if let Some(e) = removed_client {
+            let ident = e.registration.identity.unwrap_or_else(|| "global".into());
+            self.publish(&ident, None, "agent.deregistered", json!({ "agentId": agent_id }));
+        }
+    }
+
+    pub async fn heal_targets(
+        self: &Arc<Self>,
+        target: Option<&str>,
+        all: bool,
+        gc: bool,
+        identity: &str,
+    ) -> anyhow::Result<(HealReport, Option<GcReport>)> {
+        let sessions = self.discover_sessions(identity).await?;
+        Ok(self
+            .heal_with_sessions(&sessions, target, all, gc, identity)
+            .await)
+    }
+
+    pub async fn heal_with_sessions(
+        self: &Arc<Self>,
+        sessions: &[DiscoveredSession],
+        target: Option<&str>,
+        all: bool,
+        gc: bool,
+        identity: &str,
+    ) -> (HealReport, Option<GcReport>) {
+        let live_agents = self
+            .list_agents_enriched(&AgentQuery {
+                identity: Some(identity.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let snap = self.capture_snapshot(live_agents, identity);
+
+        let to_heal: Vec<DiscoveredSession> = if let Some(query) = target {
+            match resolve_target(query, sessions) {
+                Ok(s) => vec![s.clone()],
+                Err(e) => {
+                    let gc_rep = if gc {
+                        Some(self.run_gc(identity).await)
+                    } else {
+                        None
+                    };
+                    return (
+                        HealReport {
+                            attempted: 1,
+                            healed: 0,
+                            results: vec![HealOutcome {
+                                target: query.to_string(),
+                                harness: "unknown".into(),
+                                ok: false,
+                                action: "resolve".into(),
+                                detail: e.to_string(),
+                                agent_id: None,
+                            }],
+                        },
+                        gc_rep,
+                    );
+                }
+            }
+        } else if all {
+            sessions
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.bridge_state,
+                        BridgeState::DroppedRecoverable | BridgeState::NeedsAttach
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut results = Vec::new();
+        let mut healed_count = 0usize;
+        for item in &to_heal {
+            if item.agent_id.is_none() && !item.healable {
+                results.push(HealOutcome {
+                    target: item.short_id.clone(),
+                    harness: item.harness.clone(),
+                    ok: false,
+                    action: "not_healable".into(),
+                    detail: item.heal_reason.clone().unwrap_or_else(|| "session is not healable".into()),
+                    agent_id: None,
+                });
+                continue;
+            }
+            let Some(driver) = self.connectors.by_id(&item.harness) else {
+                continue;
+            };
+            let plan = driver.heal(item, &snap).await;
+            match plan {
+                HealPlan::AlreadyOnline { agent_id } => {
+                    results.push(HealOutcome {
+                        target: item.short_id.clone(),
+                        harness: item.harness.clone(),
+                        ok: true,
+                        action: "already_online".into(),
+                        detail: "session is already online".into(),
+                        agent_id: Some(agent_id),
+                    });
+                }
+                HealPlan::RegisterSurrogate {
+                    agent_id,
+                    harness,
+                    session_id,
+                    project_path,
+                    pid,
+                    name,
+                    endpoint,
+                    detail,
+                }
+                | HealPlan::HostReboundAndSurrogate {
+                    agent_id,
+                    harness,
+                    session_id,
+                    project_path,
+                    pid,
+                    name,
+                    endpoint,
+                    detail,
+                } => {
+                    let mounted = self
+                        .mount_surrogate(
+                            &agent_id,
+                            SurrogateTarget {
+                                harness: harness.clone(),
+                                endpoint,
+                                pid,
+                                identity: identity.to_string(),
+                                session_id,
+                                sidecar_path: item.sidecar_path.as_ref().map(PathBuf::from),
+                            },
+                            &project_path,
+                            name,
+                        )
+                        .await;
+                    match mounted {
+                        Ok(_) => {
+                            healed_count += 1;
+                            results.push(HealOutcome {
+                                target: item.short_id.clone(),
+                                harness,
+                                ok: true,
+                                action: "surrogate_mounted".into(),
+                                detail,
+                                agent_id: Some(agent_id),
+                            });
+                        }
+                        Err(e) => results.push(HealOutcome {
+                            target: item.short_id.clone(),
+                            harness,
+                            ok: false,
+                            action: "failed".into(),
+                            detail: format!("surrogate registration failed: {e:#}"),
+                            agent_id: None,
+                        }),
+                    }
+                }
+                HealPlan::NeedsManualOrHook { detail } => {
+                    results.push(HealOutcome {
+                        target: item.short_id.clone(),
+                        harness: item.harness.clone(),
+                        ok: true,
+                        action: "armed_hook".into(),
+                        detail,
+                        agent_id: None,
+                    });
+                }
+                HealPlan::Failed { detail } => {
+                    results.push(HealOutcome {
+                        target: item.short_id.clone(),
+                        harness: item.harness.clone(),
+                        ok: false,
+                        action: "failed".into(),
+                        detail,
+                        agent_id: None,
+                    });
+                }
+            }
+        }
+
+        let gc_rep = if gc {
+            Some(self.run_gc(identity).await)
+        } else {
+            None
+        };
+
+        (
+            HealReport {
+                attempted: to_heal.len(),
+                healed: healed_count,
+                results,
+            },
+            gc_rep,
+        )
+    }
+
+    pub async fn run_gc(&self, identity: &str) -> GcReport {
+        let live_agents = self.list_agents_enriched(&AgentQuery::default()).await;
+        let snap = self.capture_snapshot(live_agents, identity);
+        let removed_files = self.connectors.gc_all(&snap);
+
+        let mut removed_agents = 0usize;
+        let mut details: Vec<String> = removed_files
+            .iter()
+            .map(|p| format!("removed stale sidecar {p}"))
+            .collect();
+
+        let to_remove_agents: Vec<String> = self
+            .surrogates
+            .read()
+            .await
+            .iter()
+            .filter(|(_, surr)| self.check_surrogate(surr).is_err())
+            .map(|(aid, _)| aid.clone())
+            .collect();
+        if !to_remove_agents.is_empty() {
+            let mut agents = self.agents.write().await;
+            let mut surr = self.surrogates.write().await;
+            for aid in to_remove_agents {
+                // The surrogate may have been unmounted between the read above and this lock.
+                let Some(gone) = surr.remove(&aid) else { continue };
+                agents.remove(&aid);
+                removed_agents += 1;
+                details.push(format!("removed stale surrogate {aid}"));
+                self.publish(&gone.identity, None, "agent.deregistered", json!({ "agentId": aid }));
+            }
+        }
+
+        GcReport {
+            removed_sidecars: removed_files.len(),
+            removed_agents,
+            details,
+        }
+    }
+
+    pub async fn resend(self: &Arc<Self>, conv: &str, id: &str, scope: Option<&str>) -> Result<ChannelMessage, (StatusCode, Value)> {
+        let status = self.message_status_view(conv, id, scope).await
+            .map_err(|(code, msg)| (code, json!({"error": msg})))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, json!({"error": "Message not found"})))?;
+        if !status.resendable {
+            return Err((StatusCode::CONFLICT, json!({"error": status.resend_block_reason, "status": status})));
+        }
+        let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}));
+        let msg = self.store.bump_message_attempt(id, status.attempt_count).map_err(internal)?
+            .ok_or_else(|| (StatusCode::CONFLICT, json!({"error": "Message changed since classification"})))?;
+        self.dispatch_message_to_targets(&msg).await.map_err(internal)?;
+        Ok(msg)
+    }
+
+    pub async fn message_status_view(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        scope: Option<&str>,
+    ) -> Result<Option<MessageStatusView>, (StatusCode, String)> {
+        let snap = self
+            .conversation_in(conv_id, scope, true)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let Some(snap) = snap else {
+            return Ok(None);
+        };
+        let Some(msg) = snap.messages.iter().find(|m| m.message_id == msg_id) else {
+            return Ok(None);
+        };
+        let (live, reason) = self.message_target_liveness(msg).await;
+        Ok(Some(classify_message_status(
+            &snap,
+            msg,
+            Some(live),
+            reason.as_deref(),
+        )))
+    }
+}
+
+fn internal_error(e: anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+fn store_write_error(e: anyhow::Error) -> (StatusCode, String) {
+    if e.downcast_ref::<oab_store::ConversationIdentityConflict>()
+        .is_some()
+    {
+        (StatusCode::CONFLICT, e.to_string())
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+fn message_identity(m: &ChannelMessage) -> &str {
+    m.identity.as_deref().unwrap_or("global")
+}
+
+/// Namespace of a stored conversation: the identity of its latest message.
+fn snapshot_identity(s: &ChannelConversationSnapshot) -> &str {
+    message_identity(s.messages.last().expect("a stored conversation has at least one message"))
+}
+
+pub fn endpoint_to_transport(endpoint: &DeliveryEndpoint) -> SessionTransport {
+    match endpoint {
+        DeliveryEndpoint::ClaudePipe { pipe, .. } | DeliveryEndpoint::HostInboxPipe { pipe, .. } => {
+            SessionTransport {
+                kind: "socket".into(),
+                endpoint: Some(pipe.clone()),
+            }
+        }
+        DeliveryEndpoint::AntigravityLs { url, .. } => SessionTransport {
+            kind: "http".into(),
+            endpoint: Some(url.clone()),
+        },
+        DeliveryEndpoint::CodexWs { ws_url, .. } => SessionTransport {
+            kind: "ws".into(),
+            endpoint: Some(ws_url.clone()),
+        },
+        DeliveryEndpoint::GrokLeader { .. } => SessionTransport {
+            kind: "acp".into(),
+            endpoint: None,
+        },
+        DeliveryEndpoint::DshWs { .. } => SessionTransport {
+            kind: "ws".into(),
+            endpoint: None,
+        },
+    }
+}
+
+pub fn deterministic_conv_id(a: &str, b: &str) -> String {
+    let mut pair = [a, b];
+    pair.sort();
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("oab:{}:{}", pair[0], pair[1]).as_bytes(),
+    )
+    .to_string()
+}
+
+pub fn sibling_oab_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let candidate = exe.with_file_name(if cfg!(windows) { "oab.exe" } else { "oab" });
+        if candidate.exists() {
+            return candidate;
+        }
+        return exe;
+    }
+    PathBuf::from(if cfg!(windows) { "oab.exe" } else { "oab" })
+}

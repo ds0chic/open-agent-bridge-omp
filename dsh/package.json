@@ -21,7 +21,7 @@
 	"scripts": {
 		"start": "node bin/dsh-bridge.js serve",
 		"mcp": "node bin/dsh-bridge.js mcp",
-		"test": "node --test"
+		"test": "node --expose-gc --test"
 	},
 	"dsh": {
 		"bundle": {
