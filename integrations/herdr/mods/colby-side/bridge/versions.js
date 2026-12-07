@@ -1,6 +1,6 @@
 // Undo history for bridge-topology.json, kept beside it in bridge-topology.history.json.
-// Mods cannot import across their folders, so colby-topology and colby-workspace-status each
-// hold this file; a test keeps the two identical.
+// Mods cannot import across their folders, so colby-topology and colby-side each hold
+// this file; a test keeps the two identical.
 
 const KEEP_VERSIONS = 50;
 // The watcher's own bookkeeping is not a change a person would want to undo.

@@ -1,8 +1,5 @@
 {
   "place": "none",
-  "title": "Tabs",
-  "cloned_from": {
-    "name": "tabs",
-    "version": "0.1.15"
-  }
+  "title": "Colby tabs",
+  "cloned_from": { "name": "sheet-tabs", "version": "0.1.20" }
 }

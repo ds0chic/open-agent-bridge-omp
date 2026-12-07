@@ -296,6 +296,9 @@ export function applyTopology(snapshot, topology, agents, rules, terminals = [],
   };
 }
 
+export const bridgeProblemCount = (snapshot, relay) => (snapshot?.problems ?? 0)
+  + Number(snapshot?.down === true) + Number(relay === "off" || relay === "down");
+
 // Metadata only: this is written to shared state on disk, so message text stays out.
 export function buildSnapshot(agents, items, now, rules) {
   const known = new Map(agents.map((a) => [a.agentId, nodeOf(a)]));

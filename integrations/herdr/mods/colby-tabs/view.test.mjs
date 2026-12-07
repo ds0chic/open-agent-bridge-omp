@@ -28,14 +28,18 @@ async function renderView(title, name = "Claude", named = false, overlays = [], 
   const colors = { chrome: "#111", foreground: "#fff", muted: "#aaa", selected: "#222", border: "#333", hover: "#444", dim: "#aaa", input: "#555", working: "#ff0", blocked: "#f00", done: "#0f0", raised: "#222" };
   const imports = {
     "gpui-kit": { View: class {}, div: node, svg: node, image: node },
-    "gpui-base": { h_flex: node, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
+    "gpui-base": { h_flex: node, Button: node, Scrollbar: { horizontal: node }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
     "herdr": {
       spaces: () => [space], panes: () => [pane], run() {}, openOverlay: spec => { overlays.push(spec); return "o1"; }, theme: () => colors,
       nextCommand: () => new Promise(() => {}), exec: (...args) => { execs.push(args); return Promise.resolve({ code: 0 }); }, appHome: () => "C:/Users/u/.config/herdr-app",
       window: () => ({ platform: "windows", titlebar: "none", fullscreen: false, buttons: false }),
       shared: () => undefined, layout: () => ({ id: "root", children: [] }), settings: () => ({ zoom: 1 }),
+      checking: () => false, setShared() {},
     },
-    "herdr-ui": { PaneDropTab: node, PaneDropBlank: node },
+    "./sidebar.js": {
+      SIDEBAR: { id: "sidebar" }, DEFAULT_SIDEBAR_WIDTH: 268, expanded: () => true, findNode: () => null, railWidth: () => 44,
+      sidebarMode: () => "rail", sidebarWidthKey: "w", resizeSidebar() {}, rememberWidth() {}, toggleSidebar() {}, hideSidebar() {}, showSidebar() {},
+    },
   };
   const context = vm.createContext({ localStorage: { getItem: () => null, setItem() {} } });
   const mod = new vm.SourceTextModule(source, { context });

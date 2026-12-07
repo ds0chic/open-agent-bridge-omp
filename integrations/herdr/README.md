@@ -7,20 +7,20 @@
 | 路径 | 作用 |
 | --- | --- |
 | `mods/colby-tabs` | 标签栏。右上角「全部关闭」按钮（确认后运行 `close-all.ps1`，无可见窗口）：`hc server stop`（会话停放，下次启动恢复 OMP），再结束残留 core、全部 `omp.exe`、relay 及 OAB registry(4999)，最后关闭 Herdr。日志在 `%TEMP%\herdr-close-all.log`。 |
-| `mods/colby-workspace-status` | 状态栏。监视 OAB registry，有问题时显示 `N bridge` 并弹提示；启动 relay；按 `bridge-topology.json` 协调角色终端。 |
-| `mods/colby-agents`、`colby-spaces`、`colby-pane`、`colby-pane-name` | 侧栏、Space、pane 头的定制版。 |
-| `mods/files-plus`、`mods/preview-plus` | 文件树与 Markdown/图片预览。 |
-| `layouts/colby.json` | 使用以上 mod 的布局。 |
+| `mods/colby-side` | Sheet 侧栏。Space 用官方标记和菜单；Agents 保留 Pinned、状态 → Space → Tab → 终端与 peek。侧栏底部监视 OAB registry，异常时显示 `N bridge`，并负责中继和角色协调。 |
+| `mods/colby-pane`、`mods/colby-pane-name` | Sheet pane 标题、悬停操作、双击重命名。 |
+| `mods/files-plus`、`mods/preview-plus` | 右侧栏共用一个 Files stack，保留文件树、Markdown/图片预览和已开预览复用。 |
+| `layouts/colby.json` | 从 v0.1.20 的 `main` 派生；保留 sheet 布局选项和官方 Changes。 |
 | `herdr-bridge/` | `relay.py`：随 herdr-core 运行 `bridge.py`（127.0.0.1:47000）、到 VPS 的 `ssh -R` 隧道，并保持 OAB registry(4999) 在线。 |
 
-Topology 页面已于 2026-12-02 移除。
+`colby` 不再显示底部状态行。缺口：跨 Tab 拖放 pane 原来靠本机的原生补丁（分支 `colby/migrate-1201` 的 `pane_drop_tab.rs` 等），官方 v0.1.20 二进制没有，目前 pane 只能在当前 Tab 内拖动。
 
 ## 前提
 
-- Herdr 桌面版与 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。
+- Herdr 桌面版 v0.1.20 与兼容的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。
 - PowerShell 7（`pwsh.exe`），供「全部关闭」使用。
 - 本仓库已编译：在仓库根目录运行 `pnpm install`、`pnpm build`。
-- 使用 relay 时需要：Python 3.13 用户安装（`%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe`，路径写在 `colby-workspace-status/relay.js`），以及能免密登录 VPS 的 SSH 私钥。
+- 使用 relay 时需要：Python 3.13 用户安装（`%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe`，见 `mods/colby-side/bridge/relay.js`），以及能免密登录 VPS 的 SSH 私钥。
 
 ## 安装
 
@@ -30,10 +30,10 @@ Topology 页面已于 2026-12-02 移除。
 ./install.ps1 -Vps root@<vps-ip> -CcrScript C:/path/to/ccr.ps1
 ```
 
-- 同名 mod 会被替换，`~/.config/herdr-app` 里的其他内容不动。
+- 同名 mod 会被替换；被 `colby-side` 取代的 `colby-agents`、`colby-spaces`、`colby-workspace-status` 会删除（它们在 `data/` 里的数据保留）。
 - `bridge-alerts.json` 只补充缺少的 `terminalSocket` 和 `launchers`，已有的键保持不变。
 - 不传 `-Vps` 时不安装 relay；传了则写入 `~/herdr-bridge/relay.json`（格式见 `herdr-bridge/relay.example.json`）。
-- 不传 `-CcrScript` 时 Claude 角色直接用 `node dist/cli/index.js claude` 启动。
+- 不传 `-CcrScript` 时默认用 `ccr code`，已有 `launchers` 配置不变。
 
 装完后完全重启 Herdr，选择 `colby` 布局。
 
@@ -45,10 +45,13 @@ Topology 页面已于 2026-12-02 移除。
 ## 验证
 
 ```powershell
-herdr-app check mods/colby-tabs
-cd mods/colby-tabs; node --experimental-vm-modules --test view.test.mjs
-cd ../colby-workspace-status; node --experimental-vm-modules --test bridge.test.mjs claims.test.mjs classify.test.mjs
-cd ../../herdr-bridge; python -m unittest test_relay
+Get-ChildItem mods -Directory | ForEach-Object { herdr-app check $_.FullName }
+node --experimental-vm-modules --test (Get-ChildItem mods -Recurse -Filter '*.test.mjs').FullName
+# relay 测试读取旁边的 relay.json，所以在带示例配置的副本里跑
+$copy = Join-Path $env:TEMP "herdr-relay-test-$(New-Guid)"
+Copy-Item -Recurse herdr-bridge $copy
+Copy-Item (Join-Path $copy 'relay.example.json') (Join-Path $copy 'relay.json')
+python -m unittest discover -s $copy
 ```
 
 ## 维护

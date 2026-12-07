@@ -1,5 +1,4 @@
-// Watches open-agent-bridge from the status bar, which every Colby layout keeps alive.
-// Publishes shared "colby.bridge" for the status bar and raises the toasts.
+// Polls the registry from the Colby sidebar footer and publishes its snapshot.
 
 import { appHome, hc, notify, panes, playSound, readTextFile, setShared, spaces, terminals as herdrTerminals, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
@@ -36,7 +35,7 @@ function publish(snapshot) {
 
 const DRIFT = { gone: "原会话已不存在", offline: "会话已离线", renamed: "会话改了名字" };
 
-function alert(snapshot, config) {
+function alertsFor(snapshot, config) {
   const names = new Map(snapshot.nodes.map((n) => [n.id, n.title]));
   const pair = (e) => `${names.get(e.from)} → ${names.get(e.to)}`;
   const raised = snapshot.edges.filter((e) => notifies(e.state, config))
@@ -46,6 +45,10 @@ function alert(snapshot, config) {
     for (const r of snapshot.roles) for (const child of r.stray) raised.push({ key: `stray:${r.name}:${child}`, body: `角色 ${r.name} 开了未声明的子终端 ${child}`, error: true });
     for (const e of snapshot.edges) if (e.off) raised.push({ key: `off:${e.id}`, body: `${pair(e)} · 不在拓扑内`, error: false });
   }
+  return raised;
+}
+
+function alert(raised, config) {
   const fresh = armed ? raised.filter((item) => !seen.has(item.key)) : [];
   seen.clear();
   for (const item of raised) seen.add(item.key);
@@ -192,8 +195,9 @@ export async function poll() {
     const terminals = await terminalList();
     const sessionTerminals = await recordedSessions(terminals, config);
     const snapshot = applyTopology(buildSnapshot(agents, items, now, config), topology, agents, config, terminals, spaceOfTerminals(spaces(), panes()), sessionTerminals);
-    publish(snapshot);
-    alert(snapshot, config);
+    const alerts = alertsFor(snapshot, config);
+    publish({ ...snapshot, alerts: alerts.map(item => item.body) });
+    alert(alerts, config);
     if (!topology.invalid) { // a half-written file must not delete every role file
       await syncRoleFiles(topology).catch(() => {}); // before reconcile, so a terminal it starts finds its file
       await reconcile(topology, agents, config, sessionTerminals).catch(() => {}); // a write conflict settles on the next poll

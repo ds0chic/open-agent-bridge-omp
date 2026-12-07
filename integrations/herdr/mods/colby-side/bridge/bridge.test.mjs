@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_RULES, sha256 } from "./classify.js";
+import { bridgeProblemCount, DEFAULT_RULES, sha256 } from "./classify.js";
 
 const agent = (id, remarks = "") => ({ agentId: `agent-${id}`, healthy: true, client: "omp", session: { id, name: id, remarks } });
 
@@ -19,7 +19,7 @@ async function fixture(t, topology, agents, hooks = {}) {
   state.write = async value => fs.writeFile(file, JSON.stringify(value));
   const host = {
     appHome: () => home, spaces: () => [], panes: () => [], terminals: () => [],
-    notify() {}, playSound() {}, setShared() {},
+    notify() {}, playSound() {}, setShared(_key, snapshot) { state.snapshot = snapshot; },
     hc: async () => ({ stdout: JSON.stringify({ terminals: state.live }), code: 0 }),
     readTextFile: async path => {
       let text; try { text = await fs.readFile(path, "utf8"); } catch (e) { if (e.code === "ENOENT") text = null; else throw e; }
@@ -36,7 +36,7 @@ async function fixture(t, topology, agents, hooks = {}) {
   };
   const fetch = async (url, options) => {
     const path = new URL(url).pathname;
-    if (path === "/agents") return { ok: true, json: async () => state.agents };
+    if (path === "/agents") return state.registryDown ? { ok: false, status: 503 } : { ok: true, json: async () => state.agents };
     if (path === "/channel/conversations") return { ok: true, json: async () => [] };
     assert.equal(path, "/channel/messages");
     const card = JSON.parse(options.body); state.posts.push(card);
@@ -132,4 +132,14 @@ test("exact following rechecks ownership changed since the snapshot", async t =>
   const current = await state.read();
   assert.equal(current.roles[0].session, "old"); assert.equal(current.roles[1].session, "new");
   assert.deepEqual(state.posts, []);
+});
+
+test("an unavailable registry counts as a footer problem even without conversation alerts", async t => {
+  const state = await fixture(t, { roles: [], routes: [] }, []);
+  await state.poll();
+  assert.equal(bridgeProblemCount(state.snapshot, "connected"), 0);
+  state.registryDown = true;
+  await state.poll();
+  assert.equal(state.snapshot.down, true);
+  assert.equal(bridgeProblemCount(state.snapshot, "connected"), 1);
 });

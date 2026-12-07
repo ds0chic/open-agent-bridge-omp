@@ -1,5 +1,11 @@
 # Changes
 
+## 2026-12-07
+
+Forked again from Herdr 0.1.20 `sheet-pane`; icons come from the shipped `pane` folder.
+
+- Colby parts only: the actions slide in on hover (120 ms), "Needs you" pulses, and double-clicking the title opens `colby-pane-name`. Names still stored as the `colby.pane-name` label keep showing. Unfocused titles use upstream's muted color.
+
 ## 2026-11-24
 
 - Restore the official pane-name and header-position fields while keeping the Colby header and double-click dialog; the dialog now renames through `pane.rename`.

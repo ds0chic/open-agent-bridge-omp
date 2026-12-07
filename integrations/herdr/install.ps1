@@ -1,6 +1,7 @@
 # Install the Colby Herdr layer on this machine: the mods, the `colby` layout,
 # this machine's bridge-alerts.json values and (with -Vps) the herdr-bridge relay.
-# Restart Herdr afterwards. Existing copies of the same mods are replaced;
+# Needs Herdr v0.1.20; restart Herdr afterwards. Existing copies of the same mods are
+# replaced and the three mods colby-side supersedes are removed (their data stays);
 # everything else in ~/.config/herdr-app is left alone.
 param(
     # user@host for the relay's `ssh -R` tunnel. Without it the relay is not installed.
@@ -23,9 +24,13 @@ foreach ($mod in Get-ChildItem (Join-Path $here 'mods') -Directory) {
     Copy-Item -Recurse $mod.FullName $target
     Write-Output "mod $($mod.Name)"
 }
+foreach ($name in 'colby-agents', 'colby-spaces', 'colby-workspace-status') {
+    $target = Join-Path $appHome "mods\$name"
+    if (Test-Path $target) { Remove-Item -Recurse -Force -LiteralPath $target }
+}
 Copy-Item (Join-Path $here 'layouts\colby.json') (Join-Path $appHome 'layouts\colby.json') -Force
 
-# Machine values for colby-workspace-status. Keys already in the file stay.
+# Machine values for colby-side/bridge. Keys already in the file stay.
 $alertsPath = Join-Path $appHome 'bridge-alerts.json'
 $alerts = if (Test-Path $alertsPath) { Get-Content -Raw $alertsPath | ConvertFrom-Json -AsHashtable } else { @{} }
 if (-not $alerts.ContainsKey('terminalSocket')) {

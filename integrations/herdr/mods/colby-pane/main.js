@@ -1,12 +1,10 @@
-// Personal pane header: double-click a title to name its terminal.
-
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, terminals, props, run, theme, home, openOverlay, focused, layout } from "herdr";
+import { home, openOverlay, panes, props, run, terminals, theme } from "herdr";
 
 const EASE = { duration: 120, easing: "ease-out" };
-// Four 20px buttons, three 8px gaps, and the 8px gap before them.
-const ACTIONS_WIDTH = 112;
+// Four 20px buttons, three 8px gaps, and 8px of leading space.
+const ACTIONS_WIDTH = 4 * 20 + 3 * 8 + 8;
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -19,27 +17,28 @@ function folder(cwd) {
   return cwd === h ? "~" : cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
 }
 
-function paneFrame(node) {
-  if (!node || node.hidden) return null;
-  if (node.content?.tab && node.content.pane) return node.content.pane;
-  let children = node.children ?? [];
-  if (node.type === "stack") {
-    const visible = children.filter(child => !child.hidden);
-    children = [visible.find(child => child.id === node.active) ?? visible[0]];
-  }
-  for (const child of children) {
-    const frame = paneFrame(child);
-    if (frame) return frame;
-  }
-  return null;
+function programInk(theme, background) {
+  const rgb = [1, 3, 5].map(i => parseInt(background.slice(i, i + 2), 16));
+  const linear = channel => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  const light = 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+  const black = (light + 0.05) / 0.05;
+  const white = 1.05 / (light + 0.05);
+  const ink = black >= white ? 0 : 255;
+  const mix = weight => "#" + rgb.map(channel =>
+    Math.round(channel + (ink - channel) * weight).toString(16).padStart(2, "0")
+  ).join("");
+  const foreground = mix(1);
+  return {
+    ...theme, foreground, muted: foreground, dim: mix(0.78), hover: mix(0.12),
+    accent: foreground, working: foreground, blocked: foreground, done: foreground,
+  };
 }
 
 export default class Pane extends View {
   init() { this.hovered = false; }
-
-  me() {
-    return panes().find((p) => p.pane === props()?.pane);
-  }
 
   button(t, id, icon, command, args) {
     return div()
@@ -52,49 +51,52 @@ export default class Pane extends View {
         cx.stop_propagation();
         run(command, args);
       })
-      .child(svg(`mods/colby-pane/${icon}.svg`).size(14));
+      .child(svg(`mods/pane/${icon}.svg`).size(14));
   }
 
-  render(cx) {
-    const t = theme();
-    const p = this.me();
+  render() {
+    const pane = props()?.pane;
+    const all = panes();
+    const p = all.find(p => p.pane === pane);
     if (!p) return div();
-    const customName = terminals().find(t => t.address === p.terminal)?.labels?.["colby.pane-name"];
-    const name = p.name || customName || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
-    const pic = icon(p.program, 14, t.dim);
+    const base = theme();
+    const background = p.program_background;
+    const t = background ? programInk(base, background) : base;
+    // A program that sets no title leaves the terminal's address ("t16"): that isn't a name.
+    const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
+    const legacyName = p.terminal ? terminals().find(terminal => terminal.address === p.terminal)?.labels?.["colby.pane-name"] : undefined;
+    const name = p.name || legacyName || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
+    const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
     const st = p.status;
-    const pane = p.pane;
-    const on = focused()?.pane === pane;
-    const bottom = paneFrame(layout())?.header?.position === "bottom";
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
-      .px(10)
+      .px(14)
       .gap(8)
       .items_center()
-      .bg(t.background)
-      .when(bottom, el => el.border_t(1))
-      .when(!bottom, el => el.border_b(1))
-      .border_color(t.border)
-      .text_size(12)
+      .when(!background, el => el.bg(t.background))
+      .text_size(12.5)
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
       .on_click(() => run("pane.focus", { pane }))
-      .when(Boolean(pic), (el) => el.child(pic))
-      .child(div().id(`pane-name-${pane}`).flex_none().truncate().max_w(260).font_medium().text_color(t.foreground)
-        .opacity(on ? 1 : 0.62).transition("opacity", EASE)
-        .tooltip("双击重命名；清空恢复自动标题")
-        .on_mouse_down("left", (e, cx) => {
-          if (e.click_count !== 2 || !p.terminal) return;
+      .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
+      .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted)
+        .when(Boolean(p.terminal), el => el.tooltip("双击重命名；清空恢复自动标题").on_mouse_down("left", (event, cx) => {
+          if (event.click_count !== 2) return;
           cx.stop_propagation();
-          openOverlay({ mod: "colby-pane-name", kind: "dialog", width: 420, height: 210,
-            props: { pane: p.pane, terminal: p.terminal, value: p.name || customName || "", legacyName: customName } });
-        }).child(name))
-      .child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))
+          openOverlay({ mod: "colby-pane-name", kind: "dialog", modal: true, width: 420, height: 210,
+            props: { pane, terminal: p.terminal, value: p.name || legacyName || "", legacyName } });
+        })).child(name))
+      .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
+        .bg(t.accent + "24").text_size(11).font_medium().text_color(t.accent).cursor_pointer()
+        .hover(s => s.bg(t.accent + "38")).tooltip("Show all panes")
+        .on_click((_e, cx) => { cx.stop_propagation(); run("pane.zoom", { pane }); })
+        .child(svg("mods/pane/unzoom.svg").size(12))
+        .child(`Zoomed · ${all.filter(o => o.tab === p.tab).length} panes`)))
+      .child(div().flex_1().truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().id(`pane-blocked-${pane}`).flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked)
         .loop("opacity", { from: 0.55, to: 1, period: 1600 }).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
-      // Always mounted so the buttons can slide in; ml(-8) cancels the row gap at width 0.
       .child(div().id(`ph-actions-${pane}`).flex_none().ml(-8).w(this.hovered ? ACTIONS_WIDTH : 0).overflow_hidden()
         .opacity(this.hovered ? 1 : 0).transition("width", EASE).transition("opacity", EASE)
         .child(h_flex().flex_none().w(ACTIONS_WIDTH).pl(8).gap(8).items_center()
