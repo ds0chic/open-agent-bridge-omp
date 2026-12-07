@@ -17,7 +17,7 @@
 
 ## 前提
 
-- **打过补丁的** Herdr 桌面版 v0.1.20：herdr-app fork 的分支 `colby/0.1.20-pane-drop`（提供 `herdr-ui` 模块；该分支目前只在本机，未推送）。官方二进制上 `colby-tabs` 会报找不到 `herdr-ui`，Tab 栏无法加载。源码构建的应用不会自动更新（app 和 herdr-core 都不会）。
+- **打过补丁的** Herdr 桌面版 v0.1.20：在官方 herdr-app 的 `v0.1.20`（提交 `4db83ff`）上应用 `patches/` 里的补丁后构建（提供 `herdr-ui` 模块）：`git am <本目录>/patches/*.patch`。官方二进制上 `colby-tabs` 会报找不到 `herdr-ui`，Tab 栏无法加载。源码构建的应用不会自动更新（app 和 herdr-core 都不会）。
 - 兼容的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。
 - PowerShell 7（`pwsh.exe`），供「全部关闭」使用。
 - 本仓库已编译：在仓库根目录运行 `pnpm install`、`pnpm build`。
