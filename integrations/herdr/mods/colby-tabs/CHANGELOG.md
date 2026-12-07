@@ -1,5 +1,12 @@
 # Changes
 
+## 2026-12-07
+
+Forked again from Herdr 0.1.20 `sheet-tabs`; its icons come from the shipped `sheet-tabs`, `tabs` and `pane` folders.
+
+- Colby parts only: 「全部关闭」 before the window buttons with a divider (also in the compact row), a 140 ms fade on the active tab, a pulse on a blocked tab, room for the close button on every tab, and titles that keep a leading emoji.
+- Dragging a pane onto another tab is gone with the switch to the official binary: it was a native patch (`PaneDropTab`/`PaneDropBlank`, branch `colby/migrate-1201`) that 0.1.20 does not have.
+
 ## 2026-12-02
 
 - Removed the Topology button; the `colby-topology` page and layout are gone (backup: `%LOCALAPPDATA%\herdr-app-backup\topology-1202`).

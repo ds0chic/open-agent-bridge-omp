@@ -1,5 +1,9 @@
 # Local changes
 
+## 2026-12-07
+
+- In the sheet's bare Files stack, rely on the sheet background and outline rather than drawing a second panel frame.
+
 ## 2026-12-01
 
 - Share Git scans with Changes, pause background refresh while the window is inactive and slow down scans on large repositories.

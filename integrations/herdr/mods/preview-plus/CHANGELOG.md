@@ -1,5 +1,9 @@
 # Local changes
 
+## 2026-12-07
+
+- Match bare Files in the sheet stack. Keep the back button to the tree and the existing standalone preview appearance.
+
 ## 2026-11-05
 
 Installed Preview Plus from source snapshot `92cef9f1d7d27bc869ed7bf8571fb1a98401dc95`, paired with Files Plus in the personal `colby` layout.

@@ -3,7 +3,7 @@ const SECTIONS = [[4, "Needs you", "blocked"], [3, "Done", "done"], [2, "Working
 const terminalName = (t, program) => t?.name || t?.template || program?.name || t?.address;
 
 // Actual panes own their terminals. Only terminals without a pane inherit a tab.
-export function buildGroups({ spaces, agents, terminals, panes, pinned = [], sinceOf = () => 0 }) {
+export function buildGroups({ spaces, agents, terminals, panes, pinned = [], pinnedTerminals = [], sinceOf = () => 0 }) {
   const tabById = new Map();
   for (const space of spaces) for (const tab of space.tabs) tabById.set(tab.id, { ...tab, space });
   const coreByAddress = new Map(terminals.map(t => [t.address, t]));
@@ -30,6 +30,7 @@ export function buildGroups({ spaces, agents, terminals, panes, pinned = [], sin
     return tab;
   };
   const tabRows = new Map();
+  const pins = new Set(pinned), alonePins = new Set(pinnedTerminals), alone = [];
   const addresses = new Set([...paneByAddress.keys(), ...agentByAddress.keys(), ...coreByAddress.keys()]);
   for (const address of addresses) {
     const core = coreByAddress.get(address), agent = agentByAddress.get(address), pane = paneByAddress.get(address);
@@ -61,10 +62,14 @@ export function buildGroups({ spaces, agents, terminals, panes, pinned = [], sin
       seq: agent?.seq ?? 0, changedAt: sinceOf({ address }),
       agent: Boolean(agent || pane?.program?.agent),
     };
+    // A pinned Tab keeps all its terminals; otherwise a pinned one is listed on its own.
+    if (alonePins.has(address) && !pins.has(tab.id)) {
+      alone.push(row);
+      continue;
+    }
     if (!tabRows.has(tab.id)) tabRows.set(tab.id, []);
     tabRows.get(tab.id).push(row);
   }
-  const pins = new Set(pinned);
   const bySpace = spaces.map(space => {
     const tabs = space.tabs.flatMap(tab => {
       const rows = tabRows.get(tab.id) ?? [];
@@ -82,6 +87,8 @@ export function buildGroups({ spaces, agents, terminals, panes, pinned = [], sin
       const tabs = space.tabs.filter(tab => rank === null ? tab.pinned : !tab.pinned && tab.rank === rank);
       return tabs.length ? [{ ...space, tabs }] : [];
     });
-    return members.length ? [{ id: rank === null ? "pinned" : `status-${rank}`, label, status, spaces: members }] : [];
+    const terminals = rank === null ? alone : [];
+    return members.length || terminals.length
+      ? [{ id: rank === null ? "pinned" : `status-${rank}`, label, status, spaces: members, terminals }] : [];
   });
 }

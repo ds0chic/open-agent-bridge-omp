@@ -42,14 +42,16 @@ export default class PaneName extends View {
 
   render() {
     const t = theme();
-    const button = (id, text, action, primary = false) => div().id(id).h(32).px(14).rounded(8)
-      .flex().items_center().cursor_pointer().bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground).on_click(action).child(text);
+    const button = (id, text, action, primary = false) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover(s => s.opacity(0.88)).on_click(action).child(text);
     return v_flex().id("pane-name-dialog").size_full().track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
       .p(18).gap(12).bg(t.popover).text_color(t.foreground)
-      .child(div().text_size(15).font_medium().child("面板名称"))
-      .child(Input.new(this.input).w_full().h(36).flex_none().px(10).rounded(8).border_1().border_color(t.accent).bg(t.background).text_color(t.foreground))
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child("面板名称"))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(Input.new(this.input).w_full().h(36).flex_none().px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_color(t.foreground))
       .child(div().text_size(11.5).text_color(t.dim).child("名称跟随终端；清空后使用自动标题"))
       .when(Boolean(this.error), el => el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
       .child(h_flex().gap(8).justify_end()

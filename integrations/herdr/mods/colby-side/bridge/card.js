@@ -1,5 +1,5 @@
 // The prompt a role is given. Mods cannot import across their folders, so colby-topology and
-// colby-workspace-status each hold this file; a test keeps the two identical.
+// colby-side each hold this file; a test keeps the two identical.
 
 export const DEFAULT_CARD = [
   "你是协作拓扑里的角色：{角色}。角色文件：{角色文件}",
