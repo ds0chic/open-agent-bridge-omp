@@ -38,3 +38,5 @@ Cloned from Herdr 0.1.14 `tabs`. It is no longer updated by Herdr. After an upst
 - Blocked tabs pulse. `+` is an icon, a divider separates the window buttons, and Close turns red on hover.
 
 Verification: `herdr-app check` passed (exit 0); tab switching and the Files/Changes buttons were exercised in the live window. Dragging a pane onto a tab and the motion itself were not exercised.
+
+- Switching tabs no longer shifts the row: the active slot's foot padding is offset by a negative margin (the row keeps 9px at each end for the feet), and a hidden bold copy fixes each label's width.
