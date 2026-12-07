@@ -1,5 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
+import { PaneDropTab, PaneDropBlank } from "herdr-ui";
 import { appHome, checking, exec, layout, nextCommand, openOverlay, panes, run, settings, shared, setShared, spaces, theme, window } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
@@ -228,6 +229,8 @@ export default class Tabs extends View {
         .child(div().id(`tab-on-${c.id}`).absolute().inset_0().rounded_t(9).bg(sheetColor ?? t.background)
           .opacity(c.active ? 1 : 0).transition("opacity", EASE))
         .text_color(ink)
+        // Native marker: a pane drag held over this tab shows it.
+        .child(PaneDropTab(c.id))
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
@@ -288,7 +291,8 @@ export default class Tabs extends View {
         .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
-      .child(div().flex_1())
+      // A pane released on the unused room moves to a new tab.
+      .child(div().relative().flex_1().h_full().child(PaneDropBlank()))
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
