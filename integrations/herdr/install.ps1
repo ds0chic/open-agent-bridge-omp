@@ -1,6 +1,6 @@
 # Install the Colby Herdr layer on this machine: the mods, the `colby` layout,
 # this machine's bridge-alerts.json values and (with -Vps) the herdr-bridge relay.
-# Needs Herdr v0.1.20; restart Herdr afterwards. Existing copies of the same mods are
+# Needs the patched Herdr v0.1.20 (see README); restart Herdr afterwards. Existing copies of the same mods are
 # replaced and the three mods colby-side supersedes are removed (their data stays);
 # everything else in ~/.config/herdr-app is left alone.
 param(

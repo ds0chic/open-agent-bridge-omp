@@ -13,11 +13,12 @@
 | `layouts/colby.json` | 从 v0.1.20 的 `main` 派生；保留 sheet 布局选项和官方 Changes。 |
 | `herdr-bridge/` | `relay.py`：随 herdr-core 运行 `bridge.py`（127.0.0.1:47000）、到 VPS 的 `ssh -R` 隧道，并保持 OAB registry(4999) 在线。 |
 
-`colby` 不再显示底部状态行。缺口：跨 Tab 拖放 pane 原来靠本机的原生补丁（分支 `colby/migrate-1201` 的 `pane_drop_tab.rs` 等），官方 v0.1.20 二进制没有，目前 pane 只能在当前 Tab 内拖动。
+`colby` 不再显示底部状态行。跨 Tab 拖放 pane（悬停 Tab 切过去再放下；放到 Tab 栏空白处新建 Tab）靠原生补丁，见下面的“前提”。
 
 ## 前提
 
-- Herdr 桌面版 v0.1.20 与兼容的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。
+- **打过补丁的** Herdr 桌面版 v0.1.20：herdr-app fork 的分支 `colby/0.1.20-pane-drop`（提供 `herdr-ui` 模块；该分支目前只在本机，未推送）。官方二进制上 `colby-tabs` 会报找不到 `herdr-ui`，Tab 栏无法加载。源码构建的应用不会自动更新（app 和 herdr-core 都不会）。
+- 兼容的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。
 - PowerShell 7（`pwsh.exe`），供「全部关闭」使用。
 - 本仓库已编译：在仓库根目录运行 `pnpm install`、`pnpm build`。
 - 使用 relay 时需要：Python 3.13 用户安装（`%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe`，见 `mods/colby-side/bridge/relay.js`），以及能免密登录 VPS 的 SSH 私钥。

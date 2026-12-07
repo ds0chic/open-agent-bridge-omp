@@ -5,7 +5,7 @@
 Forked again from Herdr 0.1.20 `sheet-tabs`; its icons come from the shipped `sheet-tabs`, `tabs` and `pane` folders.
 
 - Colby parts only: 「全部关闭」 before the window buttons with a divider (also in the compact row), a 140 ms fade on the active tab, a pulse on a blocked tab, room for the close button on every tab, and titles that keep a leading emoji.
-- Dragging a pane onto another tab is gone with the switch to the official binary: it was a native patch (`PaneDropTab`/`PaneDropBlank`, branch `colby/migrate-1201`) that 0.1.20 does not have.
+- Dragging a pane across tabs is back: `PaneDropTab` on every tab and `PaneDropBlank` on the unused room come from `herdr-ui`, a native patch ported to 0.1.20 (herdr-app branch `colby/0.1.20-pane-drop`). This mod does not load on the official binary.
 
 ## 2026-12-02
 

@@ -22,13 +22,14 @@ const text = value => typeof value === "string" || typeof value === "number"
   : (value?.nodes ?? []).map(text).join("");
 const find = (value, id) => value?.id === id ? value : (value?.nodes ?? []).map(child => find(child, id)).find(Boolean) ?? null;
 
-async function renderView(title, name = "Claude", named = false, overlays = [], execs = []) {
+async function renderView(title, name = "Claude", named = false, overlays = [], execs = [], marks = []) {
   const space = { id: "s1", active: true, tabs: [{ id: "t1", name, named, active: true, status: null, zoomed: false }] };
   const pane = { pane: "p1", terminal: "term1", tab: "t1", title, program: { name: "Claude", key: "claude", agent: true } };
   const colors = { chrome: "#111", foreground: "#fff", muted: "#aaa", selected: "#222", border: "#333", hover: "#444", dim: "#aaa", input: "#555", working: "#ff0", blocked: "#f00", done: "#0f0", raised: "#222" };
   const imports = {
     "gpui-kit": { View: class {}, div: node, svg: node, image: node },
     "gpui-base": { h_flex: node, Button: node, Scrollbar: { horizontal: node }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
+    "herdr-ui": { PaneDropTab: id => (marks.push(["tab", id]), node()), PaneDropBlank: () => (marks.push(["blank"]), node()) },
     "herdr": {
       spaces: () => [space], panes: () => [pane], run() {}, openOverlay: spec => { overlays.push(spec); return "o1"; }, theme: () => colors,
       nextCommand: () => new Promise(() => {}), exec: (...args) => { execs.push(args); return Promise.resolve({ code: 0 }); }, appHome: () => "C:/Users/u/.config/herdr-app",
@@ -64,6 +65,12 @@ test("unnamed agent tabs keep a leading emoji in the live title", async () => {
 
 test("a user-assigned tab name still takes precedence over its agent title", async () => {
   assert.equal(await renderedTab("🚀 Deploy", "Release", true), "Release");
+});
+
+test("every tab and the unused room carry the native pane drop markers", async () => {
+  const marks = [];
+  await renderView("x", "Claude", false, [], [], marks);
+  assert.deepEqual(marks, [["tab", "t1"], ["blank"]]);
 });
 
 test("全部关闭 asks first, and the confirm runs colby-tabs.close-all", async () => {
