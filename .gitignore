@@ -60,3 +60,7 @@ dsh/.dsh-open-agent-bridge/
 # Herdr relay machine settings
 integrations/herdr/herdr-bridge/relay.json
 integrations/herdr/mods/*/.cache/
+
+# Editor typings written by `herdr-app check`
+integrations/herdr/mods/*/gpui-kit.d.ts
+integrations/herdr/mods/*/jsconfig.json
