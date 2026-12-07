@@ -11,6 +11,13 @@ import {
 	reconcileReceipt,
 } from "../lib/delivery.js";
 
+// reconcileReceipt unrefs its poll timers: inside DSH the host keeps the event
+// loop alive. Tests stand in for the host for as long as they run.
+function hostLoop(t) {
+	const timer = setInterval(() => {}, 1000);
+	t.after(() => clearInterval(timer));
+}
+
 function fakeAgent({ status = "idle", events = [], nextTurn = [] } = {}) {
 	const calls = [];
 	const agent = {
@@ -96,7 +103,8 @@ test("receiptState reads the live inbox and the folded event log", () => {
 	assert.equal(receiptState(agent, "nope"), "unknown");
 });
 
-test("reconcileReceipt reports claimed then settled", async () => {
+test("reconcileReceipt reports claimed then settled", async (t) => {
+	hostLoop(t);
 	const agent = fakeAgent();
 	const seen = [];
 	const pending = reconcileReceipt({
@@ -117,7 +125,8 @@ test("reconcileReceipt reports claimed then settled", async () => {
 	assert.deepEqual(seen, ["claimed", "settled"]);
 });
 
-test("reconcileReceipt gives up quietly when the inbox never shows the message", async () => {
+test("reconcileReceipt gives up quietly when the inbox never shows the message", async (t) => {
+	hostLoop(t);
 	const agent = fakeAgent();
 	const seen = [];
 	const state = await reconcileReceipt({ agent, messageId: "ghost", pollMs: 5, timeoutMs: 40, onState: (s) => seen.push(s) });

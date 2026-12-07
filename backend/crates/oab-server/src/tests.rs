@@ -301,21 +301,8 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
     assert!(conn_text.contains("http-mcp"));
     assert!(conn_text.contains("antigravity"));
 
-    let setup_proj = dir.path().join("setup-proj");
-    std::fs::create_dir_all(&setup_proj).unwrap();
-    let setup_res = mcp_call(
-        &client,
-        &base,
-        "manage_connectors",
-        json!({
-            "action": "setup",
-            "harness": "claude",
-            "projectPath": setup_proj.display().to_string()
-        }),
-    )
-    .await;
-    assert_eq!(setup_res["isError"], Value::Null);
-    assert!(setup_proj.join(".mcp.json").exists());
+    // Setup needs the oab CLI beside the server binary; it is covered against a
+    // real server in tests/setup_http.rs.
 
     // 4. Test manage_session update + inspect via HTTP MCP
     let upd = mcp_call(
