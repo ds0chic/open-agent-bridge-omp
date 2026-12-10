@@ -1,6 +1,8 @@
 use crate::state::{parity_tooltip, PanelState, UiAction};
+use crate::ui::theme;
 use eframe::egui;
-use oab_protocol::api::{ConnectorMode, ConnectorSetupRequest};
+use lucide_icons::Icon;
+use oab_protocol::api::{ConnectorMode, ConnectorSetupRequest, HarnessDescriptor};
 use tokio::sync::mpsc::UnboundedSender;
 
 fn mode_name(m: &ConnectorMode) -> &'static str {
@@ -16,114 +18,234 @@ fn mode_name(m: &ConnectorMode) -> &'static str {
 }
 
 pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSender<UiAction>) {
-    ui.group(|ui| {
-        ui.strong("为什么 OAB 不能只当普通 MCP 接入，而又支持“只接后端”? ");
-        ui.label("1) Tool Plane（工具面）：控制端/编排器/外部脚本可直接连 `POST /mcp`（只接后端 `oab-server.exe`），零前端、零本地适配器即可调用全部 15 个工具。");
-        ui.label("2) Wake & Binding Plane（唤醒与绑话面）：普通 MCP 只能“被动响应”，沉睡中的 Coding Agent 需要各自 Harness 专属的 Connector（管道 / Hook+Attach / WS Wrapper / ACP）才能在空闲时被实时唤醒并绑定精确 PID 与 Native Session ID。");
-    });
+    let p = theme::palette(state.dark_mode);
+    egui::CentralPanel::default()
+        .frame(theme::canvas_frame(&p))
+        .show(ui, |ui| {
+            egui::CollapsingHeader::new(theme::ic_job(
+                Icon::Lightbulb,
+                "架构说明：为什么 OAB 同时提供「纯 HTTP MCP」与「专属唤醒连接器」？",
+                13.0,
+                p.ink_muted,
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("1) Tool Plane（工具面）：控制端、编排器或脚本可直接连 POST /mcp（只接后端 oab-server），零前端、零本地适配器即可调用全部 16 个工具（含 Tailscale 跨机工具）。")
+                        .color(p.ink_muted),
+                );
+                ui.label(
+                    egui::RichText::new("2) Wake & Binding Plane（唤醒与绑话面）：普通 MCP 只能被动响应，沉睡中的 Coding Agent 需要各自 Harness 专属连接器才能在空闲时被实时唤醒并绑定精确 PID 与原生 Session ID。")
+                        .color(p.ink_muted),
+                );
+            });
 
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label("安装目标项目目录:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.setup_project_path)
-                .desired_width(340.0)
-                .hint_text("C:\\path\\to\\project"),
-        );
-        ui.checkbox(&mut state.setup_desktop, "全局/桌面模式 (antigravity/opencode 等)");
-    });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("目标项目路径").small().color(p.ink_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.setup_project_path)
+                        .desired_width(340.0)
+                        .hint_text("C:\\path\\to\\project"),
+                );
+                theme::checkbox(
+                    ui,
+                    &mut state.setup_desktop,
+                    "全局 / 桌面级接入 (Antigravity / OpenCode / Claude 等)",
+                    &p,
+                );
+            });
 
-    ui.separator();
+            theme::soft_separator(ui, &p);
 
-    let harnesses = state.harnesses.clone();
-    if harnesses.is_empty() {
-        ui.label("尚未获取到 Harness 列表，请确认后端已连接后点击「刷新」。");
-        return;
-    }
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for h in harnesses {
-            ui.group(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let inst_col = if h.installed {
-                        egui::Color32::from_rgb(46, 184, 92)
-                    } else {
-                        egui::Color32::from_rgb(200, 160, 70)
-                    };
-                    ui.colored_label(inst_col, if h.installed { "✓ 已接入/可用" } else { "· 未配置" });
-                    ui.strong(&h.display_name);
-                    ui.monospace(format!("[{}]", h.id));
-                    ui.label(format!("模式: {}", mode_name(&h.connector_mode)));
-                    let mcp_col = if h.plain_mcp_supported {
-                        egui::Color32::from_rgb(46, 184, 92)
-                    } else {
-                        egui::Color32::from_rgb(235, 110, 80)
-                    };
-                    ui.colored_label(
-                        mcp_col,
-                        if h.plain_mcp_supported {
-                            "纯 MCP: 支持"
-                        } else {
-                            "纯 MCP: 不足 (需 Wake Connector)"
-                        },
+            let harnesses = state.harnesses.clone();
+            if harnesses.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(64.0);
+                    ui.label(
+                        egui::RichText::new("尚未获取到 Harness 列表，请确认后端已连接后点击右上角刷新。")
+                            .color(p.ink_muted),
                     );
                 });
+                return;
+            }
 
-                ui.small(format!("状态: {}", h.status_detail));
-                ui.small(format!("限制说明: {}", h.plain_mcp_limitation));
-                ui.small(format!("唤醒机制: {}", h.wake_mechanism));
+            let (installed, pending): (Vec<HarnessDescriptor>, Vec<HarnessDescriptor>) =
+                harnesses.into_iter().partition(|h| h.installed);
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("⚡ 一键安装接入配置")
-                        .on_hover_text(parity_tooltip(
-                            &format!("POST /api/v1/harnesses/{}/setup", h.id),
-                            &format!("manage_connectors(action=\"setup\", harness=\"{}\")", h.id),
-                        ))
-                        .clicked()
-                    {
-                        let proj = if state.setup_project_path.trim().is_empty() {
-                            None
-                        } else {
-                            Some(state.setup_project_path.trim().to_string())
-                        };
-                        let _ = action_tx.send(UiAction::SetupHarness {
-                            harness_id: h.id.clone(),
-                            req: ConnectorSetupRequest {
-                                project_path: proj,
-                                identity: Some(state.identity.clone()),
-                                desktop: Some(state.setup_desktop),
-                                backend_url: Some(state.backend_url.clone()),
-                            },
-                        });
+            egui::ScrollArea::vertical()
+                .id_salt("connectors_scroll_area")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !installed.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("已接入就绪 ({})", installed.len()))
+                                .size(13.0)
+                                .strong()
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(6.0);
+                        for h in &installed {
+                            render_harness_card(ui, state, h, &p, action_tx);
+                        }
+                        ui.add_space(10.0);
                     }
 
-                    if ui
-                        .button("📋 复制配置片段")
+                    if !pending.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("待安装配置 ({})", pending.len()))
+                                .size(13.0)
+                                .strong()
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(6.0);
+                        for h in &pending {
+                            render_harness_card(ui, state, h, &p, action_tx);
+                        }
+                    }
+                });
+        });
+}
+
+fn render_harness_card(
+    ui: &mut egui::Ui,
+    state: &mut PanelState,
+    h: &HarnessDescriptor,
+    p: &theme::Palette,
+    action_tx: &UnboundedSender<UiAction>,
+) {
+    egui::Frame::new()
+        .fill(p.sidebar)
+        .stroke(egui::Stroke::new(1.0, p.hairline))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let (dot_lbl, dot_col) = if h.installed {
+                    ("● 已接入", p.success)
+                } else {
+                    ("○ 未配置", p.warning)
+                };
+                ui.colored_label(dot_col, egui::RichText::new(dot_lbl).small().strong());
+                ui.strong(egui::RichText::new(&h.display_name).size(14.5));
+                ui.label(
+                    egui::RichText::new(&h.id)
+                        .small()
+                        .monospace()
+                        .color(p.ink_dim),
+                );
+                ui.label(
+                    egui::RichText::new(format!("·  {}", mode_name(&h.connector_mode)))
+                        .small()
+                        .color(p.ink_muted),
+                );
+                let (mcp_txt, mcp_col) = if h.plain_mcp_supported {
+                    ("纯 MCP 支持", p.success)
+                } else {
+                    ("需唤醒连接器", p.ink_muted)
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(mcp_txt).small().color(mcp_col));
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(&h.status_detail)
+                    .small()
+                    .color(p.ink_muted),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "唤醒机制: {}  ·  {}",
+                    h.wake_mechanism, h.plain_mcp_limitation
+                ))
+                .small()
+                .color(p.ink_dim),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let btn = if h.installed {
+                    theme::subtle_button(theme::ic_job(Icon::RefreshCw, "重新写入配置", 12.5, p.ink), p)
+                } else {
+                    theme::ic_primary_button(Icon::Zap, "一键安装接入", p)
+                };
+                if ui
+                    .add(btn)
+                    .on_hover_text(parity_tooltip(
+                        &format!("POST /api/v1/harnesses/{}/setup", h.id),
+                        &format!("manage_connectors(action=\"setup\", harness=\"{}\")", h.id),
+                    ))
+                    .clicked()
+                {
+                    let proj = if state.setup_project_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(state.setup_project_path.trim().to_string())
+                    };
+                    let _ = action_tx.send(UiAction::SetupHarness {
+                        harness_id: h.id.clone(),
+                        req: ConnectorSetupRequest {
+                            project_path: proj,
+                            identity: Some(state.identity.clone()),
+                            desktop: Some(state.setup_desktop),
+                            backend_url: Some(state.backend_url.clone()),
+                        },
+                    });
+                }
+
+                if !h.config_snippet.is_empty()
+                    && ui
+                        .add(theme::subtle_button(
+                            theme::ic_job(Icon::Copy, "复制配置", 12.5, p.ink),
+                            p,
+                        ))
                         .on_hover_text(parity_tooltip(
                             "GET /api/v1/harnesses",
                             "manage_connectors(action=\"list\")",
                         ))
                         .clicked()
-                    {
-                        ui.ctx().copy_text(h.config_snippet.clone());
-                        state.banner_is_err = false;
-                        state.banner_text = format!("已复制 [{}] 配置片段到剪贴板", h.id);
-                    }
-                    ui.monospace(format!("命令: {}", h.setup_command));
-                });
+                {
+                    ui.ctx().copy_text(h.config_snippet.clone());
+                    state.push_toast(false, format!("已复制 [{}] 配置片段", h.display_name));
+                }
 
-                if !h.config_snippet.is_empty() {
-                    let mut snippet = h.config_snippet.clone();
+                if !h.setup_command.is_empty()
+                    && ui
+                        .add(theme::ghost_pill(
+                            theme::ic_job(Icon::Terminal, "复制 CLI 命令", 12.0, p.ink_muted),
+                            false,
+                            p,
+                        ))
+                        .on_hover_text(&h.setup_command)
+                        .clicked()
+                {
+                    ui.ctx().copy_text(h.setup_command.clone());
+                    state.push_toast(false, format!("已复制命令: {}", h.setup_command));
+                }
+            });
+
+            if !h.config_snippet.is_empty() {
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("查看配置片段")
+                        .small()
+                        .color(p.ink_dim),
+                )
+                .id_salt(("harness_snippet_preview", &h.id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut snippet = h.config_snippet.as_str();
                     ui.add(
                         egui::TextEdit::multiline(&mut snippet)
                             .font(egui::TextStyle::Monospace)
                             .desired_rows(3)
                             .desired_width(f32::INFINITY),
                     );
-                }
-            });
-            ui.add_space(4.0);
-        }
-    });
+                });
+            }
+        });
+    ui.add_space(8.0);
 }

@@ -1,8 +1,10 @@
 use anyhow::Result;
+use eframe::egui;
 use futures_util::StreamExt;
 use oab_protocol::api::{
     ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor,
     HealReport, MetadataUpdateRequest, ReplyRequest, SendRequest, ServerStatusResponse,
+    TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
     ChannelConversationListEntry, ChannelConversationSnapshot, ClientSessionMetadata,
@@ -14,8 +16,8 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub enum WsNotice {
-    Connected(bool),
-    RefreshNeeded,
+    Connected { backend: String, connected: bool },
+    RefreshNeeded { backend: String },
 }
 
 #[derive(Debug, Clone)]
@@ -28,7 +30,8 @@ impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
             .build()
             .expect("reqwest client");
         Self { base_url, http }
@@ -42,7 +45,10 @@ impl ApiClient {
         Self::new(base_url)
     }
 
-    async fn decode_error_or<T: serde::de::DeserializeOwned>(&self, res: reqwest::Response) -> Result<T> {
+    async fn decode_error_or<T: serde::de::DeserializeOwned>(
+        &self,
+        res: reqwest::Response,
+    ) -> Result<T> {
         let status = res.status();
         if status.is_success() {
             Ok(res.json::<T>().await?)
@@ -84,7 +90,10 @@ impl ApiClient {
     ) -> Result<ConnectorSetupResponse> {
         let res = self
             .http
-            .post(format!("{}/api/v1/harnesses/{}/setup", self.base_url, harness_id))
+            .post(format!(
+                "{}/api/v1/harnesses/{}/setup",
+                self.base_url, harness_id
+            ))
             .json(req)
             .send()
             .await?;
@@ -99,6 +108,39 @@ impl ApiClient {
             .send()
             .await?;
         self.decode_error_or(res).await
+    }
+
+    /// Fetches Tailscale mesh status; degrades to `Ok(None)` on `404` when
+    /// connected to an older single-node backend without `/api/v1/peers`.
+    pub async fn fetch_peers(&self, refresh: bool) -> Result<Option<TailscaleMeshStatus>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/peers", self.base_url))
+            .query(&[("refresh", if refresh { "true" } else { "false" })])
+            .send()
+            .await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        self.decode_error_or(res).await.map(Some)
+    }
+
+    /// Fetches live sessions discovered across ready Tailscale peers without
+    /// blocking high-frequency local WS snapshots.
+    pub async fn fetch_remote_sessions(&self, identity: &str) -> Result<Vec<DiscoveredSession>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/sessions", self.base_url))
+            .query(&[
+                ("identity", identity),
+                ("includeDropped", "false"),
+                ("includePeers", "true"),
+            ])
+            .send()
+            .await?;
+        let mut all: Vec<DiscoveredSession> = self.decode_error_or(res).await?;
+        all.retain(|s| s.peer_id.is_some());
+        Ok(all)
     }
 
     pub async fn update_session_metadata(
@@ -150,7 +192,7 @@ impl ApiClient {
         all: bool,
         gc: bool,
         identity: &str,
-    ) -> Result<Value> {
+    ) -> Result<HealReport> {
         let res = self
             .http
             .post(format!("{}/api/v1/heal", self.base_url))
@@ -193,6 +235,29 @@ impl ApiClient {
                     if include_suppressed { "true" } else { "false" },
                 ),
                 ("identity", identity),
+            ])
+            .send()
+            .await?;
+        let mut list: Vec<ChannelConversationListEntry> = self.decode_error_or(res).await?;
+        list.retain(|c| c.last_message.identity.as_deref().unwrap_or("global") == identity);
+        Ok(list)
+    }
+
+    /// Queries conversations involving `agent_id` directly so 1:1 binding works
+    /// even when the thread sits beyond the top-50 global conversation page.
+    pub async fn fetch_conversations_for_agent(
+        &self,
+        identity: &str,
+        agent_id: &str,
+    ) -> Result<Vec<ChannelConversationListEntry>> {
+        let res = self
+            .http
+            .get(format!("{}/api/v1/conversations", self.base_url))
+            .query(&[
+                ("identity", identity),
+                ("agentId", agent_id),
+                ("includeSuppressed", "true"),
+                ("limit", "20"),
             ])
             .send()
             .await?;
@@ -257,9 +322,12 @@ impl ApiClient {
         let mut count = 0;
         loop {
             let page = self.fetch_conversations(false, false, identity, 0).await?;
-            if page.is_empty() { return Ok(count); }
+            if page.is_empty() {
+                return Ok(count);
+            }
             for conversation in page {
-                self.suppress_conversation(&conversation.conversation_id, identity).await?;
+                self.suppress_conversation(&conversation.conversation_id, identity)
+                    .await?;
                 count += 1;
             }
         }
@@ -283,7 +351,12 @@ impl ApiClient {
         self.decode_error_or(res).await
     }
 
-    pub async fn resend_message(&self, conv_id: &str, msg_id: &str, identity: &str) -> Result<Value> {
+    pub async fn resend_message(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        identity: &str,
+    ) -> Result<Value> {
         let res = self
             .http
             .post(format!(
@@ -295,20 +368,6 @@ impl ApiClient {
             .await?;
         self.decode_error_or(res).await
     }
-}
-
-pub fn summarize_heal_json(v: &Value) -> String {
-    if let Ok(rep) = serde_json::from_value::<HealReport>(v.clone()) {
-        let mut msg = format!("自愈完成: 尝试 {} 项，成功 {} 项", rep.attempted, rep.healed);
-        if let Some(gc) = v.get("gcReport").and_then(|g| serde_json::from_value::<GcReport>(g.clone()).ok()) {
-            msg.push_str(&format!(
-                " | GC 清理 {} 侧车 / {} 替身",
-                gc.removed_sidecars, gc.removed_agents
-            ));
-        }
-        return msg;
-    }
-    "自愈请求已执行".into()
 }
 
 /// The hub's anonymous WS watchers receive only `hub.changed` notices for the
@@ -325,7 +384,15 @@ pub fn spawn_ws_watcher(
     mut url_rx: tokio::sync::watch::Receiver<String>,
     identity: String,
     notice_tx: mpsc::UnboundedSender<WsNotice>,
+    egui_ctx: Option<egui::Context>,
 ) {
+    let notify = move |notice: WsNotice| {
+        let _ = notice_tx.send(notice);
+        if let Some(ctx) = &egui_ctx {
+            ctx.request_repaint();
+        }
+    };
+
     tokio::spawn(async move {
         loop {
             let base = url_rx.borrow().clone();
@@ -336,31 +403,47 @@ pub fn spawn_ws_watcher(
             .await;
             match connected {
                 Ok((mut ws, _)) => {
-                    let _ = notice_tx.send(WsNotice::Connected(true));
+                    notify(WsNotice::Connected {
+                        backend: base.clone(),
+                        connected: true,
+                    });
+                    let mut url_changed = false;
                     loop {
                         tokio::select! {
                             changed = url_rx.changed() => {
                                 if changed.is_ok() {
+                                    url_changed = true;
                                     break;
                                 }
                             }
                             frame = ws.next() => {
                                 match frame {
                                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {
-                                        let _ = notice_tx.send(WsNotice::RefreshNeeded);
+                                        notify(WsNotice::RefreshNeeded {
+                                            backend: base.clone(),
+                                        });
                                     }
                                     Some(Ok(_)) => {}
                                     _ => {
-                                        let _ = notice_tx.send(WsNotice::Connected(false));
+                                        notify(WsNotice::Connected {
+                                            backend: base.clone(),
+                                            connected: false,
+                                        });
                                         break;
                                     }
                                 }
                             }
                         }
                     }
+                    if url_changed {
+                        continue;
+                    }
                 }
                 Err(_) => {
-                    let _ = notice_tx.send(WsNotice::Connected(false));
+                    notify(WsNotice::Connected {
+                        backend: base.clone(),
+                        connected: false,
+                    });
                 }
             }
             tokio::select! {
@@ -404,7 +487,8 @@ mod tests {
 
     #[tokio::test]
     async fn conversation_calls_carry_the_panel_identity() {
-        let not_found = json!({ "error": "Conversation c1 not found in identity `team-b`" }).to_string();
+        let not_found =
+            json!({ "error": "Conversation c1 not found in identity `team-b`" }).to_string();
         let (base, hub) = scripted_hub(vec![
             ("404 Not Found", not_found),
             ("200 OK", json!({ "ok": true }).to_string()),
@@ -430,16 +514,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_all_reports_a_failed_archive() {
-        let (base, hub) = scripted_hub(vec![
-            ("200 OK", json!([]).to_string()),
-        ])
+    async fn fetch_peers_degrades_gracefully_on_legacy_404() {
+        let (base, hub) = scripted_hub(vec![(
+            "404 Not Found",
+            json!({ "error": "not found" }).to_string(),
+        )])
         .await;
+        let client = ApiClient::new(base);
+        assert!(client.fetch_peers(false).await.unwrap().is_none());
+        let seen = hub.await.unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("/api/v1/peers?refresh=false"));
+    }
+
+    #[tokio::test]
+    async fn clear_all_reports_a_failed_archive() {
+        let (base, hub) = scripted_hub(vec![("200 OK", json!([]).to_string())]).await;
         let client = ApiClient::new(base.clone());
         assert_eq!(client.clear_all_conversations("team-b").await.unwrap(), 0);
         hub.await.unwrap();
 
-        // A list with one entry whose archive call is refused must fail the whole call.
         let list = json!([{
             "conversationId": "c1",
             "lastMessage": {
@@ -452,7 +546,10 @@ mod tests {
         .to_string();
         let (base, hub) = scripted_hub(vec![
             ("200 OK", list),
-            ("500 Internal Server Error", json!({ "error": "disk full" }).to_string()),
+            (
+                "500 Internal Server Error",
+                json!({ "error": "disk full" }).to_string(),
+            ),
         ])
         .await;
         let client = ApiClient::new(base);
@@ -464,7 +561,10 @@ mod tests {
     #[test]
     fn ws_watch_url_names_the_identity() {
         let url = ws_watch_url("http://127.0.0.1:4997/", "team b").unwrap();
-        assert_eq!(url.as_str(), "ws://127.0.0.1:4997/api/v1/ws?identity=team+b");
+        assert_eq!(
+            url.as_str(),
+            "ws://127.0.0.1:4997/api/v1/ws?identity=team+b"
+        );
     }
 
     #[tokio::test]
