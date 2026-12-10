@@ -1,3 +1,4 @@
+use crate::tailscale::{AuthorizedPeer, TailscaleConfig, TailscaleManager};
 use axum::http::StatusCode;
 use oab_connectors::prompt::build_injection_prompt;
 use oab_connectors::selector::resolve_target;
@@ -6,15 +7,16 @@ use oab_connectors::{
     SurrogateRegistrationArgs, SystemSnapshot, SURROGATE_URL,
 };
 use oab_protocol::api::{
-    BridgeState, ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport,
-    HarnessDescriptor, HealOutcome, HealReport, MetadataUpdateRequest, ReplyRequest, SendRequest,
-    ServerStatusResponse, StatusCounts,
+    parse_peer_target, qualify_peer_target, BridgeState, ConnectorSetupRequest,
+    ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor, HealOutcome,
+    HealReport, MetadataUpdateRequest, PeerBridgeState, PeerDeliverRequest, PeerDeliverResponse,
+    PeerMessageStatusResponse, ReplyRequest, SendRequest, ServerStatusResponse, StatusCounts,
 };
 use oab_protocol::compat::{
-    AgentRegistration, ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot,
-    ChannelDeliveryState, ChannelMessage, ChannelMessageKind, ClientSessionMetadata,
-    MessageStatusView, RegistryEntry, RegistryEvent, SessionTransport, DELIVERY_UNKNOWN,
-    PRE_NATIVE_FAILURE,
+    is_resendable_failure, AgentRegistration, ChannelAck, ChannelConversationListEntry,
+    ChannelConversationSnapshot, ChannelDeliveryState, ChannelMessage, ChannelMessageKind,
+    ClientSessionMetadata, MessageStatusView, RegistryEntry, RegistryEvent, SessionTransport,
+    DELIVERY_UNKNOWN, PRE_NATIVE_FAILURE,
 };
 use oab_store::{classify_message_status, now_ms, BridgeStore};
 use oab_sys::proc_tree::{find_connectors_dir, session_runtime_dir, ProcessSnapshot};
@@ -98,11 +100,30 @@ pub struct AppState {
     pub started_at_ms: i64,
     pub backend_base_url: RwLock<String>,
     pub isolated_dirs: Option<PathBuf>,
+    pub tailscale: Arc<TailscaleManager>,
 }
 
 impl AppState {
     pub fn new(store: Arc<BridgeStore>, shutdown_tx: mpsc::UnboundedSender<()>) -> Arc<Self> {
-        Self::with_isolation(store, shutdown_tx, None)
+        Self::with_isolation_and_tailscale(
+            store,
+            shutdown_tx,
+            None,
+            TailscaleManager::new(TailscaleConfig::default()),
+        )
+    }
+
+    pub fn new_with_tailscale(
+        store: Arc<BridgeStore>,
+        shutdown_tx: mpsc::UnboundedSender<()>,
+        ts_cfg: TailscaleConfig,
+    ) -> Arc<Self> {
+        Self::with_isolation_and_tailscale(
+            store,
+            shutdown_tx,
+            None,
+            TailscaleManager::new(ts_cfg),
+        )
     }
 
     pub fn new_isolated(
@@ -110,13 +131,28 @@ impl AppState {
         shutdown_tx: mpsc::UnboundedSender<()>,
         root: PathBuf,
     ) -> Arc<Self> {
-        Self::with_isolation(store, shutdown_tx, Some(root))
+        Self::with_isolation_and_tailscale(
+            store,
+            shutdown_tx,
+            Some(root),
+            TailscaleManager::new(TailscaleConfig::disabled()),
+        )
     }
 
-    fn with_isolation(
+    pub fn new_isolated_with_tailscale(
+        store: Arc<BridgeStore>,
+        shutdown_tx: mpsc::UnboundedSender<()>,
+        root: PathBuf,
+        tailscale: Arc<TailscaleManager>,
+    ) -> Arc<Self> {
+        Self::with_isolation_and_tailscale(store, shutdown_tx, Some(root), tailscale)
+    }
+
+    fn with_isolation_and_tailscale(
         store: Arc<BridgeStore>,
         shutdown_tx: mpsc::UnboundedSender<()>,
         isolated_dirs: Option<PathBuf>,
+        tailscale: Arc<TailscaleManager>,
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(512);
         Arc::new(Self {
@@ -134,6 +170,7 @@ impl AppState {
             started_at_ms: now_ms(),
             backend_base_url: RwLock::new("http://127.0.0.1:4999".to_string()),
             isolated_dirs,
+            tailscale,
         })
     }
 
@@ -505,6 +542,16 @@ impl AppState {
 
     pub async fn offline_target_error(&self, to_agent_id: Option<&str>, identity: &str) -> anyhow::Result<Option<String>> {
         let Some(target_id) = to_agent_id else { return Ok(None) };
+        if let Some((peer, inner)) = parse_peer_target(target_id) {
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer == "local" || self_pid.as_deref() == Some(peer) {
+                return Box::pin(self.offline_target_error(Some(inner), identity)).await;
+            }
+            return match self.tailscale.resolve_ready_peer(peer, false).await {
+                Ok(_) => Ok(None),
+                Err((_, msg)) => Ok(Some(msg)),
+            };
+        }
         {
             let dsh_conns = self.dsh_conns.read().await;
             if dsh_conns
@@ -565,6 +612,18 @@ impl AppState {
         let Some(to_agent_id) = msg.to_agent_id.as_deref() else {
             return (false, Some("Broadcast message has no single target.".into()));
         };
+        if let Some((peer, inner)) = parse_peer_target(to_agent_id) {
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer == "local" || self_pid.as_deref() == Some(peer) {
+                let mut local_copy = msg.clone();
+                local_copy.to_agent_id = Some(inner.to_string());
+                return Box::pin(self.message_target_liveness(&local_copy)).await;
+            }
+            return match self.tailscale.resolve_ready_peer(peer, false).await {
+                Ok(_) => (true, None),
+                Err((_, why)) => (false, Some(why)),
+            };
+        }
         let msg_ident = message_identity(msg);
         if self
             .dsh_conns
@@ -894,6 +953,18 @@ impl AppState {
         (counts.pending_replies, counts.suppressed_conversations) = self.store.inbox_counts(identity)?;
         counts.ws_connections = self.ws_clients.read().await.len();
 
+        let mesh = self.tailscale.cached_snapshot().await;
+        let (tailscale_listen_addr, ready_peers) = if mesh.enabled {
+            let ready = mesh
+                .peers
+                .iter()
+                .filter(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady)
+                .count();
+            (mesh.listen_addr, Some(ready))
+        } else {
+            (None, None)
+        };
+
         Ok(ServerStatusResponse {
             status: "ok".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -903,7 +974,119 @@ impl AppState {
             db_path: self.store.db_path().display().to_string(),
             runtime_dir: self.runtime_dir_path().display().to_string(),
             http_mcp_endpoint: self.http_mcp_endpoint().await,
+            tailscale_listen_addr,
+            ready_peers,
         })
+    }
+
+    /// Fast O(1) in-memory live session count for `/api/v1/peer/hello` (avoids OS process scans).
+    pub async fn online_session_count_fast(&self) -> usize {
+        let now = now_ms();
+        let ws_map = self.agent_ws.read().await;
+        let surr_map = self.surrogates.read().await;
+        let agents = self.agents.read().await;
+        let mut count = agents
+            .iter()
+            .filter(|(aid, entry)| {
+                entry.registration.entry_type.as_deref() == Some("client")
+                    && entry.registration.session_status.as_deref() != Some("unbound")
+                    && entry
+                        .registration
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| !s.id.trim().is_empty())
+                    && (surr_map.contains_key(*aid)
+                        || (entry.healthy
+                            && now - entry.last_heartbeat <= 60_000
+                            && ws_map.contains_key(*aid)))
+            })
+            .count();
+        let dsh = self.dsh_conns.read().await;
+        count += dsh.values().map(|c| c.sessions.len()).sum::<usize>();
+        count
+    }
+
+    pub async fn discover_sessions_federated(
+        &self,
+        identity: &str,
+        include_peers: bool,
+        peer_filter: Option<&str>,
+    ) -> anyhow::Result<Vec<DiscoveredSession>> {
+        let pf = peer_filter.map(str::trim).filter(|s| !s.is_empty());
+        let self_pid = if include_peers || pf.is_some() {
+            self.tailscale.self_peer_id().await
+        } else {
+            None
+        };
+
+        if let Some(filter_id) = pf {
+            if filter_id == "local" || self_pid.as_deref() == Some(filter_id) {
+                return self.discover_sessions(identity).await;
+            }
+        } else if !include_peers {
+            return self.discover_sessions(identity).await;
+        }
+
+        let mut out = if pf.is_none() {
+            self.discover_sessions(identity).await?
+        } else {
+            Vec::new()
+        };
+
+        if !self.tailscale.is_enabled() {
+            return Ok(out);
+        }
+
+        let mesh = self.tailscale.status_or_refresh(false).await;
+        let mut join_set = tokio::task::JoinSet::new();
+        for peer in mesh.peers {
+            if peer.is_self || peer.bridge_state != PeerBridgeState::BridgeReady {
+                continue;
+            }
+            if let Some(filter_id) = pf {
+                if peer.peer_id != filter_id {
+                    continue;
+                }
+            }
+            let Some(ip) = peer
+                .tailscale_ips
+                .iter()
+                .find_map(|s| s.parse::<std::net::IpAddr>().ok())
+            else {
+                continue;
+            };
+            let ts = Arc::clone(&self.tailscale);
+            let ident = identity.to_string();
+            let pid = peer.peer_id.clone();
+            let pdisp = peer.display_name.clone();
+            join_set.spawn(async move {
+                match ts.fetch_peer_sessions(ip, &ident).await {
+                    Ok(remote_list) => remote_list
+                        .into_iter()
+                        .map(|mut s| {
+                            if let Some(aid) = s.agent_id.take() {
+                                s.agent_id = Some(qualify_peer_target(&pid, &aid));
+                            }
+                            s.peer_id = Some(pid.clone());
+                            s.peer_display_name = Some(pdisp.clone());
+                            s.healable = false;
+                            s.sidecar_path = None;
+                            s.endpoint_hint = None;
+                            s
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(e) => {
+                        tracing::debug!("fetch_peer_sessions({pid}) degraded: {e}");
+                        Vec::new()
+                    }
+                }
+            });
+        }
+
+        while let Some(Ok(mut batch)) = join_set.join_next().await {
+            out.append(&mut batch);
+        }
+        Ok(out)
     }
 
     pub async fn list_harnesses(&self, _identity: &str) -> Vec<HarnessDescriptor> {
@@ -1118,7 +1301,8 @@ impl AppState {
     }
 
     pub async fn send_v2(self: &Arc<Self>, req: SendRequest) -> Result<Value, (StatusCode, String)> {
-        let identity = req.identity.as_deref().unwrap_or("global");
+        let identity_owned = req.identity.as_deref().unwrap_or("global").to_string();
+        let identity = identity_owned.as_str();
         if req.message.trim().is_empty() {
             return Err((StatusCode::BAD_REQUEST, "`message` must not be empty.".into()));
         }
@@ -1179,6 +1363,29 @@ impl AppState {
                 "sentCount": deliveries.len(),
                 "deliveries": deliveries
             }));
+        }
+
+        let remote_pair = req
+            .target
+            .as_deref()
+            .and_then(parse_peer_target)
+            .map(|(p, i)| (p.to_string(), i.to_string()));
+        if let Some((peer_slug, inner_target)) = remote_pair {
+            if req.session_id.is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Pass either `target` or `sessionId`, not both.".into(),
+                ));
+            }
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer_slug == "local" || self_pid.as_deref() == Some(peer_slug.as_str()) {
+                let mut local_req = req;
+                local_req.target = Some(inner_target);
+                return Box::pin(self.send_v2(local_req)).await;
+            }
+            return self
+                .send_to_remote_peer(&peer_slug, &inner_target, req, identity, expects_response)
+                .await;
         }
 
         let (to_agent_id, target_native_sid) = self
@@ -1609,7 +1816,29 @@ impl AppState {
                 ));
             }
         }
-        let target_id = orig_sender_id;
+        let mut target_id = orig_sender_id;
+
+        if let Some((peer_slug, remote_inner)) = parse_peer_target(&target_id) {
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
+                return self
+                    .reply_to_remote_peer(
+                        peer_slug,
+                        remote_inner,
+                        &target_id,
+                        &orig_id,
+                        &final_conv,
+                        original_attempt,
+                        &sender_id,
+                        req.from_agent_id.is_some(),
+                        req.from_agent_name,
+                        req.message,
+                        identity,
+                    )
+                    .await;
+            }
+            target_id = remote_inner.to_string();
+        }
 
         if let Some(err) = self.offline_target_error(Some(&target_id), identity).await.map_err(internal_error)? {
             return Err((StatusCode::CONFLICT, err));
@@ -1974,8 +2203,25 @@ impl AppState {
             return Err((StatusCode::CONFLICT, json!({"error": status.resend_block_reason, "status": status})));
         }
         let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}));
-        let msg = self.store.bump_message_attempt(id, status.attempt_count).map_err(internal)?
+        let mut msg = self.store.bump_message_attempt(id, status.attempt_count).map_err(internal)?
             .ok_or_else(|| (StatusCode::CONFLICT, json!({"error": "Message changed since classification"})))?;
+
+        if let Some((peer_slug, inner_target)) = msg
+            .to_agent_id
+            .clone()
+            .as_deref()
+            .and_then(parse_peer_target)
+        {
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
+                self.resend_to_remote_peer(peer_slug, inner_target, &msg)
+                    .await
+                    .map_err(|(code, m)| (code, json!({"error": m})))?;
+                return Ok(msg);
+            }
+            msg.to_agent_id = Some(inner_target.to_string());
+        }
+
         self.dispatch_message_to_targets(&msg).await.map_err(internal)?;
         Ok(msg)
     }
@@ -1986,22 +2232,894 @@ impl AppState {
         msg_id: &str,
         scope: Option<&str>,
     ) -> Result<Option<MessageStatusView>, (StatusCode, String)> {
-        let snap = self
+        let mut snap = match self
             .conversation_in(conv_id, scope, true)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let Some(snap) = snap else {
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        let Some(mut msg) = snap.messages.iter().find(|m| m.message_id == msg_id).cloned() else {
+            return Ok(None);
+        };
+
+        if let Some((peer_slug, _inner)) = msg.to_agent_id.as_deref().and_then(parse_peer_target) {
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
+                let prelim = classify_message_status(&snap, &msg, Some(true), None);
+                if prelim.state != "delivered" {
+                    let ident = message_identity(&msg).to_string();
+                    if let Some(remote) = self
+                        .tailscale
+                        .fetch_peer_message_status(peer_slug, conv_id, msg_id, &ident)
+                        .await
+                    {
+                        let mut floor_ts = snap
+                            .acknowledgements
+                            .iter()
+                            .filter(|a| a.message_id == msg_id)
+                            .map(|a| a.timestamp)
+                            .max()
+                            .unwrap_or(0);
+                        for mut ack in remote.acks.into_iter().take(32) {
+                            if ack.conversation_id != conv_id
+                                || ack.message_id != msg_id
+                                || ack.state == ChannelDeliveryState::Answered
+                            {
+                                continue;
+                            }
+                            match parse_peer_target(&ack.actor_id) {
+                                Some((p, _)) if p == peer_slug => {}
+                                Some(_) => continue,
+                                None => {
+                                    ack.actor_id = qualify_peer_target(peer_slug, &ack.actor_id);
+                                }
+                            }
+                            floor_ts = ack.timestamp.max(floor_ts + 1);
+                            ack.timestamp = floor_ts;
+                            let _ = self.record_and_broadcast_ack(ack);
+                        }
+                        if let Ok(Some(refreshed)) = self.conversation_in(conv_id, scope, true) {
+                            if let Some(m) = refreshed.messages.iter().find(|m| m.message_id == msg_id).cloned() {
+                                snap = refreshed;
+                                msg = m;
+                            }
+                        }
+                        return Ok(Some(classify_message_status(
+                            &snap,
+                            &msg,
+                            Some(remote.target_live),
+                            remote.target_reason.as_deref(),
+                        )));
+                    }
+                }
+            }
+        }
+
+        let (live, reason) = self.message_target_liveness(&msg).await;
+        Ok(Some(classify_message_status(
+            &snap,
+            &msg,
+            Some(live),
+            reason.as_deref(),
+        )))
+    }
+
+    pub async fn peer_scoped_message_status(
+        &self,
+        caller_peer_id: &str,
+        conv_id: &str,
+        msg_id: &str,
+        identity: &str,
+    ) -> Result<Option<PeerMessageStatusResponse>, (StatusCode, String)> {
+        let Some(snap) = self
+            .conversation_in(conv_id, Some(identity), true)
+            .map_err(internal_error)?
+        else {
             return Ok(None);
         };
         let Some(msg) = snap.messages.iter().find(|m| m.message_id == msg_id) else {
             return Ok(None);
         };
+        let prefix = format!("{caller_peer_id}::");
+        let is_participant = msg.from_agent_id.starts_with(&prefix)
+            || msg
+                .to_agent_id
+                .as_deref()
+                .is_some_and(|t| t.starts_with(&prefix));
+        if !is_participant {
+            return Ok(None);
+        }
         let (live, reason) = self.message_target_liveness(msg).await;
-        Ok(Some(classify_message_status(
-            &snap,
-            msg,
-            Some(live),
-            reason.as_deref(),
-        )))
+        let classified = classify_message_status(&snap, msg, Some(live), reason.as_deref());
+        let acks: Vec<ChannelAck> = snap
+            .acknowledgements
+            .into_iter()
+            .filter(|a| a.message_id == msg_id)
+            .collect();
+        Ok(Some(PeerMessageStatusResponse {
+            message_id: msg.message_id.clone(),
+            conversation_id: conv_id.to_string(),
+            state: classified.state,
+            attempt_count: classified.attempt_count,
+            target_live: live,
+            target_reason: reason,
+            acks,
+        }))
+    }
+
+    async fn send_to_remote_peer(
+        self: &Arc<Self>,
+        remote_peer_id: &str,
+        inner_target: &str,
+        req: SendRequest,
+        identity: &str,
+        expects_response: bool,
+    ) -> Result<Value, (StatusCode, String)> {
+        let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tailscale mesh is not active on this server.".into(),
+            )
+        })?;
+
+        let raw_from = req.from_agent_id.unwrap_or_else(|| "oab-panel".into());
+        let local_from = match parse_peer_target(&raw_from) {
+            Some((p, inner)) if p == "local" || p == self_pid => inner.to_string(),
+            _ => raw_from,
+        };
+        if local_from.contains("::") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "`fromAgentId` must be a local identifier without foreign `::` peer prefix.".into(),
+            ));
+        }
+        let qualified_from = qualify_peer_target(&self_pid, &local_from);
+        let provisional_to = qualify_peer_target(remote_peer_id, inner_target);
+        let conv_id = req
+            .conversation_id
+            .unwrap_or_else(|| deterministic_conv_id(&qualified_from, &provisional_to));
+        let msg_id = Uuid::new_v4().to_string();
+        let from_name = req.from_agent_name.or_else(|| Some("oab".into()));
+
+        let deliver_req = PeerDeliverRequest {
+            message_id: msg_id.clone(),
+            conversation_id: conv_id.clone(),
+            identity: identity.to_string(),
+            origin_peer_id: self_pid,
+            from_agent_id: qualified_from,
+            from_agent_name: from_name.clone(),
+            target: Some(inner_target.to_string()),
+            session_id: None,
+            content: req.message.clone(),
+            mode: req.mode,
+            expects_response,
+            auto_heal: false,
+            is_reply: false,
+            reply_to: None,
+            attempt_count: 1,
+        };
+
+        match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
+            Ok(Err(peer_err)) => Err(peer_err),
+            Err(net_err) if net_err.is_connect() => Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to connect to Tailscale peer `{remote_peer_id}`: {net_err}; the message was not stored."),
+            )),
+            Err(net_err) => {
+                // Request was sent across TCP, response lost mid-flight: record DELIVERY_UNKNOWN
+                let msg = ChannelMessage {
+                    conversation_id: conv_id.clone(),
+                    message_id: msg_id.clone(),
+                    reply_to: None,
+                    from_agent_id: local_from,
+                    from_agent_name: from_name,
+                    to_agent_id: Some(provisional_to.clone()),
+                    task_id: None,
+                    kind: ChannelMessageKind::Chat,
+                    content: req.message,
+                    meta: delivery_meta(None, req.mode),
+                    created_at: now_ms(),
+                    expires_at: expects_response.then(|| now_ms() + 300_000),
+                    attempt_count: Some(1),
+                    requires_ack: Some(true),
+                    expects_response: Some(expects_response),
+                    identity: Some(identity.to_string()),
+                };
+                let _ = self.store.create_message(msg).map_err(store_write_error)?;
+                let _ = self.record_and_broadcast_ack(ChannelAck {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    state: ChannelDeliveryState::Failed,
+                    actor_id: provisional_to,
+                    actor_type: "peer".into(),
+                    timestamp: now_ms(),
+                    detail: Some(format!("{DELIVERY_UNKNOWN} remote peer response lost: {net_err}")),
+                    attempt_count: Some(1),
+                });
+                Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("Remote peer `{remote_peer_id}` timed out after transmit: {net_err}"),
+                ))
+            }
+            Ok(Ok(peer_resp)) => {
+                let final_to = peer_resp
+                    .resolved_agent_id
+                    .as_deref()
+                    .map(|a| qualify_peer_target(remote_peer_id, a))
+                    .unwrap_or(provisional_to);
+                let msg = ChannelMessage {
+                    conversation_id: conv_id.clone(),
+                    message_id: msg_id.clone(),
+                    reply_to: None,
+                    from_agent_id: local_from,
+                    from_agent_name: from_name,
+                    to_agent_id: Some(final_to.clone()),
+                    task_id: None,
+                    kind: ChannelMessageKind::Chat,
+                    content: req.message,
+                    meta: delivery_meta(peer_resp.target_session_id, req.mode),
+                    created_at: now_ms(),
+                    expires_at: expects_response.then(|| now_ms() + 300_000),
+                    attempt_count: Some(1),
+                    requires_ack: Some(true),
+                    expects_response: Some(expects_response),
+                    identity: Some(identity.to_string()),
+                };
+                let (saved, _) = self.store.create_message(msg).map_err(store_write_error)?;
+                self.record_and_broadcast_ack(ChannelAck {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    state: peer_resp.delivery_state,
+                    actor_id: final_to.clone(),
+                    actor_type: "peer".into(),
+                    timestamp: now_ms(),
+                    detail: peer_resp.detail,
+                    attempt_count: Some(1),
+                })
+                .map_err(internal_error)?;
+                Ok(json!({
+                    "ok": true,
+                    "peerId": remote_peer_id,
+                    "targetAgentId": final_to,
+                    "message": saved
+                }))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reply_to_remote_peer(
+        self: &Arc<Self>,
+        remote_peer_id: &str,
+        remote_inner: &str,
+        qualified_target: &str,
+        orig_id: &str,
+        final_conv: &str,
+        original_attempt: Option<u32>,
+        sender_id: &str,
+        explicit_sender: bool,
+        from_agent_name: Option<String>,
+        content: String,
+        identity: &str,
+    ) -> Result<Value, (StatusCode, String)> {
+        let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tailscale mesh is not active on this server.".into(),
+            )
+        })?;
+
+        let effective_local_sender = if explicit_sender {
+            sender_id.to_string()
+        } else {
+            self.store
+                .get_message(orig_id)
+                .map_err(internal_error)?
+                .and_then(|m| m.to_agent_id)
+                .unwrap_or_else(|| sender_id.to_string())
+        };
+        let qualified_from = qualify_peer_target(&self_pid, &effective_local_sender);
+        let reply_msg_id = Uuid::new_v4().to_string();
+        let from_name = from_agent_name.or_else(|| Some("oab".into()));
+
+        let deliver_req = PeerDeliverRequest {
+            message_id: reply_msg_id.clone(),
+            conversation_id: final_conv.to_string(),
+            identity: identity.to_string(),
+            origin_peer_id: self_pid,
+            from_agent_id: qualified_from,
+            from_agent_name: from_name.clone(),
+            target: Some(remote_inner.to_string()),
+            session_id: None,
+            content: content.clone(),
+            mode: None,
+            expects_response: false,
+            auto_heal: false,
+            is_reply: true,
+            reply_to: Some(orig_id.to_string()),
+            attempt_count: 1,
+        };
+
+        // Deliver to origin peer BEFORE marking local pending question Answered.
+        // Any `201 Created` (`Ok(Ok(r))`) means the origin peer already committed `create_reply`
+        // (`Answered`), so we commit locally as well to prevent split-brain duplicate replies.
+        let peer_resp = match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(peer_err)) => return Err(peer_err),
+            Err(net_err) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Failed to reach origin peer `{remote_peer_id}` ({net_err}); local pending state preserved for retry."
+                    ),
+                ));
+            }
+        };
+
+        let msg = ChannelMessage {
+            conversation_id: final_conv.to_string(),
+            message_id: reply_msg_id.clone(),
+            reply_to: Some(orig_id.to_string()),
+            from_agent_id: effective_local_sender.clone(),
+            from_agent_name: from_name,
+            to_agent_id: Some(qualified_target.to_string()),
+            task_id: None,
+            kind: ChannelMessageKind::Chat,
+            content,
+            meta: None,
+            created_at: now_ms(),
+            expires_at: None,
+            attempt_count: Some(1),
+            requires_ack: Some(true),
+            expects_response: Some(false),
+            identity: Some(identity.to_string()),
+        };
+        let answered_ack = ChannelAck {
+            conversation_id: final_conv.to_string(),
+            message_id: orig_id.to_string(),
+            state: ChannelDeliveryState::Answered,
+            actor_id: effective_local_sender,
+            actor_type: "client".into(),
+            timestamp: now_ms(),
+            detail: Some("replied across Tailscale".into()),
+            attempt_count: original_attempt,
+        };
+        let (saved, saved_ack, ack_created) = self
+            .store
+            .create_reply(msg, answered_ack)
+            .map_err(store_write_error)?;
+        if ack_created {
+            self.publish_ack(&saved_ack).map_err(internal_error)?;
+        }
+        self.record_and_broadcast_ack(ChannelAck {
+            conversation_id: final_conv.to_string(),
+            message_id: reply_msg_id,
+            state: peer_resp.delivery_state,
+            actor_id: qualified_target.to_string(),
+            actor_type: "peer".into(),
+            timestamp: now_ms(),
+            detail: peer_resp.detail,
+            attempt_count: Some(1),
+        })
+        .map_err(internal_error)?;
+
+        Ok(json!({
+            "ok": true,
+            "peerId": remote_peer_id,
+            "targetAgentId": qualified_target,
+            "message": saved
+        }))
+    }
+
+    async fn resend_to_remote_peer(
+        self: &Arc<Self>,
+        remote_peer_id: &str,
+        inner_target: &str,
+        msg: &ChannelMessage,
+    ) -> Result<(), (StatusCode, String)> {
+        let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tailscale mesh is not active on this server.".into(),
+            )
+        })?;
+        let attempt = msg.attempt_count.unwrap_or(2);
+        let qualified_to = qualify_peer_target(remote_peer_id, inner_target);
+        let deliver_req = PeerDeliverRequest {
+            message_id: msg.message_id.clone(),
+            conversation_id: msg.conversation_id.clone(),
+            identity: message_identity(msg).to_string(),
+            origin_peer_id: self_pid.clone(),
+            from_agent_id: qualify_peer_target(&self_pid, &msg.from_agent_id),
+            from_agent_name: msg.from_agent_name.clone(),
+            target: Some(inner_target.to_string()),
+            session_id: None,
+            content: msg.content.clone(),
+            mode: None,
+            expects_response: msg.expects_response.unwrap_or(true),
+            auto_heal: false,
+            is_reply: msg.reply_to.is_some(),
+            reply_to: msg.reply_to.clone(),
+            attempt_count: attempt,
+        };
+
+        let ack = match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
+            Ok(Ok(resp)) => ChannelAck {
+                conversation_id: msg.conversation_id.clone(),
+                message_id: msg.message_id.clone(),
+                state: resp.delivery_state,
+                actor_id: qualified_to,
+                actor_type: "peer".into(),
+                timestamp: now_ms(),
+                detail: resp.detail,
+                attempt_count: Some(attempt),
+            },
+            Ok(Err((_, why))) => ChannelAck {
+                conversation_id: msg.conversation_id.clone(),
+                message_id: msg.message_id.clone(),
+                state: ChannelDeliveryState::Failed,
+                actor_id: qualified_to,
+                actor_type: "peer".into(),
+                timestamp: now_ms(),
+                detail: Some(format!("{PRE_NATIVE_FAILURE} {why}")),
+                attempt_count: Some(attempt),
+            },
+            Err(net_err) => {
+                let prefix = if net_err.is_connect() {
+                    PRE_NATIVE_FAILURE
+                } else {
+                    DELIVERY_UNKNOWN
+                };
+                ChannelAck {
+                    conversation_id: msg.conversation_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    state: ChannelDeliveryState::Failed,
+                    actor_id: qualified_to,
+                    actor_type: "peer".into(),
+                    timestamp: now_ms(),
+                    detail: Some(format!("{prefix} {net_err}")),
+                    attempt_count: Some(attempt),
+                }
+            }
+        };
+        self.record_and_broadcast_ack(ack).map_err(internal_error)?;
+        Ok(())
+    }
+
+    pub async fn receive_peer_delivery(
+        self: &Arc<Self>,
+        authed: &AuthorizedPeer,
+        req: PeerDeliverRequest,
+    ) -> Result<PeerDeliverResponse, (StatusCode, String)> {
+        if req.content.trim().is_empty()
+            || req.message_id.trim().is_empty()
+            || req.conversation_id.trim().is_empty()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "`messageId`, `conversationId`, and non-empty `content` are required.".into(),
+            ));
+        }
+        if req.origin_peer_id != authed.peer_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "originPeerId `{}` does not match authenticated Tailscale peer `{}`.",
+                    req.origin_peer_id, authed.peer_id
+                ),
+            ));
+        }
+        let bare_sender = match parse_peer_target(&req.from_agent_id) {
+            Some((p, inner)) if p == authed.peer_id => inner,
+            Some((other, _)) => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "fromAgentId peer prefix `{other}` does not match authenticated peer `{}`.",
+                        authed.peer_id
+                    ),
+                ))
+            }
+            None => req.from_agent_id.trim(),
+        };
+        if bare_sender.is_empty() || bare_sender.contains("::") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "`fromAgentId` must be a valid single-hop sender identifier.".into(),
+            ));
+        }
+        let qualified_from = qualify_peer_target(&authed.peer_id, bare_sender);
+
+        // Single-hop enforcement: target on the receiving node MUST be a bare local identifier
+        if req.target.as_deref().is_some_and(|t| t.contains("::")) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Multi-hop peer relay targets are forbidden.".into(),
+            ));
+        }
+
+        let identity = if req.identity.trim().is_empty() {
+            "global"
+        } else {
+            req.identity.trim()
+        };
+
+        // Idempotency & resend handling if `message_id` already exists locally
+        if let Some(existing) = self
+            .store
+            .get_message(&req.message_id)
+            .map_err(internal_error)?
+        {
+            if existing.conversation_id != req.conversation_id
+                || message_identity(&existing) != identity
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "messageId is already bound to a different conversation or identity.".into(),
+                ));
+            }
+            if existing.from_agent_id != qualified_from {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "messageId belongs to a different sender.".into(),
+                ));
+            }
+            let cur_attempt = existing.attempt_count.unwrap_or(1);
+            let snap = self
+                .conversation_in(&req.conversation_id, Some(identity), true)
+                .map_err(internal_error)?;
+            let cur_acks: Vec<ChannelAck> = snap
+                .map(|s| {
+                    s.acknowledgements
+                        .into_iter()
+                        .filter(|a| {
+                            a.message_id == req.message_id
+                                && a.attempt_count.unwrap_or(1) == cur_attempt
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let last_failed_resendable = cur_acks.last().is_some_and(|a| {
+                a.state == ChannelDeliveryState::Failed && is_resendable_failure(a.detail.as_deref())
+            });
+            if !last_failed_resendable || req.attempt_count <= cur_attempt {
+                let state = cur_acks
+                    .last()
+                    .map(|a| a.state.clone())
+                    .unwrap_or(ChannelDeliveryState::DisplayedToClient);
+                let target_sid = existing
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("targetSessionId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok(PeerDeliverResponse {
+                    accepted: state != ChannelDeliveryState::Failed,
+                    delivery_state: state,
+                    detail: Some("idempotent replay".into()),
+                    resolved_agent_id: existing.to_agent_id,
+                    target_session_id: target_sid,
+                });
+            }
+
+            let (live, reason) = self.message_target_liveness(&existing).await;
+            if !live {
+                return Err((
+                    StatusCode::CONFLICT,
+                    reason.unwrap_or_else(|| "Target session is offline.".into()),
+                ));
+            }
+            // Advance attempt_count across any skipped intermediate network attempts
+            let mut bumped = existing;
+            let mut c = cur_attempt;
+            while c < req.attempt_count {
+                bumped = self
+                    .store
+                    .bump_message_attempt(&req.message_id, c)
+                    .map_err(internal_error)?
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            "Concurrent attempt update on target message.".into(),
+                        )
+                    })?;
+                c = bumped.attempt_count.unwrap_or(c + 1);
+            }
+            let mut ev_rx = self.event_tx.subscribe();
+            let (st, det) = self
+                .dispatch_peer_inbound_and_await_ack(&bumped, &mut ev_rx)
+                .await?;
+            return Ok(PeerDeliverResponse {
+                accepted: st != ChannelDeliveryState::Failed,
+                delivery_state: st,
+                detail: det,
+                resolved_agent_id: bumped.to_agent_id,
+                target_session_id: None,
+            });
+        }
+
+        let mut ev_rx = self.event_tx.subscribe();
+        if !req.is_reply {
+            let (resolved_to, target_sid) = self
+                .resolve_send_target(
+                    req.target.as_deref(),
+                    req.session_id.as_deref(),
+                    false,
+                    identity,
+                )
+                .await?;
+            let msg = ChannelMessage {
+                conversation_id: req.conversation_id,
+                message_id: req.message_id,
+                reply_to: None,
+                from_agent_id: qualified_from,
+                from_agent_name: req
+                    .from_agent_name
+                    .or_else(|| Some(authed.display_name.clone())),
+                to_agent_id: Some(resolved_to.clone()),
+                task_id: None,
+                kind: ChannelMessageKind::Chat,
+                content: req.content,
+                meta: delivery_meta(target_sid.clone(), req.mode),
+                created_at: now_ms(),
+                expires_at: req.expects_response.then(|| now_ms() + 300_000),
+                attempt_count: Some(req.attempt_count.max(1)),
+                requires_ack: Some(true),
+                expects_response: Some(req.expects_response),
+                identity: Some(identity.to_string()),
+            };
+            let (saved, _) = self.store.create_message(msg).map_err(store_write_error)?;
+            let (st, det) = self
+                .dispatch_peer_inbound_and_await_ack(&saved, &mut ev_rx)
+                .await?;
+            Ok(PeerDeliverResponse {
+                accepted: st != ChannelDeliveryState::Failed,
+                delivery_state: st,
+                detail: det,
+                resolved_agent_id: Some(resolved_to),
+                target_session_id: target_sid,
+            })
+        } else {
+            let orig_id = req.reply_to.clone().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "`replyTo` is required when `isReply` is true.".into(),
+                )
+            })?;
+            let orig = self
+                .store
+                .get_message(&orig_id)
+                .map_err(internal_error)?
+                .filter(|m| m.conversation_id == req.conversation_id && message_identity(m) == identity)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("Original message `{orig_id}` not found in conversation `{}`.", req.conversation_id),
+                    )
+                })?;
+            let expected_prefix = format!("{}::", authed.peer_id);
+            if !orig
+                .to_agent_id
+                .as_deref()
+                .is_some_and(|to| to.starts_with(&expected_prefix))
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Peer `{}` is not the recipient of message `{orig_id}`.",
+                        authed.peer_id
+                    ),
+                ));
+            }
+
+            if orig.expects_response == Some(false) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Message `{orig_id}` expects no response."),
+                ));
+            }
+            let self_pid = self.tailscale.self_peer_id().await;
+            let orig_local_sender = match parse_peer_target(&orig.from_agent_id) {
+                Some((p, inner)) if p == "local" || self_pid.as_deref() == Some(p) => {
+                    inner.to_string()
+                }
+                _ => orig.from_agent_id.clone(),
+            };
+            if let Some(explicit_t) = req.target.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                if explicit_t != orig_local_sender && explicit_t != orig.from_agent_id {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Reply target `{explicit_t}` does not match original sender `{orig_local_sender}`."
+                        ),
+                    ));
+                }
+            }
+            let local_recipient = orig_local_sender;
+            if let Some(err) = self
+                .offline_target_error(Some(&local_recipient), identity)
+                .await
+                .map_err(internal_error)?
+            {
+                return Err((StatusCode::CONFLICT, err));
+            }
+
+            let reply_msg = ChannelMessage {
+                conversation_id: req.conversation_id.clone(),
+                message_id: req.message_id.clone(),
+                reply_to: Some(orig_id.clone()),
+                from_agent_id: qualified_from.clone(),
+                from_agent_name: req
+                    .from_agent_name
+                    .or_else(|| Some(authed.display_name.clone())),
+                to_agent_id: Some(local_recipient.clone()),
+                task_id: None,
+                kind: ChannelMessageKind::Chat,
+                content: req.content,
+                meta: None,
+                created_at: now_ms(),
+                expires_at: None,
+                attempt_count: Some(req.attempt_count.max(1)),
+                requires_ack: Some(true),
+                expects_response: Some(false),
+                identity: Some(identity.to_string()),
+            };
+            let answered_ack = ChannelAck {
+                conversation_id: req.conversation_id,
+                message_id: orig_id,
+                state: ChannelDeliveryState::Answered,
+                actor_id: qualified_from,
+                actor_type: "peer".into(),
+                timestamp: now_ms(),
+                detail: Some("replied from remote Tailscale peer".into()),
+                attempt_count: orig.attempt_count,
+            };
+            let (saved, saved_ack, ack_created) = self
+                .store
+                .create_reply(reply_msg, answered_ack)
+                .map_err(store_write_error)?;
+            if ack_created {
+                self.publish_ack(&saved_ack).map_err(internal_error)?;
+            }
+
+            let is_registered_session = self.agents.read().await.contains_key(&local_recipient)
+                || self.surrogates.read().await.contains_key(&local_recipient)
+                || self
+                    .dsh_conns
+                    .read()
+                    .await
+                    .values()
+                    .any(|c| c.identity == identity && c.sessions.contains(&local_recipient));
+
+            let (st, det) = if is_registered_session {
+                self.dispatch_peer_inbound_and_await_ack(&saved, &mut ev_rx)
+                    .await?
+            } else {
+                // Non-session caller (`oab-panel`, `oab-http-mcp`, CLI): stored & published to WS watchers
+                let ack = ChannelAck {
+                    conversation_id: saved.conversation_id.clone(),
+                    message_id: saved.message_id.clone(),
+                    state: ChannelDeliveryState::DisplayedToClient,
+                    actor_id: local_recipient.clone(),
+                    actor_type: "inbox".into(),
+                    timestamp: now_ms(),
+                    detail: Some("Stored in local panel/CLI inbox".into()),
+                    attempt_count: saved.attempt_count,
+                };
+                self.record_and_broadcast_ack(ack).map_err(internal_error)?;
+                (
+                    ChannelDeliveryState::DisplayedToClient,
+                    Some("Stored in local panel/CLI inbox".into()),
+                )
+            };
+
+            Ok(PeerDeliverResponse {
+                accepted: st != ChannelDeliveryState::Failed,
+                delivery_state: st,
+                detail: det,
+                resolved_agent_id: Some(local_recipient),
+                target_session_id: None,
+            })
+        }
+    }
+
+    async fn dispatch_peer_inbound_and_await_ack(
+        self: &Arc<Self>,
+        msg: &ChannelMessage,
+        ev_rx: &mut broadcast::Receiver<HubEvent>,
+    ) -> Result<(ChannelDeliveryState, Option<String>), (StatusCode, String)> {
+        let Some(to_id) = msg.to_agent_id.as_deref() else {
+            return Err((StatusCode::BAD_REQUEST, "Missing local target id".into()));
+        };
+
+        // 1. Inline surrogate delivery (deterministic synchronous receipt)
+        let surr = self.surrogates.read().await.get(to_id).cloned();
+        if let Some(surr) = surr {
+            let is_claude_pipe = matches!(surr.endpoint, DeliveryEndpoint::ClaudePipe { .. });
+            if self
+                .prepare_surrogate_delivery(&surr, msg, to_id)
+                .map_err(internal_error)?
+            {
+                self.finish_surrogate_delivery(&surr, msg, to_id)
+                    .await
+                    .map_err(internal_error)?;
+                if is_claude_pipe
+                    && self.latest_ack_for_attempt(msg).0 == ChannelDeliveryState::DeliveredToBridge
+                {
+                    // Confirm bridge pipe write as DisplayedToClient so origin peer doesn't expire due timer
+                    let _ = self.record_and_broadcast_ack(ChannelAck {
+                        conversation_id: msg.conversation_id.clone(),
+                        message_id: msg.message_id.clone(),
+                        state: ChannelDeliveryState::DisplayedToClient,
+                        actor_id: to_id.to_string(),
+                        actor_type: "bridge".into(),
+                        timestamp: now_ms(),
+                        detail: Some("Delivered to Claude inbox pipe".into()),
+                        attempt_count: msg.attempt_count,
+                    });
+                }
+            }
+            return Ok(self.latest_ack_for_attempt(msg));
+        }
+
+        // 2. WS / DSH delivery + bounded wait (up to 3s) for terminal ACK from child adapter
+        self.dispatch_message_to_targets(msg)
+            .await
+            .map_err(internal_error)?;
+
+        let target_attempt = msg.attempt_count.unwrap_or(1);
+        let wait_res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match ev_rx.recv().await {
+                    Ok(ev) if ev.event.event_type == "channel.ack" => {
+                        if let Ok(ack) = serde_json::from_value::<ChannelAck>(ev.event.data.clone()) {
+                            if ack.message_id == msg.message_id
+                                && ack.attempt_count.unwrap_or(1) == target_attempt
+                                && matches!(
+                                    ack.state,
+                                    ChannelDeliveryState::DisplayedToClient
+                                        | ChannelDeliveryState::Failed
+                                        | ChannelDeliveryState::Answered
+                                )
+                            {
+                                return Some((ack.state, ack.detail));
+                            }
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            None
+        })
+        .await;
+
+        if let Ok(Some(found)) = wait_res {
+            return Ok(found);
+        }
+        Ok(self.latest_ack_for_attempt(msg))
+    }
+
+    fn latest_ack_for_attempt(&self, msg: &ChannelMessage) -> (ChannelDeliveryState, Option<String>) {
+        let ident = message_identity(msg);
+        let attempt = msg.attempt_count.unwrap_or(1);
+        if let Ok(Some(snap)) = self.conversation_in(&msg.conversation_id, Some(ident), true) {
+            if let Some(last) = snap
+                .acknowledgements
+                .into_iter()
+                .rev()
+                .find(|a| a.message_id == msg.message_id && a.attempt_count.unwrap_or(1) == attempt)
+            {
+                return (last.state, last.detail);
+            }
+        }
+        (
+            ChannelDeliveryState::DeliveredToBridge,
+            Some("Dispatched to local session WS".into()),
+        )
     }
 }
 

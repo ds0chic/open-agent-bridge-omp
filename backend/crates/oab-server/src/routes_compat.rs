@@ -225,6 +225,20 @@ async fn handle_create_message(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateMsgReq>,
 ) -> Response {
+    if req
+        .to_agent_id
+        .as_deref()
+        .and_then(oab_protocol::api::parse_peer_target)
+        .is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Cross-device `<peerId>::<target>` addresses require `POST /api/v1/send` or MCP `send`."
+            })),
+        )
+            .into_response();
+    }
     match state.offline_target_error(req.to_agent_id.as_deref(), req.identity.as_deref().unwrap_or("global")).await {
         Ok(Some(err)) => return (StatusCode::CONFLICT, Json(json!({ "error": err }))).into_response(),
         Ok(None) => {}

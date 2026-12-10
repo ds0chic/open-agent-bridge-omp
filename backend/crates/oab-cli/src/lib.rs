@@ -6,7 +6,10 @@ pub mod setup;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oab_connectors::selector::format_candidate;
-use oab_protocol::api::{DiscoveredSession, GcReport, HealReport, ServerStatusResponse};
+use oab_protocol::api::{
+    DiscoveredSession, GcReport, HealReport, PeerBridgeState, ServerStatusResponse,
+    TailscaleMeshStatus,
+};
 use oab_protocol::compat::RegistryEntry;
 use serde_json::{json, Value};
 use setup::sibling_bin;
@@ -54,7 +57,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Discover live AND dropped-but-recoverable local sessions with PID chains
+    /// Discover Tailscale peer devices and their Open Agent Bridge V2 readiness
+    Peers {
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = oab_protocol::default_backend_url())]
+        backend_url: String,
+    },
+    /// Discover live AND dropped-but-recoverable local (and optional Tailscale peer) sessions
     Discover {
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
@@ -64,6 +76,10 @@ enum Commands {
         query: Option<String>,
         #[arg(long)]
         harness: Option<String>,
+        #[arg(long)]
+        peers: bool,
+        #[arg(long)]
+        peer: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -291,15 +307,25 @@ async fn ensure_backend(client: &reqwest::Client, base: &str, auto_start: bool, 
              else { host.parse().map_err(|_| anyhow::anyhow!("Backend {base} is unreachable"))? };
     anyhow::ensure!(auto_start && ip.is_loopback() && url.scheme() == "http" && url.path() == "/", "Backend {base} is unreachable");
     let port = url.port_or_known_default().ok_or_else(|| anyhow::anyhow!("Missing backend port"))?;
-    let mut cmd = std::process::Command::new(sibling_bin("oab-server"));
-    cmd.args(["--port", &port.to_string(), "--host", &ip.to_string(), "--headless"]);
-    if let Some(path) = db { cmd.arg("--db").arg(path); }
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000 | 0x00000008);
-    }
-    let mut child = cmd.spawn()?;
+    let make_cmd = |flags: u32| {
+        let mut cmd = std::process::Command::new(sibling_bin("oab-server"));
+        cmd.args(["--port", &port.to_string(), "--host", &ip.to_string(), "--headless"]);
+        if let Some(ref path) = db { cmd.arg("--db").arg(path); }
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)] {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
+        cmd
+    };
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
+    let mut child = match make_cmd(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+        Ok(child) => child,
+        Err(_) => make_cmd(CREATE_NO_WINDOW).spawn()?,
+    };
     for _ in 0..30 {
         if let Some(status) = child.try_wait()? { anyhow::bail!("oab-server exited with {status}"); }
         if backend_online(client, base).await? { return Ok(()); }
@@ -355,6 +381,13 @@ async fn cmd_status(backend_url: &str, json_out: bool) -> Result<()> {
                 "  Messages:   pending={} archived={} ws={}",
                 s.counts.pending_replies, s.counts.suppressed_conversations, s.counts.ws_connections
             );
+            if let Some(ready) = s.ready_peers {
+                println!(
+                    "  Tailscale:  listen={} readyPeers={}",
+                    s.tailscale_listen_addr.as_deref().unwrap_or("unbound"),
+                    ready
+                );
+            }
         }
         _ => {
             println!("✗ oab-server: down ({backend_url})");
@@ -394,20 +427,81 @@ async fn cmd_list(backend_url: &str, json_out: bool) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_peers(backend_url: &str, refresh: bool, json_out: bool) -> Result<()> {
+    let client = http_client()?;
+    let url = format!(
+        "{}/api/v1/peers?refresh={refresh}",
+        backend_url.trim_end_matches('/')
+    );
+    let mesh: TailscaleMeshStatus = client.get(&url).send().await?.error_for_status()?.json().await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&mesh)?);
+        return Ok(());
+    }
+    if !mesh.enabled {
+        println!("· Tailscale mesh disabled on {backend_url}");
+        return Ok(());
+    }
+    println!(
+        "Tailscale Mesh: state={} tailnet={} self={} listen={}",
+        mesh.backend_state,
+        mesh.tailnet_name.as_deref().unwrap_or("-"),
+        mesh.self_peer_id.as_deref().unwrap_or("-"),
+        mesh.listen_addr.as_deref().unwrap_or("unbound")
+    );
+    if let Some(det) = &mesh.detail {
+        println!("  note: {det}");
+    }
+    for p in &mesh.peers {
+        let icon = match p.bridge_state {
+            PeerBridgeState::BridgeReady => "✓",
+            PeerBridgeState::PeerUnauthorized => "!",
+            PeerBridgeState::TailscaleOnlineNoOab => "·",
+            PeerBridgeState::TailscaleOffline => "○",
+        };
+        let self_tag = if p.is_self { " (self)" } else { "" };
+        println!(
+            "  {icon} {:<24} {:<24} {:<9} {:<21} state={:?} sessions={}",
+            p.peer_id,
+            format!("{}{self_tag}", p.display_name),
+            p.os,
+            p.preferred_addr.as_deref().unwrap_or("-"),
+            p.bridge_state,
+            p.online_sessions
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_discover(
     backend_url: &str,
     identity: &str,
     query: Option<&str>,
     harness: Option<&str>,
+    include_peers: bool,
+    peer_filter: Option<&str>,
     json_out: bool,
 ) -> Result<()> {
     let client = http_client()?;
-    let mut url = format!("{}/api/v1/sessions?identity={identity}", backend_url.trim_end_matches('/'));
-    if let Some(q) = query {
-        url.push_str(&format!("&query={q}"));
-    }
-    if let Some(h) = harness {
-        url.push_str(&format!("&harness={h}"));
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/api/v1/sessions",
+        backend_url.trim_end_matches('/')
+    ))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("identity", identity);
+        if include_peers || peer_filter.is_some() {
+            pairs.append_pair("includePeers", "true");
+        }
+        if let Some(p) = peer_filter {
+            pairs.append_pair("peer", p);
+        }
+        if let Some(q) = query {
+            pairs.append_pair("query", q);
+        }
+        if let Some(h) = harness {
+            pairs.append_pair("harness", h);
+        }
     }
     let list: Vec<DiscoveredSession> = client.get(url).send().await?.json().await?;
     if json_out {
@@ -581,13 +675,31 @@ pub async fn run_cli() -> Result<()> {
         Commands::Down { backend_url } => cmd_down(&backend_url).await,
         Commands::Status { backend_url, json } => cmd_status(&backend_url, json).await,
         Commands::List { backend_url, json } => cmd_list(&backend_url, json).await,
+        Commands::Peers {
+            refresh,
+            json,
+            backend_url,
+        } => cmd_peers(&backend_url, refresh, json).await,
         Commands::Discover {
             backend_url,
             identity,
             query,
             harness,
+            peers,
+            peer,
             json,
-        } => cmd_discover(&backend_url, &identity, query.as_deref(), harness.as_deref(), json).await,
+        } => {
+            cmd_discover(
+                &backend_url,
+                &identity,
+                query.as_deref(),
+                harness.as_deref(),
+                peers,
+                peer.as_deref(),
+                json,
+            )
+            .await
+        }
         Commands::Heal {
             target,
             all,

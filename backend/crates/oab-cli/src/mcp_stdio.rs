@@ -55,7 +55,8 @@ impl BridgeRuntime {
                 .unwrap_or(ppid)
         });
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
             .build()
             .expect("reqwest client");
         let project = opts.project_path.clone();
@@ -826,7 +827,7 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "open-agent-bridge");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
     }
 
     #[tokio::test]

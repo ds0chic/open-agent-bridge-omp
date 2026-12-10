@@ -185,7 +185,7 @@ async fn herdr_api_and_dsh_ws_share_same_hub() {
 
 #[tokio::test]
 async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
-    let (base, state, dir) = spawn_test_server().await;
+    let (base, state, _dir) = spawn_test_server().await;
     let client = reqwest::Client::new();
 
     // 1. Initialize & list MCP tools
@@ -220,7 +220,7 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .await
         .unwrap();
     let tools = tools_list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
 
     // 2. Register two live peer sessions via WS identify
     let ws_url = base.replacen("http", "ws", 1) + "/ws";

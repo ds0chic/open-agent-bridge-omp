@@ -176,6 +176,8 @@ async fn recycled_pid_sidecars_and_selector_and_project_setup_work() {
         sidecar_path: None,
         ws_connected: true,
         healthy: true,
+        peer_id: None,
+        peer_display_name: None,
     };
     let list = vec![s1];
     assert!(matches!(resolve_target("nope", &list), Err(SelectionError::NotFound { .. })));
@@ -205,6 +207,8 @@ fn rc1_selector_resolves_only_exact_ids() {
         sidecar_path: None,
         ws_connected: false,
         healthy: false,
+        peer_id: None,
+        peer_display_name: None,
     };
     let list = vec![s];
     for exact in ["client-claude-9018d2ad", "abcd1234-0000-4000-8000-000000000001"] {
@@ -272,6 +276,8 @@ async fn rc3_omp_heal_without_native_session_id_fails() {
         sidecar_path: None,
         ws_connected: false,
         healthy: false,
+        peer_id: None,
+        peer_display_name: None,
     };
     let plan = OmpConnector.heal(&target, &snap).await;
     host.await.unwrap();

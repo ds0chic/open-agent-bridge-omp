@@ -68,9 +68,12 @@ pub fn format_candidate(s: &DiscoveredSession) -> String {
         .filter(|n| !n.is_empty())
         .map(|n| format!(" \"{n}\""))
         .unwrap_or_default();
+    let harness_tag = match s.peer_id.as_deref() {
+        Some(peer) if !peer.is_empty() => format!("{}@{peer}", s.harness),
+        _ => s.harness.clone(),
+    };
     format!(
-        "[{}]{} {} agentId={} sessionId={} [{}]",
-        s.harness,
+        "[{harness_tag}]{} {} agentId={} sessionId={} [{}]",
         name_str,
         s.project_name,
         s.agent_id.as_deref().unwrap_or("-"),

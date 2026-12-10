@@ -1,7 +1,9 @@
 pub mod routes_api;
 pub mod routes_compat;
 pub mod routes_mcp;
+pub mod routes_peer;
 pub mod state;
+pub mod tailscale;
 pub mod ws_hub;
 
 use anyhow::Result;
@@ -102,6 +104,8 @@ pub async fn serve(state: Arc<AppState>, mut shutdown_rx: mpsc::UnboundedReceive
     state.set_backend_base_url(format!("http://127.0.0.1:{}", bound.port())).await;
     tracing::info!("oab-server listening on http://{bound} (HTTP MCP: http://{bound}/mcp)");
     spawn_expiry_sweep(Arc::clone(&state));
+    state.tailscale.spawn_background_loop(Arc::clone(&state));
+    let shutdown_state = Arc::clone(&state);
     let app = router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -109,6 +113,7 @@ pub async fn serve(state: Arc<AppState>, mut shutdown_rx: mpsc::UnboundedReceive
                 _ = shutdown_rx.recv() => {},
                 _ = tokio::signal::ctrl_c() => {},
             }
+            shutdown_state.tailscale.shutdown().await;
         })
         .await?;
     Ok(())

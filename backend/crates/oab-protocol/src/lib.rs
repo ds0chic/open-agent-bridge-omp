@@ -54,10 +54,60 @@ mod tests {
             "channel_inbox",
             "channel_clear",
             "manage_connectors",
+            "list_peers",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }
 
         let _ = ChannelMessageKind::Chat;
+    }
+
+    #[test]
+    fn tailscale_peer_id_and_target_parsing_rules() {
+        // HostName="localhost" on iPhone uses MagicDNS first label "iphone-demo"
+        assert_eq!(
+            canonical_peer_id("iphone-demo.example-net.ts.net.", "n12345"),
+            Some("iphone-demo".into())
+        );
+        // HostName with Chinese/spaces uses clean MagicDNS first label
+        assert_eq!(
+            canonical_peer_id("AliceMacBook-Pro.example-net.ts.net.", "n999"),
+            Some("alicemacbook-pro".into())
+        );
+        // Reserved words "localhost" and "local" fall back to sanitized stable ID
+        assert_eq!(
+            canonical_peer_id("localhost.example-net.ts.net.", "AbC_123"),
+            Some("node-abc123".into())
+        );
+        assert_eq!(
+            canonical_peer_id("local.example-net.ts.net.", "xyz-789"),
+            Some("node-xyz-789".into())
+        );
+        // Empty DNSName falls back to stable ID
+        assert_eq!(canonical_peer_id("", "nodekey:370f"), Some("node-nodekey370f".into()));
+
+        assert_eq!(
+            parse_peer_target("alicemacbook-pro::client-claude-1234"),
+            Some(("alicemacbook-pro", "client-claude-1234"))
+        );
+        assert_eq!(
+            parse_peer_target("local::antigravity:global:1"),
+            Some(("local", "antigravity:global:1"))
+        );
+        // Multi-hop nested "::" or reserved "localhost::" or uppercase invalid slug rejected
+        assert_eq!(parse_peer_target("a::b::c"), None);
+        assert_eq!(parse_peer_target("localhost::abc"), None);
+        assert_eq!(parse_peer_target("BAD_CAPS::abc"), None);
+        assert_eq!(parse_peer_target("plain-local-agent-id"), None);
+
+        // Idempotent qualification prevents double prefixing
+        assert_eq!(
+            qualify_peer_target("peer-linux", "agent-1"),
+            "peer-linux::agent-1"
+        );
+        assert_eq!(
+            qualify_peer_target("peer-linux", "peer-linux::agent-1"),
+            "peer-linux::agent-1"
+        );
     }
 }

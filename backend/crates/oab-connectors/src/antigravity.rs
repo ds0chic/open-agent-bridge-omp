@@ -385,6 +385,8 @@ impl HarnessConnector for AntigravityConnector {
                             sidecar_path: Some(entry.path().display().to_string()),
                             ws_connected: true,
                             healthy: true,
+                            peer_id: None,
+                            peer_display_name: None,
                         });
                     } else {
                         let rpc_ok = probe_ls_alive(&conv.url, &conv.csrf).await;
@@ -417,6 +419,8 @@ impl HarnessConnector for AntigravityConnector {
                             sidecar_path: Some(entry.path().display().to_string()),
                             ws_connected: false,
                             healthy: false,
+                            peer_id: None,
+                            peer_display_name: None,
                         });
                     }
                 }
@@ -460,6 +464,8 @@ impl HarnessConnector for AntigravityConnector {
                     sidecar_path: None,
                     ws_connected: false,
                     healthy: false,
+                    peer_id: None,
+                    peer_display_name: None,
                 });
             }
 
@@ -586,9 +592,14 @@ impl HarnessConnector for AntigravityConnector {
         }
 
         if req.desktop != Some(true) {
-            let status = std::process::Command::new("agy")
-                .args(["plugin", "install", &plugin_src.display().to_string()])
-                .status()?;
+            let mut cmd = std::process::Command::new("agy");
+            cmd.args(["plugin", "install", &plugin_src.display().to_string()]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let status = cmd.status()?;
             if !status.success() {
                 anyhow::bail!("`agy plugin install` failed (pass desktop=true for Antigravity Desktop 2.0)");
             }

@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/status", get(handle_status))
+        .route("/api/v1/peers", get(handle_list_peers))
         .route("/api/v1/harnesses", get(handle_list_harnesses))
         .route(
             "/api/v1/harnesses/{id}/setup",
@@ -79,6 +80,14 @@ struct IdentityQuery {
     query: Option<String>,
     harness: Option<String>,
     include_dropped: Option<bool>,
+    include_peers: Option<bool>,
+    peer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeersQuery {
+    refresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +121,14 @@ async fn handle_status(
     }
 }
 
+async fn handle_list_peers(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PeersQuery>,
+) -> impl IntoResponse {
+    let force = q.refresh.unwrap_or(false);
+    Json(state.tailscale.status_or_refresh(force).await)
+}
+
 async fn handle_list_harnesses(
     State(state): State<Arc<AppState>>,
     Query(q): Query<IdentityQuery>,
@@ -136,7 +153,14 @@ async fn handle_list_sessions(
     Query(q): Query<IdentityQuery>,
 ) -> Response {
     let identity = q.identity.as_deref().unwrap_or("global");
-    let mut sessions = match state.discover_sessions(identity).await {
+    let mut sessions = match state
+        .discover_sessions_federated(
+            identity,
+            q.include_peers.unwrap_or(false),
+            q.peer.as_deref(),
+        )
+        .await
+    {
         Ok(s) => s,
         Err(e) => return internal(e),
     };
@@ -163,6 +187,12 @@ async fn handle_list_sessions(
                 || s.agent_id
                     .as_deref()
                     .is_some_and(|a| a.to_lowercase().contains(&low))
+                || s.peer_id
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&low))
+                || s.peer_display_name
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&low))
         });
     }
     Json(sessions).into_response()

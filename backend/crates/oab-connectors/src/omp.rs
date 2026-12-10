@@ -289,6 +289,8 @@ impl HarnessConnector for OmpConnector {
                         sidecar_path: Some(sidecar.display().to_string()),
                         ws_connected: true,
                         healthy: true,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 } else {
                     let healable = has_pipe;
@@ -325,6 +327,8 @@ impl HarnessConnector for OmpConnector {
                         sidecar_path: Some(sidecar.display().to_string()),
                         ws_connected: false,
                         healthy: false,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 }
             }
@@ -365,6 +369,8 @@ impl HarnessConnector for OmpConnector {
                     sidecar_path: None,
                     ws_connected: false,
                     healthy: false,
+                    peer_id: None,
+                    peer_display_name: None,
                 });
             }
 

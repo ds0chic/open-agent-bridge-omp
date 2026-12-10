@@ -126,6 +126,13 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
                 "✓ Backend online at {base} (HTTP MCP: {})",
                 v.get("httpMcpEndpoint").and_then(|x| x.as_str()).unwrap_or("")
             );
+            if let Some(ready) = v.get("readyPeers").and_then(|x| x.as_u64()) {
+                let ts_addr = v
+                    .get("tailscaleListenAddr")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unbound");
+                println!("✓ Tailscale Mesh: listen={ts_addr} readyPeers={ready}");
+            }
             true
         }
         _ => {

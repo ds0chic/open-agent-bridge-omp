@@ -426,6 +426,8 @@ impl HarnessConnector for CodexConnector {
                         sidecar_path: Some(path.display().to_string()),
                         ws_connected: true,
                         healthy: true,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 } else if codex_probe_thread(&ws_url, &rec.session_id).await.is_ok() {
                     out.push(DiscoveredSession {
@@ -449,6 +451,8 @@ impl HarnessConnector for CodexConnector {
                         sidecar_path: Some(path.display().to_string()),
                         ws_connected: false,
                         healthy: false,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 }
             }

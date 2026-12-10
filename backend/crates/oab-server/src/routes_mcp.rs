@@ -204,18 +204,62 @@ pub async fn execute_mcp_tool(
             );
             ok_json_text(&summary, serde_json::to_value(&status).unwrap_or_default())
         }
+        "list_peers" => {
+            let force = args.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mesh = state.tailscale.status_or_refresh(force).await;
+            if !mesh.enabled {
+                return ok_json_text(
+                    "Tailscale cross-device mesh is disabled on this server.",
+                    serde_json::to_value(&mesh).unwrap_or_default(),
+                );
+            }
+            let lines: Vec<String> = mesh
+                .peers
+                .iter()
+                .map(|p| {
+                    let role = if p.is_self { " (self)" } else { "" };
+                    let addr = p.preferred_addr.as_deref().unwrap_or("-");
+                    format!(
+                        "[{}] {}{} ({}, addr={}, state={:?}, sessions={})",
+                        p.peer_id,
+                        p.display_name,
+                        role,
+                        p.os,
+                        addr,
+                        p.bridge_state,
+                        p.online_sessions
+                    )
+                })
+                .collect();
+            let header = format!(
+                "Tailscale Mesh ({}) | listen={} | peers={}\n{}",
+                mesh.backend_state,
+                mesh.listen_addr.as_deref().unwrap_or("unbound"),
+                mesh.peers.len(),
+                lines.join("\n")
+            );
+            ok_json_text(&header, serde_json::to_value(&mesh).unwrap_or_default())
+        }
         "find_sessions" => {
             let include_dropped = args
                 .get("includeDropped")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let include_peers = args
+                .get("includePeers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let peer_filter = args.get("peer").and_then(|v| v.as_str());
             let harness_filter = args
                 .get("harness")
                 .and_then(|v| v.as_str())
                 .map(str::to_lowercase);
             let query = args.get("query").and_then(|v| v.as_str()).map(str::to_string);
 
-            let mut sessions: Vec<DiscoveredSession> = match state.discover_sessions(identity).await {
+            let mut sessions: Vec<DiscoveredSession> = match state
+                .discover_sessions_federated(identity, include_peers, peer_filter)
+                .await
+            {
                 Ok(s) => s,
                 Err(e) => return err_text(e.to_string()),
             };
@@ -239,6 +283,12 @@ pub async fn execute_mcp_tool(
                                 .as_deref()
                                 .is_some_and(|r| r.to_lowercase().contains(&low))
                             || s.pid.is_some_and(|p| p.to_string() == low)
+                            || s.peer_id
+                                .as_deref()
+                                .is_some_and(|p| p.to_lowercase().contains(&low))
+                            || s.peer_display_name
+                                .as_deref()
+                                .is_some_and(|d| d.to_lowercase().contains(&low))
                     });
                 }
             }
@@ -673,8 +723,8 @@ pub async fn execute_mcp_tool(
                 ## 1. Two Planes (Why OAB is NOT just a plain MCP server)\n\
                 - **Tool Plane (`POST {}` or `oab mcp start`)**: Gives agents tools (`hub_status`, `find_sessions`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`). Pure HTTP MCP works backend-only for orchestrators & scripts.\n\
                 - **Wake & Session-Binding Plane (`HarnessConnector`)**: Standard MCP is request/response only; an idle coding agent sleeps between turns. Each Harness needs its own local connector (`claude` child env pipe, `omp`/`opencode` host extension pipe, `antigravity` hook+CSRF attach, `codex` app-server WS wrapper, `grok` ACP leader, `dsh` WS plugin) to wake the sleeping LLM and bind exact OS PID + native session ID.\n\n\
-                ## 2. Exact Addressing\n\
-                `send`, `message_client_session`, `heal_session` and `manage_session` take only the full `agentId` or the full native session id (`sessionId`) from `find_sessions`/`list_agents`. Prefixes, `#shortId`, PIDs, names and projects are never resolved. An offline target fails explicitly; pass `autoHeal=true` or call `heal_session` first to recover a dropped session.\n\n\
+                ## 2. Exact Addressing & Tailscale Cross-Device Mesh\n\
+                `send`, `message_client_session`, `heal_session` and `manage_session` take only the full `agentId` or the full native session id (`sessionId`) from `find_sessions`/`list_agents`. For remote Tailscale peer devices (inspected via `list_peers` or `find_sessions(includePeers=true)`), address remote sessions as `<peerId>::<agentId>`. Remote agents reply back automatically with `reply(message=...)`.\n\n\
                 ## 3. 100% UI Parity\n\
                 Every button in `oab-panel` calls `/api/v1/*` and has a 1:1 MCP tool equivalent here.",
                 endpoint

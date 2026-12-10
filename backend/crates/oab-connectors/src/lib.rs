@@ -446,6 +446,8 @@ impl ConnectorRegistry {
                 sidecar_path: None,
                 ws_connected,
                 healthy: entry.healthy,
+                peer_id: None,
+                peer_display_name: None,
             });
         }
 

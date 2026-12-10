@@ -198,6 +198,8 @@ impl HarnessConnector for OpenCodeConnector {
                         sidecar_path: None,
                         ws_connected: true,
                         healthy: true,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 } else {
                     out.push(DiscoveredSession {
@@ -221,6 +223,8 @@ impl HarnessConnector for OpenCodeConnector {
                         sidecar_path: None,
                         ws_connected: false,
                         healthy: false,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 }
             }

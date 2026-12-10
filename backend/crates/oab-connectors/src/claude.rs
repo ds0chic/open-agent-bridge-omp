@@ -234,6 +234,8 @@ impl HarnessConnector for ClaudeConnector {
                         sidecar_path: Some(path.display().to_string()),
                         ws_connected: true,
                         healthy: true,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 } else {
                     let has_pipe = rec
@@ -269,6 +271,8 @@ impl HarnessConnector for ClaudeConnector {
                         sidecar_path: Some(path.display().to_string()),
                         ws_connected: false,
                         healthy: false,
+                        peer_id: None,
+                        peer_display_name: None,
                     });
                 }
             }

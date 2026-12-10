@@ -48,3 +48,10 @@ open-agent-bridge-v2/
   - Rebinds live OS sidecar pipes directly onto a Hub surrogate (`surrogate://hub`) when the stdio MCP client dropped.
   - Arms `agy-need-attach-<pid>.flag` once per `language_server` PID when Antigravity's CSRF restarted.
   - Optional `gc=true` removes stale sidecars for dead PIDs and reaps dead surrogate registrations.
+
+## 4. Tailscale Cross-Device Peer Mesh (Dual-Listener Zero-Trust)
+
+- `oab-server` keeps `127.0.0.1:4999` isolated for local administration (`/setup`, `/shutdown`, `/gc`, `DELETE /sessions`, `/mcp`, `/ws`).
+- When Tailscale is running (disable with `--no-tailscale` / `OAB_NO_TAILSCALE=1`), `oab-server` binds a dedicated second listener exclusively on `<self_tailscale_ip>:4999` exposing only `/api/v1/peer/{hello,sessions,deliver,messages/{cid}/{mid}/status}`.
+- Inbound peer calls must originate from Tailscale CGNAT/ULA space, carry a literal IP `Host`, carry `X-Oab-Peer-Version: 1` with no browser `Origin`/`Sec-Fetch-*` headers, and pass non-tagged same-`UserID` (or explicit `--tailscale-allow-tags`) verification.
+- Cross-device sessions use canonical MagicDNS first-label slugs (`<peerId>::<exactAgentId>`). Remote replies issued via `reply(message=...)` route symmetrically back across Tailscale to the origin machine.

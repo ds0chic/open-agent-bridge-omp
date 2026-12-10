@@ -24,14 +24,26 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "find_sessions",
-            "description": "Discover live AND dropped-but-recoverable agent sessions with their exact agentId / native session id, PID, OS process chain, and bridge state. The query filter is for browsing only; send, heal and manage_session take exact ids.",
+            "name": "list_peers",
+            "description": "Discover devices in the local Tailscale Tailnet and their Open Agent Bridge V2 readiness (`bridge_ready`, `peer_unauthorized`, `tailscale_online_no_oab`, `tailscale_offline`), canonical `peerId`, OS, and live session counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Filter by shortId, PID, project, or session name" },
+                    "refresh": { "type": "boolean", "description": "Force an immediate Tailnet & peer health refresh bypassing the 15s cache" }
+                }
+            }
+        }),
+        json!({
+            "name": "find_sessions",
+            "description": "Discover live AND dropped-but-recoverable agent sessions with their exact agentId / native session id, PID, OS process chain, and bridge state. Pass `includePeers=true` (or `peer='<peerId>'`) to include live sessions across Tailscale peers (returned with `<peerId>::<agentId>`). The query filter is for browsing only; send, heal and manage_session take exact ids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Filter by shortId, PID, project, peer, or session name" },
                     "harness": { "type": "string", "description": "Filter by harness id (claude, omp, opencode, antigravity, codex, grok, dsh)" },
                     "includeDropped": { "type": "boolean", "description": "Include dropped/unattached local sessions (default: true)" },
+                    "includePeers": { "type": "boolean", "description": "Include live sessions from ready Tailscale peer devices (default: false)" },
+                    "peer": { "type": "string", "description": "Filter sessions to a specific Tailscale `peerId` (or `local`)" },
                     "identity": { "type": "string" }
                 }
             }
@@ -56,7 +68,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "required": ["message"],
                 "properties": {
-                    "target": { "type": "string", "description": "Full agentId or full native session id" },
+                    "target": { "type": "string", "description": "Full agentId, full native session id, or `<peerId>::<agentId>` for a remote Tailscale peer session" },
                     "sessionId": { "type": "string", "description": "Full native session id" },
                     "broadcast": { "type": "boolean", "description": "Broadcast to all live sessions in this identity" },
                     "message": { "type": "string" },

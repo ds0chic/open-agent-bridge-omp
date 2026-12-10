@@ -1,3 +1,4 @@
+use crate::compat::{ChannelAck, ChannelDeliveryState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +52,10 @@ pub struct DiscoveredSession {
     pub sidecar_path: Option<String>,
     pub ws_connected: bool,
     pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +144,10 @@ pub struct ServerStatusResponse {
     pub db_path: String,
     pub runtime_dir: String,
     pub http_mcp_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_peers: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -207,4 +216,190 @@ pub struct ConnectorSetupResponse {
     pub harness: String,
     pub written_paths: Vec<String>,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerBridgeState {
+    BridgeReady,
+    PeerUnauthorized,
+    TailscaleOnlineNoOab,
+    TailscaleOffline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerNode {
+    pub peer_id: String,
+    pub display_name: String,
+    pub dns_name: String,
+    pub os: String,
+    #[serde(default)]
+    pub tailscale_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_addr: Option<String>,
+    pub online: bool,
+    pub same_user: bool,
+    pub is_self: bool,
+    pub probe_skipped: bool,
+    pub bridge_state: PeerBridgeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oab_version: Option<String>,
+    pub online_sessions: usize,
+    pub last_checked_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleMeshStatus {
+    pub enabled: bool,
+    pub backend_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub peers: Vec<PeerNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerHelloResponse {
+    pub peer_id: String,
+    pub display_name: String,
+    pub os: String,
+    pub version: String,
+    pub online_sessions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDeliverRequest {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub identity: String,
+    pub origin_peer_id: String,
+    pub from_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DshMode>,
+    pub expects_response: bool,
+    pub auto_heal: bool,
+    pub is_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    pub attempt_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDeliverResponse {
+    pub accepted: bool,
+    pub delivery_state: ChannelDeliveryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerMessageStatusResponse {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub state: String,
+    pub attempt_count: u32,
+    pub target_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reason: Option<String>,
+    #[serde(default)]
+    pub acks: Vec<ChannelAck>,
+}
+
+pub fn is_valid_peer_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s != "localhost"
+        && s != "local"
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn sanitize_stable_node_slug(stable_id: &str) -> Option<String> {
+    let cleaned: String = stable_id
+        .chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                Some(c.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = format!("node-{trimmed}");
+    let truncated: String = candidate.chars().take(63).collect();
+    let final_slug = truncated.trim_end_matches('-').to_string();
+    is_valid_peer_slug(&final_slug).then_some(final_slug)
+}
+
+/// Derive a canonical, DNS-safe `peer_id` from Tailscale's `DNSName` first label,
+/// falling back to `node-<stable_id>` when MagicDNS is disabled or the label hits
+/// reserved names (`"localhost"`, `"local"`).
+pub fn canonical_peer_id(dns_name: &str, stable_id: &str) -> Option<String> {
+    let first = dns_name
+        .trim()
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_valid_peer_slug(&first) {
+        return Some(first);
+    }
+    sanitize_stable_node_slug(stable_id)
+}
+
+/// Parse `<peerId>::<innerTarget>`. Rejects empty parts, invalid peer slugs (except `"local"`),
+/// and multi-hop nested `"::"` inside `inner`.
+pub fn parse_peer_target(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let (peer, inner) = trimmed.split_once("::")?;
+    if inner.is_empty() || inner.contains("::") {
+        return None;
+    }
+    if peer == "local" || is_valid_peer_slug(peer) {
+        Some((peer, inner))
+    } else {
+        None
+    }
+}
+
+/// Format `<peerId>::<inner>`, avoiding accidental duplicate `<peerId>::<peerId>::<inner>`.
+pub fn qualify_peer_target(peer_id: &str, inner: &str) -> String {
+    if let Some((existing, bare)) = parse_peer_target(inner) {
+        if existing == peer_id {
+            return format!("{peer_id}::{bare}");
+        }
+    }
+    format!("{peer_id}::{inner}")
 }

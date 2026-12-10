@@ -47,12 +47,12 @@ $bins = @('oab-server.exe', 'oab.exe', 'open-agent-bridge.exe')
 if (!$BackendOnly) { $bins += 'oab-panel.exe' }
 foreach ($bin in $bins) { if (!(Test-Path (Join-Path $DistBin $bin) -PathType Leaf)) { throw "Missing $bin" } }
 $server = Join-Path $DistBin 'oab-server.exe'
-$version = & $server --version
+$version = (& $server --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $version -notmatch '^oab-server 2\.') { throw "Unexpected backend version: $version" }
 $previousVersion = $null
 $previousServer = Join-Path $InstallBin 'oab-server.exe'
 if (Test-Path -LiteralPath $previousServer) {
-    $previousVersion = & $previousServer --version
+    $previousVersion = (& $previousServer --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $previousVersion -notmatch '^oab-server [0-9]+\.') { throw 'Unrecognized existing backend installation' }
 }
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
