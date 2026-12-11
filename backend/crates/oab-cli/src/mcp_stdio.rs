@@ -39,8 +39,12 @@ pub struct BridgeRuntime {
     resolved_project_path: RwLock<String>,
     client_agent_id: RwLock<Option<String>>,
     native_session: RwLock<Option<BoundSession>>,
+    /// All concurrently hosted sessions for multi-session harnesses (e.g. Antigravity
+    /// multi-cascade LS, OpenCode 2.x), keyed by stable `agent_id`.
+    sessions: RwLock<HashMap<String, BoundSession>>,
+    multi_session: AtomicBool,
     registered: AtomicBool,
-    /// Signalled after a rebind so the WS loop re-identifies under the new id at once
+    /// Signalled after a rebind so the WS loop re-identifies under the new id(s) at once
     /// instead of at its next 15 s identify tick (RC-4, OPUS-08).
     rebound: Notify,
 }
@@ -70,11 +74,12 @@ impl BridgeRuntime {
             resolved_project_path: RwLock::new(project),
             client_agent_id: RwLock::new(None),
             native_session: RwLock::new(None),
+            sessions: RwLock::new(HashMap::new()),
+            multi_session: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             rebound: Notify::new(),
         })
     }
-
 
     pub async fn refresh_host_binding(&self) -> bool {
         let cname = self.client_name.read().await.clone();
@@ -83,33 +88,80 @@ impl BridgeRuntime {
         let Some(driver) = self.connectors.match_mcp_client(&cname, &env_map) else {
             return false;
         };
-        let ctx = HostContext::from_current_env(self.host_pid, Some(proj.clone()));
-        let new_bound = driver.resolve_host_session(&ctx).await;
-        let old_sid = self
-            .native_session
-            .read()
-            .await
-            .as_ref()
-            .map(|b| b.session_id.clone());
-        let new_sid = new_bound.as_ref().map(|b| b.session_id.clone());
-        let changed = old_sid != new_sid || self.client_agent_id.read().await.is_none();
+        let is_multi = driver.supports_multi_session();
+        self.multi_session.store(is_multi, Ordering::SeqCst);
 
-        if let Some(bound) = new_bound {
-            if let Some(bp) = &bound.project_path {
-                if !bp.is_empty() {
-                    *self.resolved_project_path.write().await = bp.clone();
+        let ctx = HostContext::from_current_env(self.host_pid, Some(proj.clone()));
+        let resolved = driver.resolve_host_sessions(&ctx).await;
+
+        if !resolved.is_empty() {
+            if let Some(bp) = resolved[0].project_path.as_deref().filter(|s| !s.is_empty()) {
+                *self.resolved_project_path.write().await = bp.to_string();
+            }
+            let fallback_proj = self.resolved_project_path.read().await.clone();
+            let existing = self.sessions.read().await.clone();
+
+            let mut new_map: HashMap<String, BoundSession> = HashMap::with_capacity(resolved.len());
+            let mut primary_id: Option<String> = None;
+            let mut primary_bound: Option<BoundSession> = None;
+
+            for mut bound in resolved {
+                let effective_proj = bound
+                    .project_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fallback_proj)
+                    .to_string();
+                let stable = build_stable_client_agent_id(
+                    &cname,
+                    &effective_proj,
+                    &self.opts.identity,
+                    &bound.session_id,
+                );
+                // Preserve local session_info name/remarks edits across 2s polls
+                if let Some(prev) = existing.get(&stable) {
+                    if bound.name.is_none() {
+                        bound.name = prev.name.clone();
+                    }
+                    if bound.remarks.is_none() {
+                        bound.remarks = prev.remarks.clone();
+                    }
+                }
+                if primary_id.is_none() {
+                    primary_id = Some(stable.clone());
+                    primary_bound = Some(bound.clone());
+                }
+                new_map.insert(stable, bound);
+            }
+
+            let old_primary = self.client_agent_id.read().await.clone();
+            let mut changed = old_primary != primary_id || existing.len() != new_map.len();
+            if !changed {
+                for (aid, b) in &new_map {
+                    match existing.get(aid) {
+                        Some(old_b)
+                            if old_b.session_id == b.session_id
+                                && old_b.name == b.name
+                                && old_b.project_path == b.project_path => {}
+                        _ => {
+                            changed = true;
+                            break;
+                        }
+                    }
                 }
             }
-            let effective_proj = self.resolved_project_path.read().await.clone();
-            let stable = build_stable_client_agent_id(
-                &cname,
-                &effective_proj,
-                &self.opts.identity,
-                &bound.session_id,
-            );
-            *self.native_session.write().await = Some(bound);
-            *self.client_agent_id.write().await = Some(stable);
-        } else if changed {
+
+            *self.sessions.write().await = new_map;
+            *self.native_session.write().await = primary_bound;
+            *self.client_agent_id.write().await = primary_id;
+            return changed;
+        }
+
+        let had_sessions = !self.sessions.read().await.is_empty()
+            || self.native_session.read().await.is_some()
+            || self.client_agent_id.read().await.is_none();
+        if had_sessions {
+            self.sessions.write().await.clear();
             *self.native_session.write().await = None;
             let fallback = build_stable_client_agent_id(
                 &cname,
@@ -119,16 +171,22 @@ impl BridgeRuntime {
             );
             *self.client_agent_id.write().await = Some(fallback);
         }
-
-        changed
+        had_sessions
     }
 
-    async fn build_registration(&self) -> Option<AgentRegistration> {
-        let agent_id = self.client_agent_id.read().await.clone()?;
+    async fn build_registration_for(
+        &self,
+        agent_id: String,
+        bound: Option<&BoundSession>,
+    ) -> AgentRegistration {
         let cname = self.client_name.read().await.clone();
         let cver = self.client_version.read().await.clone();
-        let project_path = self.resolved_project_path.read().await.clone();
-        let bound = self.native_session.read().await.clone();
+        let fallback_proj = self.resolved_project_path.read().await.clone();
+        let project_path = bound
+            .and_then(|b| b.project_path.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback_proj)
+            .to_string();
         let project_name = Path::new(&project_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -136,7 +194,7 @@ impl BridgeRuntime {
             .unwrap_or("workspace")
             .to_string();
 
-        let (session, session_status, name) = match &bound {
+        let (session, session_status, name) = match bound {
             Some(b) => (
                 Some(SessionInfo {
                     client: b.harness.clone(),
@@ -166,7 +224,7 @@ impl BridgeRuntime {
 
         let base = self.opts.backend_url.trim_end_matches('/');
         let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
-        Some(AgentRegistration {
+        AgentRegistration {
             agent_id,
             name,
             url: String::new(),
@@ -179,7 +237,7 @@ impl BridgeRuntime {
                 name: cname.clone(),
                 description: format!("{cname} MCP session"),
                 url: String::new(),
-                version: "2.0.0".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 capabilities: AgentCapabilities::default(),
                 skills: vec![],
                 default_input_modes: None,
@@ -196,23 +254,74 @@ impl BridgeRuntime {
             session_status,
             pid: Some(self.host_pid),
             host: Some(local_hostname()),
-        })
+        }
+    }
+
+    async fn build_registrations(&self) -> Vec<AgentRegistration> {
+        let map = self.sessions.read().await.clone();
+        if !map.is_empty() {
+            let mut out = Vec::with_capacity(map.len());
+            for (aid, bound) in map {
+                out.push(self.build_registration_for(aid, Some(&bound)).await);
+            }
+            return out;
+        }
+        let Some(aid) = self.client_agent_id.read().await.clone() else {
+            return Vec::new();
+        };
+        let bound = self.native_session.read().await.clone();
+        vec![self.build_registration_for(aid, bound.as_ref()).await]
+    }
+
+    async fn active_agent_ids(&self) -> Vec<String> {
+        let primary = self.client_agent_id.read().await.clone();
+        let map = self.sessions.read().await;
+        if map.is_empty() {
+            return primary.into_iter().collect();
+        }
+        let mut ids: Vec<String> = Vec::with_capacity(map.len());
+        if let Some(p) = primary.as_ref() {
+            if map.contains_key(p) {
+                ids.push(p.clone());
+            }
+        }
+        for aid in map.keys() {
+            if primary.as_deref() != Some(aid.as_str()) {
+                ids.push(aid.clone());
+            }
+        }
+        ids
+    }
+
+    async fn identify_frame(&self) -> Option<String> {
+        let ids = self.active_agent_ids().await;
+        if ids.is_empty() {
+            return None;
+        }
+        if self.multi_session.load(Ordering::SeqCst) && !self.sessions.read().await.is_empty() {
+            Some(json!({ "type": "identify_sessions", "agentIds": ids }).to_string())
+        } else {
+            Some(json!({ "type": "identify", "agentId": ids[0] }).to_string())
+        }
     }
 
     async fn register_with_backend(&self) -> Result<()> {
-        let Some(reg) = self.build_registration().await else {
+        let regs = self.build_registrations().await;
+        if regs.is_empty() {
             return Ok(());
-        };
+        }
         let url = format!(
             "{}/agents/register",
             self.opts.backend_url.trim_end_matches('/')
         );
-        self.http.post(url).json(&reg).send().await?.error_for_status()?;
+        for reg in regs {
+            self.http.post(&url).json(&reg).send().await?.error_for_status()?;
+        }
         Ok(())
     }
 
-    /// Re-resolve the native session; when it changed (or initial registration had not yet
-    /// reached the hub), register the id and notify the WS loop to re-identify (OPUS-08, OPUS-16).
+    /// Re-resolve the native session(s); when changed (or initial registration had not yet
+    /// reached the hub), register every live id and notify the WS loop to re-identify (OPUS-08, OPUS-16).
     pub async fn rebind_if_changed(&self) -> Result<()> {
         if self.refresh_host_binding().await {
             self.registered.store(false, Ordering::SeqCst);
@@ -258,35 +367,47 @@ impl BridgeRuntime {
     }
 
     async fn deliver_incoming(&self, msg: ChannelMessage, relayed: bool) -> Result<()> {
-        let my_id = self
+        let primary_id = self
             .client_agent_id
             .read()
             .await
             .clone()
             .expect("only an identified connection receives channel messages, and identifying needs an id");
-        if msg.from_agent_id == my_id {
+        let actor = msg.to_agent_id.clone().unwrap_or_else(|| primary_id.clone());
+        if msg.from_agent_id == actor {
             return Ok(());
         }
-        // Mail for an id this connector held before a rebind fails explicitly; it is
-        // never injected into the new session nor dropped in silence (RC-4, OPUS-07/08).
-        let actor = msg.to_agent_id.clone().unwrap_or_else(|| my_id.clone());
-        if actor != my_id {
-            return self.post_ack(
-                &msg,
-                &actor,
-                ChannelDeliveryState::Failed,
-                format!("{PRE_NATIVE_FAILURE} {actor} was rebound to {my_id}; the message was not injected."),
-            )
-            .await;
-        }
-        let Some(bound) = self.native_session.read().await.clone() else {
-            return self.post_ack(
-                &msg,
-                &actor,
-                ChannelDeliveryState::Failed,
-                format!("{PRE_NATIVE_FAILURE} {actor} has no bound native session."),
-            )
-            .await;
+        let owned_bound = {
+            let map = self.sessions.read().await;
+            map.get(&actor).cloned()
+        };
+        let bound = match owned_bound {
+            Some(b) => Some(b),
+            None if actor == primary_id => self.native_session.read().await.clone(),
+            None => {
+                // Mail for an id this connector no longer holds fails explicitly; it is
+                // never injected into another session nor dropped in silence (RC-4, OPUS-07/08).
+                return self
+                    .post_ack(
+                        &msg,
+                        &actor,
+                        ChannelDeliveryState::Failed,
+                        format!(
+                            "{PRE_NATIVE_FAILURE} {actor} was rebound to {primary_id}; the message was not injected."
+                        ),
+                    )
+                    .await;
+            }
+        };
+        let Some(bound) = bound else {
+            return self
+                .post_ack(
+                    &msg,
+                    &actor,
+                    ChannelDeliveryState::Failed,
+                    format!("{PRE_NATIVE_FAILURE} {actor} has no bound native session."),
+                )
+                .await;
         };
         if let Some(target_sid) = msg
             .meta
@@ -369,13 +490,15 @@ impl BridgeRuntime {
             }
         });
 
-        // Heartbeat every 20s
+        // Heartbeat every 20s for every active session hosted by this bridge
         let rt_hb = Arc::clone(&self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(20));
             loop {
                 ticker.tick().await;
-                if let Some(aid) = rt_hb.client_agent_id.read().await.clone() {
+                let ids = rt_hb.active_agent_ids().await;
+                let mut need_reregister = false;
+                for aid in ids {
                     let url = format!(
                         "{}/agents/{}/heartbeat",
                         rt_hb.opts.backend_url.trim_end_matches('/'),
@@ -383,8 +506,13 @@ impl BridgeRuntime {
                     );
                     if let Ok(r) = rt_hb.http.post(url).send().await {
                         if r.status() == reqwest::StatusCode::NOT_FOUND {
-                            if let Err(e) = rt_hb.register_with_backend().await { eprintln!("[oab-mcp] register: {e:#}"); }
+                            need_reregister = true;
                         }
+                    }
+                }
+                if need_reregister {
+                    if let Err(e) = rt_hb.register_with_backend().await {
+                        eprintln!("[oab-mcp] register: {e:#}");
                     }
                 }
             }
@@ -406,34 +534,28 @@ impl BridgeRuntime {
                 if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
                     backoff_ms = 250;
                     let _ = rt_ws.refresh_host_binding().await;
-                    // The hub dropped this client's registration when the previous
+                    // The hub dropped this client's registration(s) when the previous
                     // connection closed; register again before identifying (RC-4, OPUS-16).
                     match rt_ws.register_with_backend().await {
                         Ok(()) => rt_ws.registered.store(true, Ordering::SeqCst),
                         Err(e) => eprintln!("[oab-mcp] register: {e:#}"),
                     }
-                    if let Some(aid) = rt_ws.client_agent_id.read().await.clone() {
-                        let _ = ws
-                            .send(WsMsg::Text(
-                                json!({ "type": "identify", "agentId": aid })
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
+                    if let Some(frame) = rt_ws.identify_frame().await {
+                        let _ = ws.send(WsMsg::Text(frame.into())).await;
                     }
                     let mut hb = tokio::time::interval(Duration::from_secs(15));
                     loop {
                         tokio::select! {
                             _ = rt_ws.rebound.notified() => {
-                                if let Some(aid) = rt_ws.client_agent_id.read().await.clone() {
-                                    if ws.send(WsMsg::Text(json!({ "type": "identify", "agentId": aid }).to_string().into())).await.is_err() {
+                                if let Some(frame) = rt_ws.identify_frame().await {
+                                    if ws.send(WsMsg::Text(frame.into())).await.is_err() {
                                         break;
                                     }
                                 }
                             }
                             _ = hb.tick() => {
-                                if let Some(aid) = rt_ws.client_agent_id.read().await.clone() {
-                                    if ws.send(WsMsg::Text(json!({ "type": "identify", "agentId": aid }).to_string().into())).await.is_err() {
+                                if let Some(frame) = rt_ws.identify_frame().await {
+                                    if ws.send(WsMsg::Text(frame.into())).await.is_err() {
                                         break;
                                     }
                                 }
@@ -466,25 +588,60 @@ impl BridgeRuntime {
         });
     }
 
+    async fn resolve_caller_identity(&self, tool_name: &str, args: &Value) -> (Option<String>, Option<String>) {
+        // Explicit sender disambiguation for shared multi-session hosts (Antigravity / OpenCode):
+        // accepts either an exact owned `agentId` or an owned native `sessionId` (`cascadeId`),
+        // verified strictly against sessions owned by THIS BridgeRuntime.
+        let explicit = args
+            .get("fromAgentId")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                if tool_name == "session_info" || tool_name == "channel_inbox" {
+                    args.get("agentId").and_then(|v| v.as_str())
+                } else {
+                    None
+                }
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let fallback_proj = self.resolved_project_path.read().await.clone();
+        let name_for = |bound: Option<&BoundSession>| -> Option<String> {
+            bound
+                .and_then(|b| b.name.clone())
+                .or_else(|| {
+                    let p = bound
+                        .and_then(|b| b.project_path.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&fallback_proj);
+                    Some(
+                        Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("oab")
+                            .to_string(),
+                    )
+                })
+        };
+
+        if let Some(hint) = explicit {
+            let map = self.sessions.read().await;
+            if let Some(bound) = map.get(hint) {
+                return (Some(hint.to_string()), name_for(Some(bound)));
+            }
+            if let Some((aid, bound)) = map.iter().find(|(_, b)| b.session_id == hint) {
+                return (Some(aid.clone()), name_for(Some(bound)));
+            }
+        }
+
+        let caller_id = self.client_agent_id.read().await.clone();
+        let bound = self.native_session.read().await.clone();
+        (caller_id, name_for(bound.as_ref()))
+    }
+
     async fn delegate_to_backend_mcp(&self, name: &str, args: Value) -> Value {
         let url = format!("{}/mcp", self.opts.backend_url.trim_end_matches('/'));
-        let caller_id = self.client_agent_id.read().await.clone();
-        let proj_path_val = self.resolved_project_path.read().await.clone();
-        let caller_name = self
-            .native_session
-            .read()
-            .await
-            .as_ref()
-            .and_then(|b| b.name.clone())
-            .or_else(|| {
-                Some(
-                    Path::new(&proj_path_val)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("oab")
-                        .to_string(),
-                )
-            });
+        let (caller_id, caller_name) = self.resolve_caller_identity(name, &args).await;
 
         let mut req = self.http.post(url).json(&json!({
             "jsonrpc": "2.0",
@@ -496,10 +653,18 @@ impl BridgeRuntime {
             }
         }));
         if let Some(cid) = caller_id {
-            req = req.header("x-oab-agent-id", cid);
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&cid) {
+                req = req.header(oab_protocol::mcp::HEADER_AGENT_ID, hv);
+            }
         }
         if let Some(cname) = caller_name {
-            req = req.header("x-oab-agent-name", cname);
+            let encoded = oab_protocol::mcp::encode_header_utf8(&cname);
+            req = req.header(oab_protocol::mcp::HEADER_AGENT_NAME_ENCODED, encoded);
+            if oab_protocol::mcp::is_valid_ascii_header_value(&cname) {
+                if let Ok(hv) = reqwest::header::HeaderValue::from_str(&cname) {
+                    req = req.header(oab_protocol::mcp::HEADER_AGENT_NAME, hv);
+                }
+            }
         }
         match req.send().await {
             Ok(res) => {
@@ -602,7 +767,7 @@ where
                         "result": {
                             "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18"),
                             "capabilities": { "tools": { "listChanged": false } },
-                            "serverInfo": { "name": "open-agent-bridge", "version": "2.0.0" }
+                            "serverInfo": { "name": "open-agent-bridge", "version": env!("CARGO_PKG_VERSION") }
                         }
                     });
                     let _ = out_tx.send(resp.to_string()).await;
@@ -649,12 +814,26 @@ where
                             && res.get("isError").is_none()
                             && (args.get("name").is_some() || args.get("remarks").is_some())
                         {
-                            if let Some(bound) = rt.native_session.write().await.as_mut() {
-                                if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
-                                    bound.name = Some(n.to_string());
+                            let (target_aid, _) = rt.resolve_caller_identity(tool_name, &args).await;
+                            let primary_aid = rt.client_agent_id.read().await.clone();
+                            if let Some(ref tid) = target_aid {
+                                if let Some(bound) = rt.sessions.write().await.get_mut(tid) {
+                                    if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+                                        bound.name = Some(n.to_string());
+                                    }
+                                    if let Some(r) = args.get("remarks").and_then(|v| v.as_str()) {
+                                        bound.remarks = Some(r.to_string());
+                                    }
                                 }
-                                if let Some(r) = args.get("remarks").and_then(|v| v.as_str()) {
-                                    bound.remarks = Some(r.to_string());
+                            }
+                            if target_aid == primary_aid {
+                                if let Some(bound) = rt.native_session.write().await.as_mut() {
+                                    if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+                                        bound.name = Some(n.to_string());
+                                    }
+                                    if let Some(r) = args.get("remarks").and_then(|v| v.as_str()) {
+                                        bound.remarks = Some(r.to_string());
+                                    }
                                 }
                             }
                             if let Err(e) = rt.register_with_backend().await {
@@ -696,7 +875,7 @@ where
         }
     };
 
-    if let Some(aid) = runtime.client_agent_id.read().await.clone() {
+    for aid in runtime.active_agent_ids().await {
         let _ = runtime
             .http
             .delete(format!(
@@ -975,5 +1154,137 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(4), registered.notified())
             .await
             .expect("late-starting hub never received background registration from stdio");
+    }
+
+    #[tokio::test]
+    async fn multi_session_caller_identity_and_non_primary_delivery() {
+        let (base, seen) = ack_recorder().await;
+        let rt = BridgeRuntime::new(McpOptions {
+            backend_url: base,
+            project_path: "C:\\work\\proj".into(),
+            identity: "global".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        });
+        let owner = oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap();
+        let make_bound = |cid: &str, name: &str| BoundSession {
+            harness: "antigravity".into(),
+            session_id: cid.into(),
+            name: Some(name.into()),
+            remarks: None,
+            project_path: Some("C:\\work\\proj".into()),
+            transport: SessionTransport {
+                kind: "stdio".into(),
+                endpoint: None,
+            },
+            endpoint: oab_connectors::DeliveryEndpoint::AntigravityLs {
+                owner: owner.clone(),
+                url: "http://127.0.0.1:1".into(),
+                csrf: "csrf".into(),
+                cascade_id: cid.into(),
+            },
+            sidecar_path: None,
+        };
+        let aid_a = "client-antigravity-a";
+        let aid_b = "client-antigravity-b";
+        rt.sessions.write().await.insert(aid_a.into(), make_bound("cas-a", "Conv A"));
+        rt.sessions.write().await.insert(aid_b.into(), make_bound("cas-b", "Conv B"));
+        *rt.client_agent_id.write().await = Some(aid_b.into());
+        *rt.native_session.write().await = Some(make_bound("cas-b", "Conv B"));
+
+        // 1. Resolve explicit `fromAgentId` by raw cascadeId (`cas-a`) and exact owned `agentId`
+        let (resolved_by_cid, name_by_cid) = rt
+            .resolve_caller_identity("send", &json!({ "fromAgentId": "cas-a", "message": "hi" }))
+            .await;
+        assert_eq!(resolved_by_cid.as_deref(), Some(aid_a));
+        assert_eq!(name_by_cid.as_deref(), Some("Conv A"));
+
+        let (resolved_by_aid, _) = rt
+            .resolve_caller_identity("reply", &json!({ "fromAgentId": aid_a, "message": "hi" }))
+            .await;
+        assert_eq!(resolved_by_aid.as_deref(), Some(aid_a));
+
+        // 2. Unowned `fromAgentId` falls back to primary owned session (cannot spoof other agents)
+        let (resolved_spoof, _) = rt
+            .resolve_caller_identity("send", &json!({ "fromAgentId": "cas-foreign", "message": "hi" }))
+            .await;
+        assert_eq!(resolved_spoof.as_deref(), Some(aid_b));
+
+        // 3. Deliver incoming to non-primary `aid_a` -> accepted by `aid_a` (never rejected as rebound)
+        rt.deliver_incoming(message_to(aid_a), false).await.unwrap();
+        let acks = seen.lock().unwrap().clone();
+        assert!(
+            acks.iter()
+                .any(|a| a["actorId"] == aid_a && a["state"] == "delivered_to_bridge"),
+            "{acks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_to_backend_mcp_handles_non_ascii_caller_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_bg = Arc::clone(&captured);
+
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *cap_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let rt = BridgeRuntime::new(McpOptions {
+            backend_url: format!("http://{addr}"),
+            project_path: "C:\\work\\中文项目".into(),
+            identity: "global".into(),
+            host_pid: Some(std::process::id()),
+            auto_start_backend: false,
+        });
+        let owner = oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap();
+        let aid = "client-antigravity-unicode";
+        *rt.client_agent_id.write().await = Some(aid.into());
+        *rt.native_session.write().await = Some(BoundSession {
+            harness: "antigravity".into(),
+            session_id: "cas-unicode".into(),
+            name: Some("Fastsh 项目优化分析".into()),
+            remarks: None,
+            project_path: Some("C:\\work\\中文项目".into()),
+            transport: SessionTransport {
+                kind: "stdio".into(),
+                endpoint: None,
+            },
+            endpoint: oab_connectors::DeliveryEndpoint::AntigravityLs {
+                owner,
+                url: "http://127.0.0.1:1".into(),
+                csrf: "csrf".into(),
+                cascade_id: "cas-unicode".into(),
+            },
+            sidecar_path: None,
+        });
+
+        let res = rt.delegate_to_backend_mcp("list_agents", json!({})).await;
+        assert_ne!(res.get("isError").and_then(|v| v.as_bool()), Some(true), "{res}");
+        let raw_req = captured.lock().unwrap().clone();
+        let lower = raw_req.to_ascii_lowercase();
+        assert!(lower.contains("x-oab-agent-name-encoded:"), "{raw_req}");
+        assert!(!lower.contains("\nx-oab-agent-name:"), "{raw_req}");
+        let enc_line = raw_req
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("x-oab-agent-name-encoded:"))
+            .expect("missing encoded header");
+        let enc_val = enc_line.split_once(':').unwrap().1.trim();
+        assert_eq!(
+            oab_protocol::mcp::decode_header_utf8(enc_val).as_deref(),
+            Some("Fastsh 项目优化分析")
+        );
     }
 }

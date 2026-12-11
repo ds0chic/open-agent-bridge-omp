@@ -30,12 +30,22 @@ pub struct PipeDeliveryOutcome {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostInboxSessionInfo {
+    pub session_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPingReply {
     pub session_id: Option<String>,
     pub project_path: Option<String>,
     pub name: Option<String>,
+    #[serde(default)]
+    pub sessions: Vec<HostInboxSessionInfo>,
 }
 
 pub fn normalize_pipe_path(raw: &str) -> String {
@@ -284,10 +294,37 @@ pub async fn ping_host_inbox(socket_path: &str, owner: &ProcessOwner, timeout: D
         return None;
     }
     let v: Value = serde_json::from_str(&outcome.detail).ok()?;
+    let sessions: Vec<HostInboxSessionInfo> = v
+        .get("sessions")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let sid = item
+                        .get("sessionId")
+                        .or_else(|| item.get("id"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .or_else(|| item.get("title"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    Some(HostInboxSessionInfo {
+                        session_id: sid,
+                        name,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(HostPingReply {
         session_id: v.get("sessionId").and_then(|x| x.as_str()).map(Into::into),
         project_path: v.get("projectPath").and_then(|x| x.as_str()).map(Into::into),
         name: v.get("name").and_then(|x| x.as_str()).map(Into::into),
+        sessions,
     })
 }
 

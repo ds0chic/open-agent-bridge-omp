@@ -430,8 +430,15 @@ fn rc10_sidecar_requires_current_process_generation() {
     use crate::antigravity::{agy_conversation_path, read_agy_conversation, write_agy_conversation, AgyConversation};
     let dir = tempfile::tempdir().unwrap();
     let pid = std::process::id();
-    let mut record = AgyConversation { owner: oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap(),
-        url: "http://127.0.0.1:1".into(), csrf: "fixture".into(), cascade_id: "fixture-session".into(), project_path: None };
+    let mut record = AgyConversation {
+        owner: oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap(),
+        url: "http://127.0.0.1:1".into(),
+        csrf: "fixture".into(),
+        cascade_id: "fixture-session".into(),
+        project_path: None,
+        title: None,
+        last_seen_at: 0,
+    };
     write_agy_conversation(pid, &record, dir.path()).unwrap();
     assert_eq!(read_agy_conversation(pid, dir.path()).unwrap().cascade_id, "fixture-session");
     let file = agy_conversation_path(pid, dir.path());
@@ -523,4 +530,176 @@ fn r4_r3_06_omp_setup_preserves_extension_bytes_when_mcp_json_is_corrupt() {
     let req2 = project_req(&fresh, "team-a");
     assert!(OmpConnector.setup(&req2, bin, Some(&cdir)).is_err());
     assert!(!fresh.join(".omp/extensions/open-agent-bridge.ts").exists());
+}
+
+#[test]
+fn antigravity_multi_cascade_coexistence_and_gc() {
+    use crate::antigravity::{
+        agy_ls_credentials_path, agy_session_record_path, read_all_agy_conversations,
+        upsert_agy_session, write_agy_ls_credentials, AgyLsCredentials, AgySessionRecord,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let live_pid = std::process::id();
+    let live_owner = oab_sys::proc_tree::ProcessOwner::capture(live_pid).unwrap();
+
+    write_agy_ls_credentials(
+        live_pid,
+        &AgyLsCredentials {
+            owner: live_owner.clone(),
+            url: "http://127.0.0.1:41234".into(),
+            csrf: "csrf-shared".into(),
+        },
+        dir.path(),
+    )
+    .unwrap();
+
+    upsert_agy_session(
+        live_pid,
+        &AgySessionRecord {
+            owner: live_owner.clone(),
+            cascade_id: "cascade-a".into(),
+            project_path: Some("C:\\work\\proj-a".into()),
+            title: Some("Task A".into()),
+            last_seen_at: 100,
+        },
+        dir.path(),
+    )
+    .unwrap();
+    upsert_agy_session(
+        live_pid,
+        &AgySessionRecord {
+            owner: live_owner.clone(),
+            cascade_id: "cascade-b".into(),
+            project_path: Some("C:\\work\\proj-b".into()),
+            title: Some("Task B".into()),
+            last_seen_at: 200,
+        },
+        dir.path(),
+    )
+    .unwrap();
+
+    let all = read_all_agy_conversations(live_pid, dir.path());
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[0].cascade_id, "cascade-b");
+    assert_eq!(all[0].title.as_deref(), Some("Task B"));
+    assert_eq!(all[1].cascade_id, "cascade-a");
+    assert_eq!(all[1].csrf, "csrf-shared");
+
+    // Dead PID split sidecars must be cleaned by gc_stale while live ones stay untouched
+    let dead_pid = 999_991u32;
+    let dead_ls = agy_ls_credentials_path(dead_pid, dir.path());
+    let dead_sess = agy_session_record_path(dead_pid, "cascade-dead", dir.path());
+    std::fs::write(&dead_ls, "{}").unwrap();
+    std::fs::write(&dead_sess, "{}").unwrap();
+
+    let snap = SystemSnapshot {
+        runtime_dir: dir.path().to_path_buf(),
+        state_dir: dir.path().to_path_buf(),
+        claude_config_dir: dir.path().to_path_buf(),
+        grok_home_dir: dir.path().to_path_buf(),
+        identity: "global".into(),
+        proc_snap: oab_sys::proc_tree::ProcessSnapshot::default(),
+        pipes: std::collections::HashSet::new(),
+        live_agents: Vec::new(),
+    };
+    let removed = AntigravityConnector.gc_stale(&snap);
+    assert!(removed.iter().any(|p| p.contains("agy-ls-999991.json")), "{removed:?}");
+    assert!(removed.iter().any(|p| p.contains("agy-session-999991-")), "{removed:?}");
+    assert!(agy_ls_credentials_path(live_pid, dir.path()).exists());
+    assert!(agy_session_record_path(live_pid, "cascade-a", dir.path()).exists());
+    assert!(agy_session_record_path(live_pid, "cascade-b", dir.path()).exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn opencode_v2_multi_session_ping_and_discover() {
+    use oab_protocol::api::BridgeState;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pid = std::process::id();
+    let short_pipe = format!("open-agent-bridge-inbox-{pid}-testocv2");
+    let full_pipe = format!(r"\\.\pipe\{short_pipe}");
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&full_pipe)
+        .unwrap();
+
+    tokio::spawn(async move {
+        if server.connect().await.is_ok() {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut lines = BufReader::new(reader).lines();
+            if let Ok(Some(_)) = lines.next_line().await {
+                let pong = json!({
+                    "type": "pong",
+                    "sessionId": "ses-2",
+                    "name": "Tab Two",
+                    "projectPath": "C:\\proj\\demo",
+                    "sessions": [
+                        { "sessionId": "ses-2", "name": "Tab Two" },
+                        { "sessionId": "ses-1", "name": "Tab One" }
+                    ]
+                });
+                let _ = writer.write_all(format!("{pong}\n").as_bytes()).await;
+                let _ = writer.flush().await;
+            }
+        }
+    });
+
+    let owner = oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap();
+    let reply = oab_sys::pipe_io::ping_host_inbox(
+        &full_pipe,
+        &owner,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("pong parsed");
+    assert_eq!(reply.session_id.as_deref(), Some("ses-2"));
+    assert_eq!(reply.sessions.len(), 2);
+
+    // Prepare a second ping response for discover_local
+    let short_pipe2 = format!("open-agent-bridge-inbox-{pid}-testocv2b");
+    let full_pipe2 = format!(r"\\.\pipe\{short_pipe2}");
+    let server2 = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&full_pipe2)
+        .unwrap();
+    tokio::spawn(async move {
+        server2.connect().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(server2);
+        let mut lines = BufReader::new(reader).lines();
+        let _ = lines.next_line().await;
+        let pong = json!({
+            "type": "pong",
+            "sessionId": "ses-2",
+            "name": "Tab Two",
+            "projectPath": "C:\\proj\\demo",
+            "sessions": [
+                { "sessionId": "ses-2", "name": "Tab Two" },
+                { "sessionId": "ses-1", "name": "Tab One" }
+            ]
+        });
+        let _ = writer.write_all(format!("{pong}\n").as_bytes()).await;
+        let _ = writer.flush().await;
+    });
+
+    let mut pipes = std::collections::HashSet::new();
+    pipes.insert(short_pipe2);
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = SystemSnapshot {
+        runtime_dir: tmp.path().to_path_buf(),
+        state_dir: tmp.path().to_path_buf(),
+        claude_config_dir: tmp.path().to_path_buf(),
+        grok_home_dir: tmp.path().to_path_buf(),
+        identity: "global".into(),
+        proc_snap: oab_sys::proc_tree::ProcessSnapshot::capture(),
+        pipes,
+        live_agents: Vec::new(),
+    };
+    let found = OpenCodeConnector.discover_local(&snap).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].native_session_id.as_deref(), Some("ses-2"));
+    assert_eq!(found[1].native_session_id.as_deref(), Some("ses-1"));
+    assert_eq!(found[0].bridge_state, BridgeState::DroppedRecoverable);
+    assert_eq!(found[1].bridge_state, BridgeState::DroppedRecoverable);
 }

@@ -9,7 +9,10 @@ use oab_protocol::api::{
     ConnectorSetupRequest, DiscoveredSession, MetadataUpdateRequest, ReplyRequest,
     SendRequest,
 };
-use oab_protocol::mcp::{mcp_tool_definitions, JsonRpcRequest};
+use oab_protocol::mcp::{
+    decode_header_utf8, mcp_tool_definitions, JsonRpcRequest, HEADER_AGENT_ID, HEADER_AGENT_NAME,
+    HEADER_AGENT_NAME_ENCODED,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -23,7 +26,7 @@ pub fn router() -> Router<Arc<AppState>> {
 async fn handle_mcp_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({
         "name": "open-agent-bridge",
-        "version": "2.0.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "transport": "streamable-http",
         "endpoint": state.http_mcp_endpoint().await,
         "tools": mcp_tool_definitions().len(),
@@ -40,13 +43,19 @@ async fn handle_mcp_post(
     Json(payload): Json<Value>,
 ) -> Response {
     let caller_id = headers
-        .get("x-oab-agent-id")
+        .get(HEADER_AGENT_ID)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let caller_name = headers
-        .get("x-oab-agent-name")
+        .get(HEADER_AGENT_NAME_ENCODED)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .and_then(decode_header_utf8)
+        .or_else(|| {
+            headers
+                .get(HEADER_AGENT_NAME)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        });
 
     if let Some(arr) = payload.as_array() {
         let mut responses = Vec::new();
@@ -106,7 +115,7 @@ async fn handle_single_rpc(
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "open-agent-bridge", "version": "2.0.0" }
+                    "serverInfo": { "name": "open-agent-bridge", "version": env!("CARGO_PKG_VERSION") }
                 }
             })
         }),

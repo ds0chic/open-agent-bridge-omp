@@ -1853,3 +1853,137 @@ async fn r4_r3_01_opus_11_and_r3_03_auto_reply_destination_binding_and_session_i
     assert!(text.contains(&format!("\"identity\": \"{ID}\"")), "{text}");
     assert!(text.contains("\"name\": \"asker-renamed\""), "{text}");
 }
+
+/// Multi-session WS (`identify_sessions`) allows sibling sessions in the same desktop host
+/// (Antigravity multi-cascade / OpenCode 2.x) to coexist without retiring each other, while
+/// still enforcing AST-03 ownership isolation against other connections.
+#[tokio::test]
+async fn multi_session_identify_sessions_coexistence_and_ast03_isolation() {
+    let (base, state, _d) = server().await;
+    let c = reqwest::Client::new();
+    let aid_a = "client-antigravity-multi-a";
+    let aid_b = "client-antigravity-multi-b";
+    register(&c, &base, aid_a, "antigravity", "cas-multi-a", ID).await;
+    register(&c, &base, aid_b, "antigravity", "cas-multi-b", ID).await;
+
+    let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
+    let (mut ws1, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = text_frames(&mut ws1, Duration::from_millis(80)).await;
+
+    // Claim A, then claim [A, B] -> both must stay live on ws1!
+    ws1.send(WsMsg::Text(
+        json!({ "type": "identify_sessions", "agentIds": [aid_a] }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let _ = text_frames(&mut ws1, Duration::from_millis(80)).await;
+
+    ws1.send(WsMsg::Text(
+        json!({ "type": "identify_sessions", "agentIds": [aid_a, aid_b] }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let acks = text_frames(&mut ws1, Duration::from_millis(120)).await;
+    assert!(
+        acks.iter().any(|raw| {
+            serde_json::from_str::<Value>(raw).is_ok_and(|f| {
+                f["type"] == "identified_sessions"
+                    && f["agentIds"].as_array().is_some_and(|arr| arr.len() == 2)
+            })
+        }),
+        "{acks:?}"
+    );
+    assert!(state.is_agent_ws_live(aid_a).await);
+    assert!(state.is_agent_ws_live(aid_b).await);
+
+    // Send messages to BOTH A and B concurrently -> neither retired the other
+    let (code_a, body_a) = post_status(
+        &c,
+        format!("{base}/channel/messages"),
+        json!({ "fromAgentId": "sender-1", "toAgentId": aid_a, "content": "msg-for-a", "identity": ID }),
+    )
+    .await;
+    assert_eq!(code_a, 201, "{body_a}");
+    let (code_b, body_b) = post_status(
+        &c,
+        format!("{base}/channel/messages"),
+        json!({ "fromAgentId": "sender-1", "toAgentId": aid_b, "content": "msg-for-b", "identity": ID }),
+    )
+    .await;
+    assert_eq!(code_b, 201, "{body_b}");
+
+    let delivered = channel_frames(&mut ws1, Duration::from_millis(400)).await;
+    assert_eq!(delivered.len(), 2, "{delivered:?}");
+    assert!(delivered.iter().any(|m| m["data"]["toAgentId"] == aid_a && m["data"]["content"] == "msg-for-a"));
+    assert!(delivered.iter().any(|m| m["data"]["toAgentId"] == aid_b && m["data"]["content"] == "msg-for-b"));
+
+    // AST-03: second connection cannot steal aid_a via identify_sessions
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = text_frames(&mut ws2, Duration::from_millis(80)).await;
+    ws2.send(WsMsg::Text(
+        json!({ "type": "identify_sessions", "agentIds": [aid_a] }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let ws2_frames = text_frames(&mut ws2, Duration::from_millis(150)).await;
+    assert!(
+        ws2_frames
+            .iter()
+            .any(|raw| serde_json::from_str::<Value>(raw).is_ok_and(|f| f["type"] == "error")),
+        "{ws2_frames:?}"
+    );
+    assert!(state.is_agent_ws_live(aid_a).await);
+
+    // Updating ws1 set to [aid_a] retires aid_b while keeping aid_a live
+    ws1.send(WsMsg::Text(
+        json!({ "type": "identify_sessions", "agentIds": [aid_a] }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let _ = text_frames(&mut ws1, Duration::from_millis(120)).await;
+    assert!(state.is_agent_ws_live(aid_a).await);
+    assert!(!state.is_agent_ws_live(aid_b).await);
+}
+
+#[tokio::test]
+async fn mcp_post_decodes_encoded_utf8_caller_name() {
+    let (base, state, _d) = server().await;
+    let c = reqwest::Client::new();
+    let sender = "client-antigravity-cn-sender";
+    let receiver = "client-claude-cn-receiver";
+    register(&c, &base, sender, "antigravity", "cas-cn-1", ID).await;
+    register(&c, &base, receiver, "claude-code", "sid-cn-2", ID).await;
+
+    let mut ws_rx = identify(&base, receiver).await;
+    let encoded_name = oab_protocol::mcp::encode_header_utf8("Fastsh 项目优化分析");
+    let rpc = c
+        .post(format!("{base}/mcp"))
+        .header(oab_protocol::mcp::HEADER_AGENT_ID, sender)
+        .header(oab_protocol::mcp::HEADER_AGENT_NAME_ENCODED, &encoded_name)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "send",
+                "arguments": {
+                    "identity": ID,
+                    "target": receiver,
+                    "message": "hello unicode caller"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpc.status(), 200);
+    let body: Value = rpc.json().await.unwrap();
+    assert_ne!(body["result"]["isError"].as_bool(), Some(true), "{body}");
+
+    let frames = channel_frames(&mut ws_rx, Duration::from_millis(300)).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["data"]["fromAgentName"], "Fastsh 项目优化分析");
+    let conv_id = frames[0]["data"]["conversationId"].as_str().unwrap();
+    let conv = state.store.get_conversation(conv_id).unwrap().unwrap();
+    assert_eq!(conv.messages[0].from_agent_name.as_deref(), Some("Fastsh 项目优化分析"));
+}

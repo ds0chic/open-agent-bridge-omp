@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use oab_connectors::antigravity::{
-    agy_conversation_path, agy_need_attach_flag_path, agy_prompted_lock_path,
-    cascade_workspace_path, read_agy_conversation, write_agy_conversation, AgyConversation,
+    agy_need_attach_flag_path, agy_prompted_lock_path, cascade_metadata, read_agy_ls_credentials,
+    read_agy_session_record, upsert_agy_session, write_agy_ls_credentials, AgyLsCredentials,
+    AgySessionRecord,
 };
 use oab_connectors::ConnectorRegistry;
 use oab_protocol::api::ConnectorSetupRequest;
@@ -52,43 +53,65 @@ fn ls_target_from_env() -> Option<(String, String)> {
 fn record_agy_conversation(
     payload: &HookPayload,
     project_override: Option<String>,
-) -> (bool, Option<u32>) {
+    title_override: Option<String>,
+) -> (bool, Option<u32>, Option<String>) {
     let runtime_dir = session_runtime_dir();
     let agy_pid = agy_pid_of_hook();
     let env_target = ls_target_from_env();
-    let existing = agy_pid.and_then(|p| read_agy_conversation(p, &runtime_dir));
+    let existing_creds = agy_pid.and_then(|p| read_agy_ls_credentials(p, &runtime_dir));
 
-    let (url, csrf) = match env_target {
-        Some((u, c)) if !c.is_empty() => (u, c),
-        _ => match &existing {
-            Some(ex) => (ex.url.clone(), ex.csrf.clone()),
-            None => return (false, agy_pid),
+    let (Some(pid), (url, csrf), env_supplied_creds) = (match (agy_pid, env_target) {
+        (Some(p), Some((u, c))) if !c.is_empty() => (Some(p), (u, c), true),
+        (Some(p), _) => match &existing_creds {
+            Some(ex) => (Some(p), (ex.url.clone(), ex.csrf.clone()), false),
+            None => return (false, Some(p), None),
         },
+        (None, _) => return (false, None, None),
+    }) else {
+        return (false, agy_pid, None);
     };
+
+    let Some(owner) = oab_sys::proc_tree::ProcessOwner::capture(pid) else {
+        return (false, Some(pid), None);
+    };
+    if env_supplied_creds {
+        let creds = AgyLsCredentials {
+            owner: owner.clone(),
+            url,
+            csrf,
+        };
+        if let Err(e) = write_agy_ls_credentials(pid, &creds, &runtime_dir) {
+            eprintln!("[antigravity] could not write LS credentials: {e}");
+            return (false, Some(pid), None);
+        }
+    }
+
     let cascade_id = payload
         .conversation_id
         .clone()
         .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
         .filter(|s| !s.is_empty());
-    let (Some(pid), Some(cid)) = (agy_pid, cascade_id) else {
-        return (false, agy_pid);
+    let Some(cid) = cascade_id else {
+        return (false, Some(pid), None);
     };
+
+    let prev_rec = read_agy_session_record(pid, &cid, &runtime_dir);
     let project_path = project_override
         .or_else(|| payload.workspace_paths.as_ref().and_then(|w| w.first()).cloned())
-        .or_else(|| existing.and_then(|e| e.project_path));
-    let Some(owner) = oab_sys::proc_tree::ProcessOwner::capture(pid) else { return (false, Some(pid)); };
-    let conv = AgyConversation {
+        .or_else(|| prev_rec.as_ref().and_then(|r| r.project_path.clone()));
+    let title = title_override.or_else(|| prev_rec.and_then(|r| r.title));
+    let rec = AgySessionRecord {
         owner,
-        url,
-        csrf,
-        cascade_id: cid,
+        cascade_id: cid.clone(),
         project_path,
+        title,
+        last_seen_at: chrono::Utc::now().timestamp_millis(),
     };
-    match write_agy_conversation(pid, &conv, &runtime_dir) {
-        Ok(()) => (true, Some(pid)),
+    match upsert_agy_session(pid, &rec, &runtime_dir) {
+        Ok(()) => (true, Some(pid), Some(cid)),
         Err(e) => {
             eprintln!("[antigravity] could not record conversation: {e}");
-            (false, Some(pid))
+            (false, Some(pid), Some(cid))
         }
     }
 }
@@ -96,13 +119,17 @@ fn record_agy_conversation(
 pub async fn cmd_attach() -> Result<()> {
     let env_target = ls_target_from_env();
     let cascade_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
-    let project = match (env_target, cascade_id) {
-        (Some((url, csrf)), Some(cid)) => cascade_workspace_path(&url, &csrf, &cid).await,
-        _ => None,
+    let (project, title) = match (env_target, cascade_id) {
+        (Some((url, csrf)), Some(cid)) => cascade_metadata(&url, &csrf, &cid).await,
+        _ => (None, None),
     };
-    let (ok, _) = record_agy_conversation(&HookPayload::default(), project);
+    let (ok, _, cid_opt) = record_agy_conversation(&HookPayload::default(), project, title);
     if ok {
-        println!("open-agent-bridge: live delivery on for this agy session.");
+        let cid_note = cid_opt
+            .as_deref()
+            .map(|c| format!(" (cascadeId={c}; sibling conversations stay online)"))
+            .unwrap_or_default();
+        println!("open-agent-bridge: live delivery on for this agy session{cid_note}.");
         Ok(())
     } else {
         anyhow::bail!(
@@ -117,7 +144,9 @@ pub async fn cmd_hook_session_start(
     identity: &str,
 ) -> Result<()> {
     let payload = read_stdin_payload();
-    let (attached, _agy_pid) = record_agy_conversation(&payload, project_opt.clone());
+    let (attached, _agy_pid, recorded_cid) =
+        record_agy_conversation(&payload, project_opt.clone(), None);
+    let effective_cid = recorded_cid.or_else(|| payload.conversation_id.clone());
     let project = project_opt
         .or_else(|| payload.workspace_paths.as_ref().and_then(|w| w.first()).cloned())
         .unwrap_or_else(|| {
@@ -126,8 +155,16 @@ pub async fn cmd_hook_session_start(
                 .unwrap_or_default()
         });
 
-    let pending = fetch_pending_for_project(backend_url, &project, identity).await.len();
-    let out = build_session_start_output(pending, attached);
+    let pending = match effective_cid.as_deref() {
+        Some(cid) => fetch_pending_for_cascade(backend_url, Some(cid), identity)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0),
+        None => fetch_pending_for_project(backend_url, &project, identity)
+            .await
+            .len(),
+    };
+    let out = build_session_start_output_with_cascade(pending, attached, effective_cid.as_deref());
     print!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
@@ -138,14 +175,14 @@ pub async fn cmd_hook_stop(
     identity: &str,
 ) -> Result<()> {
     let payload = read_stdin_payload();
-    let (attached, agy_pid) = record_agy_conversation(&payload, project_opt);
+    let (attached, agy_pid, _) = record_agy_conversation(&payload, project_opt, None);
     let runtime_dir = session_runtime_dir();
     let should_prompt_reattach = if !attached {
         if let Some(pid) = agy_pid {
             let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
-            let conv_exists = agy_conversation_path(pid, &runtime_dir).exists();
+            let creds_exist = read_agy_ls_credentials(pid, &runtime_dir).is_some();
             let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
-            if (!conv_exists || need_flag.exists()) && !prompted_lock.exists() {
+            if (!creds_exist || need_flag.exists()) && !prompted_lock.exists() {
                 if let Some(p) = prompted_lock.parent() {
                     let _ = std::fs::create_dir_all(p);
                 }
@@ -177,6 +214,14 @@ pub async fn cmd_hook_stop(
 }
 
 pub fn build_session_start_output(pending: usize, attached: bool) -> Value {
+    build_session_start_output_with_cascade(pending, attached, None)
+}
+
+pub fn build_session_start_output_with_cascade(
+    pending: usize,
+    attached: bool,
+    cascade_id: Option<&str>,
+) -> Value {
     let mut notes = Vec::new();
     if !attached {
         notes.push(
@@ -184,6 +229,14 @@ pub fn build_session_start_output(pending: usize, attached: bool) -> Value {
              It lets messages from the user's other agents reach this session as they arrive."
                 .to_string(),
         );
+    } else if let Some(cid) = cascade_id.filter(|s| !s.is_empty()) {
+        // Provide the raw cascadeId (not a guessed hashed agentId) so shared multi-session MCP calls
+        // resolve deterministically via BridgeRuntime::resolve_caller_identity.
+        notes.push(format!(
+            "open-agent-bridge: this conversation's session id is `{cid}`. \
+             When multiple Antigravity conversations are open, pass `fromAgentId: \"{cid}\"` on `send`/`reply` \
+             (and `agentId: \"{cid}\"` on `channel_inbox`/`session_info`) so replies return to this conversation."
+        ));
     }
     if pending > 0 {
         notes.push(format!(
@@ -419,6 +472,12 @@ mod tests {
             .unwrap()
             .contains("2 pending"));
         assert_eq!(build_session_start_output(0, true), json!({}));
+
+        let with_cid = build_session_start_output_with_cascade(0, true, Some("cas-123"));
+        let steps_cid = with_cid["injectSteps"].as_array().unwrap();
+        assert_eq!(steps_cid.len(), 1);
+        let msg = steps_cid[0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("cas-123") && msg.contains("fromAgentId"), "{msg}");
     }
 
     #[test]

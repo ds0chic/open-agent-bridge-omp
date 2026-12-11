@@ -1,6 +1,53 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub const HEADER_AGENT_ID: &str = "x-oab-agent-id";
+pub const HEADER_AGENT_NAME: &str = "x-oab-agent-name";
+pub const HEADER_AGENT_NAME_ENCODED: &str = "x-oab-agent-name-encoded";
+
+/// RFC-3986-style percent-encoding for UTF-8 strings passed inside HTTP headers.
+pub fn encode_header_utf8(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Decodes a percent-encoded UTF-8 header value produced by [`encode_header_utf8`].
+pub fn decode_header_utf8(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1)? as char;
+            let lo = *bytes.get(i + 2)? as char;
+            let hex = [hi, lo];
+            let s: String = hex.iter().collect();
+            let val = u8::from_str_radix(&s, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Returns true if `raw` is a valid non-empty ASCII HTTP header value without leading/trailing spaces.
+pub fn is_valid_ascii_header_value(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with(' ')
+        && !raw.ends_with(' ')
+        && raw.bytes().all(|b| matches!(b, 0x20..=0x7E))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     #[serde(default)]
@@ -72,6 +119,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "sessionId": { "type": "string", "description": "Full native session id" },
                     "broadcast": { "type": "boolean", "description": "Broadcast to all live sessions in this identity" },
                     "message": { "type": "string" },
+                    "fromAgentId": { "type": "string", "description": "Optional explicit sender agentId (or native sessionId) when calling from a shared multi-session host like Antigravity or OpenCode" },
                     "autoHeal": { "type": "boolean", "description": "Opt-in: recover a dropped session with this exact id before sending (default false)" },
                     "expectsResponse": { "type": "boolean" },
                     "conversationId": { "type": "string" },
@@ -107,6 +155,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["message"],
                 "properties": {
                     "message": { "type": "string" },
+                    "fromAgentId": { "type": "string", "description": "Optional explicit sender agentId (or native sessionId) when calling from a shared multi-session host" },
                     "agentId": { "type": "string" },
                     "conversationId": { "type": "string" },
                     "replyTo": { "type": "string" },
@@ -227,4 +276,38 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_utf8_roundtrip_and_ascii_validation() {
+        let cases = [
+            "Fastsh 项目优化分析",
+            "YiCloud Test网页使用体验与租户管理 (fork #1)",
+            "🚀 agent\nline2\t!",
+            "plain-ascii_1.0~ok",
+            "",
+        ];
+        for raw in cases {
+            let enc = encode_header_utf8(raw);
+            assert!(
+                enc.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()),
+                "encoded header must be visible ASCII: {enc}"
+            );
+            assert_eq!(decode_header_utf8(&enc).as_deref(), Some(raw));
+        }
+        assert!(decode_header_utf8("%ZZ").is_none());
+        assert!(decode_header_utf8("%2").is_none());
+        assert!(decode_header_utf8("%FF%FE").is_none());
+
+        assert!(is_valid_ascii_header_value("ascii name"));
+        assert!(!is_valid_ascii_header_value(""));
+        assert!(!is_valid_ascii_header_value(" leading"));
+        assert!(!is_valid_ascii_header_value("trailing "));
+        assert!(!is_valid_ascii_header_value("Fastsh 项目优化分析"));
+        assert!(!is_valid_ascii_header_value("line1\nline2"));
+    }
 }

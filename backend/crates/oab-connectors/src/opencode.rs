@@ -9,16 +9,135 @@ use oab_protocol::api::{
     HarnessDescriptor,
 };
 use oab_protocol::compat::{short_id_of, SessionTransport};
-use oab_sys::pipe_io::{ping_host_inbox, request_ndjson_ack};
+use oab_sys::pipe_io::{ping_host_inbox, request_ndjson_ack, HostInboxSessionInfo, HostPingReply};
 #[cfg(not(windows))]
 use oab_sys::proc_tree::session_runtime_dir;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub struct OpenCodeConnector;
+
+fn norm_dir_key(dir: &str) -> String {
+    let slashed = dir.replace('\\', "/");
+    let trimmed = slashed.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sessions_from_pong(pong: &HostPingReply) -> Vec<HostInboxSessionInfo> {
+    let mut out: Vec<HostInboxSessionInfo> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(primary) = pong.session_id.as_deref().filter(|s| !s.is_empty()) {
+        let primary_name = pong.name.clone().or_else(|| {
+            pong.sessions
+                .iter()
+                .find(|s| s.session_id == primary)
+                .and_then(|s| s.name.clone())
+        });
+        seen.insert(primary.to_string());
+        out.push(HostInboxSessionInfo {
+            session_id: primary.to_string(),
+            name: primary_name,
+        });
+    }
+    for s in &pong.sessions {
+        if !s.session_id.is_empty() && seen.insert(s.session_id.clone()) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+async fn resolve_host_pipe_and_pong(
+    host_pid: u32,
+    project_path: Option<&str>,
+    owner: &ProcessOwner,
+) -> Option<(String, HostPingReply)> {
+    // 1. Exact directory-hashed pipe first (fast path)
+    if let Some(dir) = project_path.filter(|d| !d.is_empty()) {
+        let exact = opencode_inbox_pipe(host_pid, Some(dir));
+        if pipe_exists(&exact) {
+            if let Some(pong) = ping_host_inbox(&exact, owner, Duration::from_millis(500)).await {
+                return Some((exact, pong));
+            }
+        }
+    }
+
+    // 2. Scan all inbox pipes owned by `host_pid` (handles Windows drive-case / trailing-slash differences
+    //    between OpenCode 2.x `ctx.location.directory` and MCP `roots[0]` / cwd).
+    let prefix = format!("open-agent-bridge-inbox-{host_pid}-");
+    let want_key = project_path
+        .filter(|d| !d.is_empty())
+        .map(norm_dir_key);
+    let mut fallback_hit: Option<(String, HostPingReply)> = None;
+    let mut candidate_count = 0usize;
+
+    for candidate in list_host_inbox_pipes(host_pid, &prefix) {
+        let Some(pong) = ping_host_inbox(&candidate, owner, Duration::from_millis(500)).await else {
+            continue;
+        };
+        candidate_count += 1;
+        if let (Some(want), Some(got)) = (&want_key, pong.project_path.as_deref()) {
+            if norm_dir_key(got) == *want {
+                return Some((candidate, pong));
+            }
+        }
+        if fallback_hit.is_none() {
+            fallback_hit = Some((candidate, pong));
+        }
+    }
+    if candidate_count == 1 {
+        return fallback_hit;
+    }
+
+    // 3. Unscoped legacy pipe fallback
+    let plain = opencode_inbox_pipe(host_pid, None);
+    if pipe_exists(&plain) {
+        if let Some(pong) = ping_host_inbox(&plain, owner, Duration::from_millis(500)).await {
+            return Some((plain, pong));
+        }
+    }
+    None
+}
+
+fn list_host_inbox_pipes(host_pid: u32, win_prefix: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let _ = host_pid;
+        let low_prefix = win_prefix.to_lowercase();
+        oab_sys::proc_tree::list_named_pipes()
+            .into_iter()
+            .filter(|p| p.to_lowercase().starts_with(&low_prefix))
+            .map(|p| format!(r"\\.\pipe\{p}"))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win_prefix;
+        let sock_prefix = format!("inbox-{host_pid}-");
+        let Ok(entries) = std::fs::read_dir(session_runtime_dir()) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with(&sock_prefix) && name.ends_with(".sock") {
+                    Some(e.path().display().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
 
 pub fn opencode_inbox_pipe(host_pid: u32, directory: Option<&str>) -> String {
     let scope = directory
@@ -61,11 +180,11 @@ impl HarnessConnector for OpenCodeConnector {
         let installed = global_plugin.exists();
         HarnessDescriptor {
             id: "opencode".into(),
-            display_name: "OpenCode (1.x / 2.x)".into(),
+            display_name: "OpenCode (2.x / 1.x)".into(),
             connector_mode: ConnectorMode::HostPluginPipe,
             plain_mcp_supported: false,
-            plain_mcp_limitation: "OpenCode 不通过普通 MCP 接收新任务；必须由进程内插件订阅 session 事件并把队列提示喂入活跃会话。".into(),
-            wake_mechanism: "宿主插件监听按项目哈希隔离的 Named Pipe 并自动注册本地 MCP。".into(),
+            plain_mcp_limitation: "OpenCode 不通过普通 MCP 接收新任务；必须由进程内插件订阅 session 事件并通过 ctx.session.prompt（v2）/ promptAsync（v1）把消息喂入目标会话。".into(),
+            wake_mechanism: "宿主插件按目录哈希监听 Named Pipe，自动注册本地 MCP，支持 OpenCode 2.x 多目录隔离、启动会话预发现与同目录多会话共存。".into(),
             setup_command: "oab setup opencode".into(),
             installed,
             status_detail: if installed {
@@ -82,35 +201,51 @@ impl HarnessConnector for OpenCodeConnector {
         lower == "opencode" || lower.contains("opencode")
     }
 
+    fn supports_multi_session(&self) -> bool {
+        true
+    }
+
     fn resolve_host_session<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Option<BoundSession>> {
+        Box::pin(async move { self.resolve_host_sessions(ctx).await.into_iter().next() })
+    }
+
+    fn resolve_host_sessions<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Vec<BoundSession>> {
         Box::pin(async move {
-            let pipe_scoped = ctx
+            let Some(owner) = ProcessOwner::capture(ctx.host_pid) else {
+                return Vec::new();
+            };
+            let Some((pipe, pong)) =
+                resolve_host_pipe_and_pong(ctx.host_pid, ctx.project_path.as_deref(), &owner).await
+            else {
+                return Vec::new();
+            };
+            let sessions = sessions_from_pong(&pong);
+            let effective_project = pong
                 .project_path
-                .as_deref()
-                .map(|d| opencode_inbox_pipe(ctx.host_pid, Some(d)));
-            let pipe_plain = opencode_inbox_pipe(ctx.host_pid, None);
-            let pipe = pipe_scoped
-                .filter(|p| pipe_exists(p))
-                .or_else(|| pipe_exists(&pipe_plain).then_some(pipe_plain))?;
-            let owner = ProcessOwner::capture(ctx.host_pid)?;
-            let sid = ping_host_inbox(&pipe, &owner, Duration::from_millis(500)).await?.session_id?;
-            Some(BoundSession {
-                harness: "opencode".into(),
-                session_id: sid.clone(),
-                name: None,
-                remarks: None,
-                project_path: ctx.project_path.clone(),
-                transport: SessionTransport {
-                    kind: "socket".into(),
-                    endpoint: Some(pipe.clone()),
-                },
-                endpoint: DeliveryEndpoint::HostInboxPipe {
-                    owner,
-                    pipe,
-                    session_id: sid,
-                },
-                sidecar_path: None,
-            })
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| ctx.project_path.clone());
+
+            sessions
+                .into_iter()
+                .map(|s| BoundSession {
+                    harness: "opencode".into(),
+                    session_id: s.session_id.clone(),
+                    name: s.name,
+                    remarks: None,
+                    project_path: effective_project.clone(),
+                    transport: SessionTransport {
+                        kind: "socket".into(),
+                        endpoint: Some(pipe.clone()),
+                    },
+                    endpoint: DeliveryEndpoint::HostInboxPipe {
+                        owner: owner.clone(),
+                        pipe: pipe.clone(),
+                        session_id: s.session_id,
+                    },
+                    sidecar_path: None,
+                })
+                .collect()
         })
     }
 
@@ -162,70 +297,91 @@ impl HarnessConnector for OpenCodeConnector {
                 let full_pipe = format!(r"\\.\pipe\{pipe}");
                 let Some(owner) = ProcessOwner::capture(pid) else { continue };
                 let Some(pong) = ping_host_inbox(&full_pipe, &owner, Duration::from_millis(500)).await else { continue };
-                let project_path = pong.project_path.unwrap_or_default();
+                let project_path = pong.project_path.clone().unwrap_or_default();
                 let project_name = Path::new(&project_path)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("opencode")
                     .to_string();
-                let Some(sid) = pong.session_id else { continue };
-                let live = snap.find_live_by_pid("opencode", pid);
-                if let Some(live_entry) = live {
-                    let reg = &live_entry.registration;
-                    out.push(DiscoveredSession {
-                        short_id: short_id_of(&reg.agent_id),
-                        agent_id: Some(reg.agent_id.clone()),
-                        harness: "opencode".into(),
-                        harness_display: "OpenCode".into(),
-                        native_session_id: Some(sid),
-                        name: reg.session.as_ref().and_then(|s| s.name.clone()),
-                        remarks: reg.session.as_ref().and_then(|s| s.remarks.clone()),
-                        identity: snap.identity.clone(),
-                        project_path: reg.project_path.clone(),
-                        project_name: reg.project_name.clone(),
-                        pid: reg.pid.or(Some(pid)),
-                        host_pid: Some(pid),
-                        process_chain: snap.chain_for(Some(pid)),
-                        bridge_state: if reg.url == "surrogate://hub" {
-                            BridgeState::SurrogateOnline
-                        } else {
-                            BridgeState::Online
-                        },
-                        healable: false,
-                        heal_reason: None,
-                        endpoint_hint: Some(full_pipe),
-                        sidecar_path: None,
-                        ws_connected: true,
-                        healthy: true,
-                        peer_id: None,
-                        peer_display_name: None,
-                    });
-                } else {
-                    out.push(DiscoveredSession {
-                        short_id: short_id_of(&sid),
-                        agent_id: None,
-                        harness: "opencode".into(),
-                        harness_display: "OpenCode".into(),
-                        native_session_id: Some(sid),
-                        name: pong.name,
-                        remarks: None,
-                        identity: snap.identity.clone(),
-                        project_path,
-                        project_name,
-                        pid: Some(pid),
-                        host_pid: Some(pid),
-                        process_chain: snap.chain_for(Some(pid)),
-                        bridge_state: BridgeState::DroppedRecoverable,
-                        healable: true,
-                        heal_reason: Some("OpenCode inbox pipe is live; can mount Hub surrogate".into()),
-                        endpoint_hint: Some(full_pipe),
-                        sidecar_path: None,
-                        ws_connected: false,
-                        healthy: false,
-                        peer_id: None,
-                        peer_display_name: None,
-                    });
+                let pipe_sessions = sessions_from_pong(&pong);
+                for sess in pipe_sessions {
+                    let sid = sess.session_id;
+                    // Match strictly by native session_id (not just PID), because OpenCode 2.x hosts
+                    // multiple directories and multiple sessions inside a single server PID!
+                    let live = snap.find_live_session("opencode", &sid);
+                    if let Some(live_entry) = live {
+                        let reg = &live_entry.registration;
+                        out.push(DiscoveredSession {
+                            short_id: short_id_of(&reg.agent_id),
+                            agent_id: Some(reg.agent_id.clone()),
+                            harness: "opencode".into(),
+                            harness_display: "OpenCode".into(),
+                            native_session_id: Some(sid),
+                            name: reg
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.name.clone())
+                                .or(sess.name),
+                            remarks: reg.session.as_ref().and_then(|s| s.remarks.clone()),
+                            identity: snap.identity.clone(),
+                            project_path: if project_path.is_empty() {
+                                reg.project_path.clone()
+                            } else {
+                                project_path.clone()
+                            },
+                            project_name: if project_name == "opencode"
+                                && !reg.project_name.is_empty()
+                            {
+                                reg.project_name.clone()
+                            } else {
+                                project_name.clone()
+                            },
+                            pid: reg.pid.or(Some(pid)),
+                            host_pid: Some(pid),
+                            process_chain: snap.chain_for(Some(pid)),
+                            bridge_state: if reg.url == "surrogate://hub" {
+                                BridgeState::SurrogateOnline
+                            } else {
+                                BridgeState::Online
+                            },
+                            healable: false,
+                            heal_reason: None,
+                            endpoint_hint: Some(full_pipe.clone()),
+                            sidecar_path: None,
+                            ws_connected: true,
+                            healthy: true,
+                            peer_id: None,
+                            peer_display_name: None,
+                        });
+                    } else {
+                        out.push(DiscoveredSession {
+                            short_id: short_id_of(&sid),
+                            agent_id: None,
+                            harness: "opencode".into(),
+                            harness_display: "OpenCode".into(),
+                            native_session_id: Some(sid),
+                            name: sess.name,
+                            remarks: None,
+                            identity: snap.identity.clone(),
+                            project_path: project_path.clone(),
+                            project_name: project_name.clone(),
+                            pid: Some(pid),
+                            host_pid: Some(pid),
+                            process_chain: snap.chain_for(Some(pid)),
+                            bridge_state: BridgeState::DroppedRecoverable,
+                            healable: true,
+                            heal_reason: Some(
+                                "OpenCode inbox pipe is live; can mount Hub surrogate".into(),
+                            ),
+                            endpoint_hint: Some(full_pipe.clone()),
+                            sidecar_path: None,
+                            ws_connected: false,
+                            healthy: false,
+                            peer_id: None,
+                            peer_display_name: None,
+                        });
+                    }
                 }
             }
             out

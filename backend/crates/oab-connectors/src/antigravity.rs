@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 const LS_SERVICE: &str = "exa.language_server_pb.LanguageServerService";
+const MAX_AGY_SESSIONS_PER_LS: usize = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +31,37 @@ pub struct AgyConversation {
     pub cascade_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
+/// Shared Antigravity Language Server credentials for one `language_server` process.
+/// Stored once per `ls_pid` in `agy-ls-{ls_pid}.json` so concurrent conversations
+/// share `(url, csrf)` without overwriting each other's `cascadeId`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyLsCredentials {
+    #[serde(flatten)]
+    pub owner: ProcessOwner,
+    pub url: String,
+    pub csrf: String,
+}
+
+/// Per-conversation sidecar record stored in `agy-session-{ls_pid}-{safe_key}.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySessionRecord {
+    #[serde(flatten)]
+    pub owner: ProcessOwner,
+    pub cascade_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub last_seen_at: i64,
 }
 
 pub struct AntigravityConnector;
@@ -42,8 +76,34 @@ fn is_live_agy_ls(snap: &SystemSnapshot, pid: u32) -> bool {
     })
 }
 
+fn safe_session_file_key(cascade_id: &str) -> String {
+    if !cascade_id.is_empty()
+        && cascade_id.len() <= 80
+        && cascade_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        cascade_id.to_string()
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(cascade_id.as_bytes());
+        hex::encode(hasher.finalize())[..24].to_string()
+    }
+}
+
 pub fn agy_conversation_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(format!("agy-{agy_pid}.json"))
+}
+
+pub fn agy_ls_credentials_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(format!("agy-ls-{agy_pid}.json"))
+}
+
+pub fn agy_session_record_path(agy_pid: u32, cascade_id: &str, runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(format!(
+        "agy-session-{agy_pid}-{}.json",
+        safe_session_file_key(cascade_id)
+    ))
 }
 
 pub fn agy_prompted_lock_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
@@ -54,13 +114,167 @@ pub fn agy_need_attach_flag_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(format!("agy-need-attach-{agy_pid}.flag"))
 }
 
-pub fn read_agy_conversation(agy_pid: u32, runtime_dir: &Path) -> Option<AgyConversation> {
+pub fn read_agy_ls_credentials(agy_pid: u32, runtime_dir: &Path) -> Option<AgyLsCredentials> {
+    if let Ok(raw) = std::fs::read_to_string(agy_ls_credentials_path(agy_pid, runtime_dir)) {
+        if let Ok(parsed) = serde_json::from_str::<AgyLsCredentials>(&raw) {
+            if parsed.owner.is_current(agy_pid) && !parsed.url.is_empty() && !parsed.csrf.is_empty()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    // Backwards-compatible fallback: read LS credentials from legacy single-slot `agy-{pid}.json`
     let raw = std::fs::read_to_string(agy_conversation_path(agy_pid, runtime_dir)).ok()?;
     let parsed: AgyConversation = serde_json::from_str(&raw).ok()?;
-    if !parsed.owner.is_current(agy_pid) || parsed.url.is_empty() || parsed.csrf.is_empty() || parsed.cascade_id.is_empty() {
+    if !parsed.owner.is_current(agy_pid) || parsed.url.is_empty() || parsed.csrf.is_empty() {
+        return None;
+    }
+    Some(AgyLsCredentials {
+        owner: parsed.owner,
+        url: parsed.url,
+        csrf: parsed.csrf,
+    })
+}
+
+pub fn write_agy_ls_credentials(
+    agy_pid: u32,
+    creds: &AgyLsCredentials,
+    runtime_dir: &Path,
+) -> std::io::Result<()> {
+    let path = agy_ls_credentials_path(agy_pid, runtime_dir);
+    oab_sys::private_file::replace(&path, &serde_json::to_vec(creds)?)?;
+    let _ = std::fs::remove_file(agy_need_attach_flag_path(agy_pid, runtime_dir));
+    Ok(())
+}
+
+pub fn read_agy_session_record(
+    agy_pid: u32,
+    cascade_id: &str,
+    runtime_dir: &Path,
+) -> Option<AgySessionRecord> {
+    let raw = std::fs::read_to_string(agy_session_record_path(agy_pid, cascade_id, runtime_dir))
+        .ok()?;
+    let parsed: AgySessionRecord = serde_json::from_str(&raw).ok()?;
+    if !parsed.owner.is_current(agy_pid) || parsed.cascade_id.is_empty() {
         return None;
     }
     Some(parsed)
+}
+
+pub fn upsert_agy_session(
+    agy_pid: u32,
+    rec: &AgySessionRecord,
+    runtime_dir: &Path,
+) -> std::io::Result<()> {
+    let path = agy_session_record_path(agy_pid, &rec.cascade_id, runtime_dir);
+    oab_sys::private_file::replace(&path, &serde_json::to_vec(rec)?)?;
+    prune_excess_agy_sessions(agy_pid, &rec.cascade_id, runtime_dir);
+    Ok(())
+}
+
+fn prune_excess_agy_sessions(agy_pid: u32, keep_cascade_id: &str, runtime_dir: &Path) {
+    let prefix = format!("agy-session-{agy_pid}-");
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    let mut records: Vec<(i64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !fname.starts_with(&prefix) || !fname.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<AgySessionRecord>(&raw) {
+                records.push((parsed.last_seen_at, parsed.cascade_id, path));
+            }
+        }
+    }
+    if records.len() <= MAX_AGY_SESSIONS_PER_LS {
+        return;
+    }
+    records.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, cid, path) in records.into_iter().skip(MAX_AGY_SESSIONS_PER_LS) {
+        if cid != keep_cascade_id {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Read all live Antigravity conversations attached to `agy_pid`, sorted most-recently-seen first.
+pub fn read_all_agy_conversations(agy_pid: u32, runtime_dir: &Path) -> Vec<AgyConversation> {
+    let Some(creds) = read_agy_ls_credentials(agy_pid, runtime_dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("agy-session-{agy_pid}-");
+    let mut by_cid: HashMap<String, AgyConversation> = HashMap::new();
+
+    if let Ok(entries) = std::fs::read_dir(runtime_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.starts_with(&prefix) || !fname.ends_with(".json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<AgySessionRecord>(&raw) else {
+                continue;
+            };
+            if !rec.owner.is_current(agy_pid) || rec.cascade_id.is_empty() {
+                continue;
+            }
+            by_cid.insert(
+                rec.cascade_id.clone(),
+                AgyConversation {
+                    owner: creds.owner.clone(),
+                    url: creds.url.clone(),
+                    csrf: creds.csrf.clone(),
+                    cascade_id: rec.cascade_id,
+                    project_path: rec.project_path,
+                    title: rec.title,
+                    last_seen_at: rec.last_seen_at,
+                },
+            );
+        }
+    }
+
+    // Include legacy single-slot `agy-{pid}.json` when its cascade isn't already in split records.
+    if let Ok(raw) = std::fs::read_to_string(agy_conversation_path(agy_pid, runtime_dir)) {
+        if let Ok(legacy) = serde_json::from_str::<AgyConversation>(&raw) {
+            if legacy.owner.is_current(agy_pid)
+                && !legacy.cascade_id.is_empty()
+                && !by_cid.contains_key(&legacy.cascade_id)
+            {
+                by_cid.insert(
+                    legacy.cascade_id.clone(),
+                    AgyConversation {
+                        owner: creds.owner.clone(),
+                        url: creds.url.clone(),
+                        csrf: creds.csrf.clone(),
+                        cascade_id: legacy.cascade_id,
+                        project_path: legacy.project_path,
+                        title: legacy.title,
+                        last_seen_at: legacy.last_seen_at,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut out: Vec<AgyConversation> = by_cid.into_values().collect();
+    out.sort_by(|a, b| {
+        b.last_seen_at
+            .cmp(&a.last_seen_at)
+            .then_with(|| a.cascade_id.cmp(&b.cascade_id))
+    });
+    out
+}
+
+pub fn read_agy_conversation(agy_pid: u32, runtime_dir: &Path) -> Option<AgyConversation> {
+    read_all_agy_conversations(agy_pid, runtime_dir)
+        .into_iter()
+        .next()
 }
 
 pub fn write_agy_conversation(
@@ -68,9 +282,27 @@ pub fn write_agy_conversation(
     conv: &AgyConversation,
     runtime_dir: &Path,
 ) -> std::io::Result<()> {
+    let creds = AgyLsCredentials {
+        owner: conv.owner.clone(),
+        url: conv.url.clone(),
+        csrf: conv.csrf.clone(),
+    };
+    write_agy_ls_credentials(agy_pid, &creds, runtime_dir)?;
+    let rec = AgySessionRecord {
+        owner: conv.owner.clone(),
+        cascade_id: conv.cascade_id.clone(),
+        project_path: conv.project_path.clone(),
+        title: conv.title.clone(),
+        last_seen_at: if conv.last_seen_at > 0 {
+            conv.last_seen_at
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        },
+    };
+    upsert_agy_session(agy_pid, &rec, runtime_dir)?;
+    // Keep legacy `agy-{pid}.json` updated as well for backwards compatibility with older callers/tests.
     let path = agy_conversation_path(agy_pid, runtime_dir);
     oab_sys::private_file::replace(&path, &serde_json::to_vec(conv)?)?;
-    let _ = std::fs::remove_file(agy_need_attach_flag_path(agy_pid, runtime_dir));
     Ok(())
 }
 
@@ -119,27 +351,46 @@ pub async fn probe_ls_alive(url: &str, csrf: &str) -> bool {
     .is_ok()
 }
 
-pub async fn cascade_workspace_path(url: &str, csrf: &str, cascade_id: &str) -> Option<String> {
+pub async fn cascade_metadata(
+    url: &str,
+    csrf: &str,
+    cascade_id: &str,
+) -> (Option<String>, Option<String>) {
+    let mut workspace: Option<String> = None;
+    let mut title: Option<String> = None;
     if let Ok(resp) = ls_rpc(url, csrf, "GetAllCascadeTrajectories", json!({})).await {
-        if let Some(uri) = resp
+        if let Some(summary_obj) = resp
             .get("trajectorySummaries")
             .and_then(|s| s.get(cascade_id))
-            .and_then(|t| t.get("workspaces"))
-            .and_then(|w| w.get(0))
-            .and_then(|w| w.get("workspaceFolderAbsoluteUri"))
-            .and_then(|u| u.as_str())
         {
-            if let Some(path) = decode_file_uri(uri) {
-                return Some(path);
+            title = summary_obj
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(uri) = summary_obj
+                .get("workspaces")
+                .and_then(|w| w.get(0))
+                .and_then(|w| w.get("workspaceFolderAbsoluteUri"))
+                .and_then(|u| u.as_str())
+            {
+                workspace = decode_file_uri(uri);
             }
         }
     }
-    if let Ok(info) = ls_rpc(url, csrf, "GetWorkspaceInfos", json!({})).await {
-        if let Some(home) = info.get("homeDirPath").and_then(|h| h.as_str()) {
-            return Some(home.to_string());
+    if workspace.is_none() {
+        if let Ok(info) = ls_rpc(url, csrf, "GetWorkspaceInfos", json!({})).await {
+            if let Some(home) = info.get("homeDirPath").and_then(|h| h.as_str()) {
+                workspace = Some(home.to_string());
+            }
         }
     }
-    None
+    (workspace, title)
+}
+
+pub async fn cascade_workspace_path(url: &str, csrf: &str, cascade_id: &str) -> Option<String> {
+    cascade_metadata(url, csrf, cascade_id).await.0
 }
 
 fn decode_file_uri(uri: &str) -> Option<String> {
@@ -236,7 +487,7 @@ impl HarnessConnector for AntigravityConnector {
             connector_mode: ConnectorMode::HookHandshakeRpc,
             plain_mcp_supported: false,
             plain_mcp_limitation: "Language Server 的 SendUserCascadeMessage 校验 x-codeium-csrf-token，且只有 Agent 执行终端命令才注入该 CSRF Token；普通 MCP 与 Hook 均拿不到。".into(),
-            wake_mechanism: "插件注入 SessionStart + Stop Hook（支持 LS 重启后单次自动重连提示），由 Agent 执行 `oab antigravity attach` 写入 agy-<lsPid>.json。".into(),
+            wake_mechanism: "插件注入 SessionStart + Stop Hook（支持 LS 重启后单次自动重连提示），由 Agent 执行 `oab antigravity attach` 写入共享凭据 `agy-ls-<lsPid>.json` 与多对话记录 `agy-session-<lsPid>-<cascadeId>.json`（同进程多对话共存互不顶号）。".into(),
             setup_command: "oab setup antigravity".into(),
             installed,
             status_detail: if installed {
@@ -256,32 +507,50 @@ impl HarnessConnector for AntigravityConnector {
             || lower.contains("antigravity")
     }
 
+    fn supports_multi_session(&self) -> bool {
+        true
+    }
+
     fn resolve_host_session<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Option<BoundSession>> {
+        Box::pin(async move { self.resolve_host_sessions(ctx).await.into_iter().next() })
+    }
+
+    fn resolve_host_sessions<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Vec<BoundSession>> {
         Box::pin(async move {
-            let runtime_dir = session_runtime_dir();
-            let path = agy_conversation_path(ctx.host_pid, &runtime_dir);
-            let conv = read_agy_conversation(ctx.host_pid, &runtime_dir)?;
             if !ctx.proc_snap.is_alive(ctx.host_pid) {
-                return None;
+                return Vec::new();
             }
-            Some(BoundSession {
-                harness: "antigravity".into(),
-                session_id: conv.cascade_id.clone(),
-                name: None,
-                remarks: None,
-                project_path: conv.project_path.clone(),
-                transport: SessionTransport {
-                    kind: "stdio".into(),
-                    endpoint: None,
-                },
-                endpoint: DeliveryEndpoint::AntigravityLs {
-                    owner: conv.owner,
-                    url: conv.url,
-                    csrf: conv.csrf,
-                    cascade_id: conv.cascade_id,
-                },
-                sidecar_path: Some(path),
-            })
+            let runtime_dir = session_runtime_dir();
+            let convs = read_all_agy_conversations(ctx.host_pid, &runtime_dir);
+            convs
+                .into_iter()
+                .map(|conv| {
+                    let sidecar = agy_session_record_path(ctx.host_pid, &conv.cascade_id, &runtime_dir);
+                    let sidecar_path = if sidecar.exists() {
+                        Some(sidecar)
+                    } else {
+                        Some(agy_conversation_path(ctx.host_pid, &runtime_dir))
+                    };
+                    BoundSession {
+                        harness: "antigravity".into(),
+                        session_id: conv.cascade_id.clone(),
+                        name: conv.title,
+                        remarks: None,
+                        project_path: conv.project_path,
+                        transport: SessionTransport {
+                            kind: "stdio".into(),
+                            endpoint: None,
+                        },
+                        endpoint: DeliveryEndpoint::AntigravityLs {
+                            owner: conv.owner,
+                            url: conv.url,
+                            csrf: conv.csrf,
+                            cascade_id: conv.cascade_id,
+                        },
+                        sidecar_path,
+                    }
+                })
+                .collect()
         })
     }
 
@@ -325,22 +594,40 @@ impl HarnessConnector for AntigravityConnector {
             let mut out = Vec::new();
             let mut covered_ls_pids: HashSet<u32> = HashSet::new();
 
+            let mut candidate_ls_pids: HashSet<u32> = HashSet::new();
             if let Ok(entries) = std::fs::read_dir(&snap.runtime_dir) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().to_string();
-                    let Some(pid_str) = fname.strip_prefix("agy-").and_then(|s| s.strip_suffix(".json")) else {
-                        continue;
-                    };
-                    let Ok(ls_pid) = pid_str.parse::<u32>() else {
-                        continue;
-                    };
-                    if !is_live_agy_ls(snap, ls_pid) {
-                        continue;
+                    let pid_opt = fname
+                        .strip_prefix("agy-ls-")
+                        .and_then(|s| s.strip_suffix(".json"))
+                        .or_else(|| {
+                            fname
+                                .strip_prefix("agy-")
+                                .and_then(|s| s.strip_suffix(".json"))
+                        });
+                    if let Some(pid_str) = pid_opt {
+                        if let Ok(ls_pid) = pid_str.parse::<u32>() {
+                            if is_live_agy_ls(snap, ls_pid) {
+                                candidate_ls_pids.insert(ls_pid);
+                            }
+                        }
                     }
-                    let Some(conv) = read_agy_conversation(ls_pid, &snap.runtime_dir) else {
-                        continue;
-                    };
-                    covered_ls_pids.insert(ls_pid);
+                }
+            }
+
+            let mut sorted_pids: Vec<u32> = candidate_ls_pids.into_iter().collect();
+            sorted_pids.sort_unstable();
+
+            for ls_pid in sorted_pids {
+                let convs = read_all_agy_conversations(ls_pid, &snap.runtime_dir);
+                if convs.is_empty() {
+                    continue;
+                }
+                covered_ls_pids.insert(ls_pid);
+                let mut rpc_ok_cached: Option<bool> = None;
+
+                for conv in convs {
                     let live = snap.find_live_session("antigravity", &conv.cascade_id);
                     let project_path = conv.project_path.clone().unwrap_or_default();
                     let project_name = Path::new(&project_path)
@@ -349,6 +636,15 @@ impl HarnessConnector for AntigravityConnector {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("antigravity")
                         .to_string();
+                    let session_file =
+                        agy_session_record_path(ls_pid, &conv.cascade_id, &snap.runtime_dir);
+                    let sidecar_display = if session_file.exists() {
+                        session_file.display().to_string()
+                    } else {
+                        agy_conversation_path(ls_pid, &snap.runtime_dir)
+                            .display()
+                            .to_string()
+                    };
 
                     if let Some(live_entry) = live {
                         let reg = &live_entry.registration;
@@ -358,7 +654,11 @@ impl HarnessConnector for AntigravityConnector {
                             harness: "antigravity".into(),
                             harness_display: "Antigravity".into(),
                             native_session_id: Some(conv.cascade_id),
-                            name: reg.session.as_ref().and_then(|s| s.name.clone()),
+                            name: reg
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.name.clone())
+                                .or(conv.title),
                             remarks: reg.session.as_ref().and_then(|s| s.remarks.clone()),
                             identity: snap.identity.clone(),
                             project_path: if project_path.is_empty() {
@@ -366,7 +666,9 @@ impl HarnessConnector for AntigravityConnector {
                             } else {
                                 project_path
                             },
-                            project_name: if project_name == "antigravity" && !reg.project_name.is_empty() {
+                            project_name: if project_name == "antigravity"
+                                && !reg.project_name.is_empty()
+                            {
                                 reg.project_name.clone()
                             } else {
                                 project_name
@@ -382,21 +684,28 @@ impl HarnessConnector for AntigravityConnector {
                             healable: false,
                             heal_reason: None,
                             endpoint_hint: Some(conv.url),
-                            sidecar_path: Some(entry.path().display().to_string()),
+                            sidecar_path: Some(sidecar_display),
                             ws_connected: true,
                             healthy: true,
                             peer_id: None,
                             peer_display_name: None,
                         });
                     } else {
-                        let rpc_ok = probe_ls_alive(&conv.url, &conv.csrf).await;
+                        let rpc_ok = match rpc_ok_cached {
+                            Some(ok) => ok,
+                            None => {
+                                let ok = probe_ls_alive(&conv.url, &conv.csrf).await;
+                                rpc_ok_cached = Some(ok);
+                                ok
+                            }
+                        };
                         out.push(DiscoveredSession {
                             short_id: short_id_of(&conv.cascade_id),
                             agent_id: None,
                             harness: "antigravity".into(),
                             harness_display: "Antigravity".into(),
                             native_session_id: Some(conv.cascade_id),
-                            name: None,
+                            name: conv.title,
                             remarks: None,
                             identity: snap.identity.clone(),
                             project_path,
@@ -416,7 +725,7 @@ impl HarnessConnector for AntigravityConnector {
                                 "Antigravity LS token unreachable; flag for auto-attach".into()
                             }),
                             endpoint_hint: Some(conv.url),
-                            sidecar_path: Some(entry.path().display().to_string()),
+                            sidecar_path: Some(sidecar_display),
                             ws_connected: false,
                             healthy: false,
                             peer_id: None,
@@ -458,7 +767,7 @@ impl HarnessConnector for AntigravityConnector {
                     bridge_state: BridgeState::NeedsAttach,
                     healable: true,
                     heal_reason: Some(
-                        "LS process has no agy-<pid>.json (new or restarted LS); needs `oab antigravity attach`".into(),
+                        "LS process has no agy-ls-<pid>.json (new or restarted LS); needs `oab antigravity attach`".into(),
                     ),
                     endpoint_hint: None,
                     sidecar_path: None,
@@ -490,7 +799,14 @@ impl HarnessConnector for AntigravityConnector {
                     detail: format!("Antigravity LS process {ls_pid} is not alive"),
                 };
             }
-            if let Some(conv) = read_agy_conversation(ls_pid, &snap.runtime_dir) {
+            let convs = read_all_agy_conversations(ls_pid, &snap.runtime_dir);
+            let picked = target
+                .native_session_id
+                .as_deref()
+                .and_then(|want| convs.iter().find(|c| c.cascade_id == want))
+                .or_else(|| convs.first())
+                .cloned();
+            if let Some(conv) = picked {
                 if probe_ls_alive(&conv.url, &conv.csrf).await {
                     let project_path = conv
                         .project_path
@@ -508,7 +824,7 @@ impl HarnessConnector for AntigravityConnector {
                         session_id: conv.cascade_id.clone(),
                         project_path,
                         pid: ls_pid,
-                        name: target.name.clone(),
+                        name: target.name.clone().or(conv.title),
                         endpoint: DeliveryEndpoint::AntigravityLs {
                             owner: conv.owner,
                             url: conv.url,
@@ -543,8 +859,15 @@ impl HarnessConnector for AntigravityConnector {
             let path = entry.path();
             let fname = entry.file_name().to_string_lossy().to_string();
             let pid_opt = fname
-                .strip_prefix("agy-")
+                .strip_prefix("agy-ls-")
                 .and_then(|s| s.strip_suffix(".json"))
+                .or_else(|| {
+                    fname
+                        .strip_prefix("agy-session-")
+                        .and_then(|s| s.strip_suffix(".json"))
+                        .and_then(|s| s.split('-').next())
+                })
+                .or_else(|| fname.strip_prefix("agy-").and_then(|s| s.strip_suffix(".json")))
                 .or_else(|| fname.strip_prefix("agy-prompted-").and_then(|s| s.strip_suffix(".lock")))
                 .or_else(|| fname.strip_prefix("agy-need-attach-").and_then(|s| s.strip_suffix(".flag")));
             let Some(pid_str) = pid_opt else { continue };

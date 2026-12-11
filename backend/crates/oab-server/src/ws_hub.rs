@@ -11,6 +11,7 @@ use oab_protocol::compat::{
 use oab_store::{now_ms, DshSessionRecord};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -33,7 +34,7 @@ struct WsQuery {
 #[derive(Debug, Clone)]
 struct ConnScope {
     identity: String,
-    agent_id: Option<String>,
+    agent_ids: HashSet<String>,
 }
 
 /// The frame a connection receives for `ev`, if any: identified agents get the body of
@@ -42,17 +43,19 @@ fn frame_for(scope: &ConnScope, ev: &HubEvent) -> Option<String> {
     if ev.identity != scope.identity {
         return None;
     }
-    match (&scope.agent_id, &ev.agents) {
-        (Some(me), Some(parties)) if !parties.contains(me) => None,
-        (Some(_), _) => Some(json!(ev.event).to_string()),
-        (None, _) => Some(
+    if scope.agent_ids.is_empty() {
+        return Some(
             json!({
                 "type": "hub.changed",
                 "timestamp": ev.event.timestamp,
                 "data": { "identity": ev.identity, "event": ev.event.event_type },
             })
             .to_string(),
-        ),
+        );
+    }
+    match &ev.agents {
+        Some(parties) if !parties.iter().any(|p| scope.agent_ids.contains(p)) => None,
+        _ => Some(json!(ev.event).to_string()),
     }
 }
 
@@ -71,7 +74,7 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let (scope_tx, scope_rx) = watch::channel(ConnScope {
         identity: identity.clone(),
-        agent_id: None,
+        agent_ids: HashSet::new(),
     });
 
     state.ws_clients.write().await.insert(conn_id, tx.clone());
@@ -116,7 +119,7 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
         }
     });
 
-    let mut identified_agent_id: Option<String> = None;
+    let mut identified_agent_ids: HashSet<String> = HashSet::new();
 
     'frames: loop {
         let msg = tokio::select! {
@@ -160,20 +163,108 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
                     ).await;
                     continue;
                 }
-                // Re-identifying under a new id retires the old one at once (RC-4, OPUS-08).
-                if let Some(prev) = identified_agent_id.replace(aid.to_string()) {
-                    if prev != aid {
-                        state.release_agent_connection(&prev, conn_id).await;
-                    }
+                // Re-identifying under a new single id retires previous ids at once (RC-4, OPUS-08).
+                let to_release: Vec<String> = identified_agent_ids
+                    .iter()
+                    .filter(|prev| prev.as_str() != aid)
+                    .cloned()
+                    .collect();
+                for prev in to_release {
+                    identified_agent_ids.remove(&prev);
+                    state.release_agent_connection(&prev, conn_id).await;
                 }
+                identified_agent_ids.insert(aid.to_string());
                 let registered = state.agent_identity(aid).await;
+                let scope_ids = identified_agent_ids.clone();
                 scope_tx.send_modify(|scope| {
                     if let Some(ident) = registered {
                         scope.identity = ident;
                     }
-                    scope.agent_id = Some(aid.to_string());
+                    scope.agent_ids = scope_ids;
                 });
                 let _ = tx.send(json!({ "type": "identified", "agentId": aid }).to_string()).await;
+            }
+            "identify_sessions" => {
+                // Multi-session host frame (e.g. Antigravity multi-cascade LS, OpenCode 2.x):
+                // claims the desired set of agentIds on this connection without retiring active
+                // sibling ids, while still enforcing AST-03 ownership isolation against other connections.
+                const MAX_MULTI_IDS: usize = 64;
+                let Some(raw_ids) = frame.get("agentIds").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let mut desired: Vec<String> = Vec::new();
+                for v in raw_ids {
+                    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if !desired.iter().any(|x| x == s) {
+                        desired.push(s.to_string());
+                    }
+                    if desired.len() >= MAX_MULTI_IDS {
+                        break;
+                    }
+                }
+                let mut accepted: Vec<String> = Vec::new();
+                let mut rejected: Vec<String> = Vec::new();
+                {
+                    let mut map = state.agent_ws.write().await;
+                    let live_clients = state.ws_clients.read().await;
+                    for aid in &desired {
+                        let held_elsewhere = match map.get(aid.as_str()).copied() {
+                            Some(holder) if holder != conn_id => live_clients.contains_key(&holder),
+                            _ => false,
+                        };
+                        if held_elsewhere {
+                            rejected.push(aid.clone());
+                        } else {
+                            map.insert(aid.clone(), conn_id);
+                            accepted.push(aid.clone());
+                        }
+                    }
+                }
+                for aid in rejected {
+                    let _ = tx
+                        .send(
+                            json!({
+                                "type": "error",
+                                "agentId": aid,
+                                "error": format!("agent {aid} is already identified on another live connection"),
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                }
+                let accepted_set: HashSet<String> = accepted.iter().cloned().collect();
+                let to_release: Vec<String> = identified_agent_ids
+                    .iter()
+                    .filter(|prev| !accepted_set.contains(*prev))
+                    .cloned()
+                    .collect();
+                for prev in to_release {
+                    identified_agent_ids.remove(&prev);
+                    state.release_agent_connection(&prev, conn_id).await;
+                }
+                identified_agent_ids.extend(accepted.iter().cloned());
+                let mut registered_ident = None;
+                for aid in &accepted {
+                    if let Some(ident) = state.agent_identity(aid).await {
+                        registered_ident = Some(ident);
+                        break;
+                    }
+                }
+                let scope_ids = identified_agent_ids.clone();
+                scope_tx.send_modify(|scope| {
+                    if let Some(ident) = registered_ident {
+                        scope.identity = ident;
+                    }
+                    scope.agent_ids = scope_ids;
+                });
+                let _ = tx
+                    .send(
+                        json!({ "type": "identified_sessions", "agentIds": accepted })
+                            .to_string(),
+                    )
+                    .await;
             }
             "agent.message" => {
                 let _ = tx
@@ -413,7 +504,7 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
     }
 
     state.ws_clients.write().await.remove(&conn_id);
-    if let Some(aid) = identified_agent_id {
+    for aid in identified_agent_ids {
         state.release_agent_connection(&aid, conn_id).await;
     }
     if let Some(dsh_conn) = state.dsh_conns.write().await.remove(&conn_id) {

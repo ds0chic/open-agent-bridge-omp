@@ -256,7 +256,16 @@ pub trait HarnessConnector: Send + Sync {
     fn display_name(&self) -> &'static str;
     fn descriptor(&self) -> HarnessDescriptor;
     fn matches_mcp_client(&self, client_name: &str, env: &HashMap<String, String>) -> bool;
+    /// Whether this harness can host multiple concurrent native sessions inside a single
+    /// host process / shared MCP bridge (e.g., Antigravity multi-cascade LS, OpenCode 2.x).
+    fn supports_multi_session(&self) -> bool {
+        false
+    }
     fn resolve_host_session<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Option<BoundSession>>;
+    /// Resolve all live sessions hosted by `ctx.host_pid` (primary / most-recently-active first).
+    fn resolve_host_sessions<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Vec<BoundSession>> {
+        Box::pin(async move { self.resolve_host_session(ctx).await.into_iter().collect() })
+    }
     fn deliver_turn<'a>(
         &'a self,
         endpoint: &'a DeliveryEndpoint,
