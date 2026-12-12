@@ -2368,15 +2368,25 @@ impl AppState {
             return Err((StatusCode::CONFLICT, json!({"error": status.resend_block_reason, "status": status})));
         }
         let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}));
-        let mut msg = self.store.bump_message_attempt(id, status.attempt_count).map_err(internal)?
-            .ok_or_else(|| (StatusCode::CONFLICT, json!({"error": "Message changed since classification"})))?;
+        // The attempt update can wait on SQLite. Retain the route we validated
+        // before the write, not whatever remains in the registry afterwards.
+        let target = status.to_agent_id.as_deref();
+        let peer_target = target.and_then(parse_peer_target);
+        let route = self
+            .registered_route(peer_target.map(|(_, inner)| inner).or(target))
+            .await;
+        let mut msg = self
+            .store
+            .bump_message_attempt(id, status.attempt_count)
+            .map_err(internal)?
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    json!({"error": "Message changed since classification"}),
+                )
+            })?;
 
-        if let Some((peer_slug, inner_target)) = msg
-            .to_agent_id
-            .clone()
-            .as_deref()
-            .and_then(parse_peer_target)
-        {
+        if let Some((peer_slug, inner_target)) = peer_target {
             let self_pid = self.tailscale.self_peer_id().await;
             if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
                 self.resend_to_remote_peer(peer_slug, inner_target, &msg)
@@ -2387,7 +2397,21 @@ impl AppState {
             msg.to_agent_id = Some(inner_target.to_string());
         }
 
-        self.dispatch_message_to_targets(&msg).await.map_err(internal)?;
+        if self
+            .dispatch_with_receipt(&msg, route)
+            .await
+            .map_err(internal)?
+            == ChannelDeliveryState::Failed
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "Resend attempt recorded but dispatch failed. Check message status before retrying.",
+                    "messageId": id,
+                    "attemptCount": msg.attempt_count,
+                }),
+            ));
+        }
         Ok(msg)
     }
 
@@ -3250,4 +3274,81 @@ async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
             assert!(ack.is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn explicit_resend_keeps_the_id_and_reports_a_lost_native_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("hub.sqlite")).unwrap());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, tx, dir.path().to_owned());
+    for id in ["healthy", "lost"] {
+        let message = serde_json::from_value(json!({
+            "conversationId": "thread", "messageId": id, "toAgentId": "native",
+            "fromAgentId": "oab-panel", "createdAt": now_ms(), "content": "hello",
+            "attemptCount": 1, "identity": "global"
+        }))
+        .unwrap();
+        let (saved, _) = state.store.create_message(message).unwrap();
+        assert_eq!(
+            state
+                .dispatch_with_receipt(&saved, Route::NativeOnly)
+                .await
+                .unwrap(),
+            ChannelDeliveryState::Failed
+        );
+    }
+
+    let registration = serde_json::from_value(json!({
+        "agentId": "native", "name": "native", "entryType": "client",
+        "session": {"id": "sid", "client": "codex"}, "sessionStatus": "bound"
+    }))
+    .unwrap();
+    state.register_agent(registration).await.unwrap();
+    state.agent_ws.write().await.insert("native".into(), 1);
+    let (tx, mut frames) = mpsc::channel(2);
+    state.ws_clients.write().await.insert(1, tx);
+
+    let sent = state
+        .resend("thread", "healthy", Some("global"))
+        .await
+        .unwrap();
+    assert_eq!(sent.message_id, "healthy");
+    assert_eq!(sent.attempt_count, Some(2));
+    let frame: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["data"]["messageId"], "healthy");
+    assert_eq!(frame["data"]["attemptCount"], 2);
+
+    // Pause dispatch until after the attempt has changed, then release the
+    // client. No timer or scheduler race is needed to observe the failure.
+    let mut clients = state.ws_clients.write().await;
+    let retry = state.resend("thread", "lost", Some("global"));
+    tokio::pin!(retry);
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    assert_eq!(
+        state
+            .store
+            .get_message("lost")
+            .unwrap()
+            .unwrap()
+            .attempt_count,
+        Some(2)
+    );
+    state.release_agent_connection("native", 1).await;
+    clients.remove(&1);
+    drop(clients);
+    let (code, error) = retry.await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["attemptCount"], 2);
+    assert_eq!(error["messageId"], "lost");
+    let view = state
+        .message_status_view("thread", "lost", Some("global"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.state, "failed");
+    assert_eq!(view.acks.len(), 2);
+    assert_eq!(view.acks[1].attempt_count, Some(2));
+    assert!(frames.try_recv().is_err());
 }

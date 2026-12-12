@@ -59,6 +59,9 @@ existing response shape. Older hubs may omit both receipt fields.
 A failure known at submission keeps the draft, as does a failed archive revival.
 Later acknowledgements can still change the status. Inspect the original message
 before any retry; the panel does not automatically submit a second copy.
+If an explicit local resend records an attempt but the native route is already
+gone at dispatch, the hub stores a failed receipt for that attempt and reports
+HTTP 409 (an MCP error). A successful resend keeps the original response shape.
 
 ## Storage and runtime limits
 
