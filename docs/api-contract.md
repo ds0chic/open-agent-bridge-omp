@@ -47,6 +47,19 @@ status response and `hub_status` are unchanged. The panel falls back to the
 separate sessions request only if an older hub omits the field; `[]` is a real
 empty result.
 
+## Submission receipts
+
+HTTP 201 and `ok: true` on send/reply mean the hub recorded the message, not
+that a native client displayed it. The panel opts in with `?includeReceipt=true`
+on `POST /api/v1/send` and `POST /api/v1/reply`. A direct response adds the
+immediate `deliveryState`; a broadcast adds `failedCount` without changing
+`sentCount` (recorded messages). Without this option, REST and MCP keep their
+existing response shape. Older hubs may omit both receipt fields.
+
+A failure known at submission keeps the draft, as does a failed archive revival.
+Later acknowledgements can still change the status. Inspect the original message
+before any retry; the panel does not automatically submit a second copy.
+
 ## Storage and runtime limits
 
 V2 keeps its SQLite database in `registry-v2.sqlite` under `AGENT_BRIDGE_STATE_DIR` (default `~/.open-agent-bridge`). Leave V1's `registry.sqlite` in place. To migrate older records, stop the source writer, make a consistent SQLite backup to a separate V2 file and pass that file with `--db`. Opening schema version 0 builds conversation and expiry indexes and backfills ACK deduplication keys in one transaction. Newer unknown `user_version` values are rejected.

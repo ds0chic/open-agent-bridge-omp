@@ -228,22 +228,31 @@ async fn handle_remove_session(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmissionQuery {
+    #[serde(default)]
+    include_receipt: bool,
+}
+
 async fn handle_send(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<SubmissionQuery>,
     Json(req): Json<SendRequest>,
 ) -> Response {
-    match state.send_v2(req).await {
-        Ok(val) => (StatusCode::CREATED, Json(val)).into_response(),
+    match state.submit_send(req).await {
+        Ok(outcome) => (StatusCode::CREATED, Json(outcome.into_json(query.include_receipt))).into_response(),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
     }
 }
 
 async fn handle_reply(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<SubmissionQuery>,
     Json(req): Json<ReplyRequest>,
 ) -> Response {
-    match state.reply_v2(req).await {
-        Ok(val) => (StatusCode::CREATED, Json(val)).into_response(),
+    match state.submit_reply(req).await {
+        Ok(outcome) => (StatusCode::CREATED, Json(outcome.into_json(query.include_receipt))).into_response(),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
     }
 }

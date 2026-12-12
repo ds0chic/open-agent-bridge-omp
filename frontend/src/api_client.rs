@@ -7,9 +7,10 @@ use oab_protocol::api::{
     StatusSnapshot, TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
-    ChannelConversationListEntry, ChannelConversationSnapshot, ClientSessionMetadata,
+    ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState, ClientSessionMetadata,
     MessageStatusView,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -18,6 +19,24 @@ use tokio::sync::mpsc;
 pub enum WsNotice {
     Connected { backend: String, connected: bool },
     RefreshNeeded { backend: String },
+}
+
+/// Read only the fields the panel needs. Older servers omit dispatch receipts.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionReceipt {
+    pub ok: bool,
+    pub message: Option<RecordedMessage>,
+    pub delivery_state: Option<ChannelDeliveryState>,
+    pub sent_count: Option<u64>,
+    #[serde(default)]
+    pub failed_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedMessage {
+    pub conversation_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -179,20 +198,22 @@ impl ApiClient {
         self.decode_error_or(res).await
     }
 
-    pub async fn send_message(&self, req: &SendRequest) -> Result<Value> {
+    pub async fn send_message(&self, req: &SendRequest) -> Result<SubmissionReceipt> {
         let res = self
             .http
             .post(format!("{}/api/v1/send", self.base_url))
+            .query(&[("includeReceipt", "true")])
             .json(req)
             .send()
             .await?;
         self.decode_error_or(res).await
     }
 
-    pub async fn reply_message(&self, req: &ReplyRequest) -> Result<Value> {
+    pub async fn reply_message(&self, req: &ReplyRequest) -> Result<SubmissionReceipt> {
         let res = self
             .http
             .post(format!("{}/api/v1/reply", self.base_url))
+            .query(&[("includeReceipt", "true")])
             .json(req)
             .send()
             .await?;
@@ -593,6 +614,43 @@ mod tests {
         let seen = hub.await.unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].contains("/api/v1/peers?refresh=false"));
+    }
+
+    #[tokio::test]
+    async fn submission_reports_immediate_failure_and_preserves_the_draft() {
+        use crate::state::{PanelState, WorkspaceRequest, WorkspaceTarget};
+        let (base, hub) = scripted_hub(vec![
+            ("201 Created", json!({"ok":true,"message":{"conversationId":"c"},"deliveryState":"failed"}).to_string()),
+            ("201 Created", json!({"ok":true,"message":{"conversationId":"c"}}).to_string()),
+            ("201 Created", json!({"ok":true,"broadcast":true,"sentCount":3,"failedCount":1}).to_string()),
+            ("500 Internal Server Error", "archive unavailable".into()),
+        ]).await;
+        let client = ApiClient::new(&base);
+        let mut st = PanelState::new(base);
+        st.workspace_target = Some(WorkspaceTarget::Conversation {conversation_id:"c".into()});
+        let key = st.workspace_target.as_ref().unwrap().draft_key();
+        st.drafts.insert(key.clone(), "text".into());
+        let send = WorkspaceRequest::Send(SendRequest {message:"text".into(), ..Default::default()});
+        let reply = WorkspaceRequest::Reply(ReplyRequest {message:"text".into(), ..Default::default()});
+        let broadcast = WorkspaceRequest::Send(SendRequest {message:"text".into(),broadcast:Some(true),..Default::default()});
+        st.sending_in_flight = true;
+        assert!(st.apply_update(crate::delivery::submit(&client, "team", send.clone(), None, key.clone()).await));
+        assert_eq!(st.selected_conv_id.as_deref(), Some("c"));
+        assert!(!st.sending_in_flight && st.drafts.contains_key(&key));
+        assert!(st.toast_queue.last().unwrap().is_err);
+        st.apply_update(crate::delivery::submit(&client, "team", reply, None, key.clone()).await);
+        assert!(!st.drafts.contains_key(&key)); // Legacy accepted reply with no dispatch field.
+        let bc_key = WorkspaceTarget::Broadcast.draft_key();
+        st.drafts.insert(bc_key.clone(), "text".into());
+        st.apply_update(crate::delivery::submit(&client, "team", broadcast, None, bc_key.clone()).await);
+        assert!(st.drafts.contains_key(&bc_key));
+        assert_eq!(st.broadcast_history[0].failed_count, 1);
+        st.apply_update(crate::delivery::submit(&client, "team", send, Some("c".into()), key).await);
+        assert!(st.toast_queue.last().unwrap().message.contains("未提交"));
+        let seen = hub.await.unwrap();
+        assert!(seen[0].contains("/send?includeReceipt=true"));
+        assert!(seen[1].contains("/reply?includeReceipt=true"));
+        assert!(seen[3].contains("/c/revive?identity=team"));
     }
 
     #[tokio::test]

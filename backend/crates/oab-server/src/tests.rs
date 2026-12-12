@@ -361,6 +361,20 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .unwrap()
         .contains("\"sentCount\": 2"));
 
+    // Default REST/MCP payloads stay unchanged. The panel can ask for the dispatch
+    // result without waiting for the native client to confirm a turn.
+    for (query, expected) in [("", None), ("?includeReceipt=true", Some(json!("queued")))] {
+        let response = client.post(format!("{base}/api/v1/send{query}")).json(&json!({
+            "target": "client-codex-bbbb2222", "message":"contract", "expectsResponse":false
+        })).send().await.unwrap();
+        assert_eq!(response.status(), 201);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["targetAgentId"], "client-codex-bbbb2222");
+        assert_eq!(body["message"]["content"], "contract");
+        assert_eq!(body.get("deliveryState"), expected.as_ref());
+    }
+
     // 6. Create single inbound thread to panel and test auto-reply (`reply` with only `message`)
     let inbound = client
         .post(format!("{base}/channel/messages"))

@@ -96,6 +96,7 @@ pub struct BroadcastBatchSummary {
     pub timestamp_str: String,
     pub message_preview: String,
     pub sent_count: u64,
+    pub failed_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,12 @@ pub enum PeerRefresh {
 }
 
 #[derive(Debug, Clone)]
+pub enum WorkspaceRequest {
+    Send(SendRequest),
+    Reply(ReplyRequest),
+}
+
+#[derive(Debug, Clone)]
 pub enum UiAction {
     SwitchBackend(String),
     RefreshAll(RefreshRequest),
@@ -154,13 +161,8 @@ pub enum UiAction {
         target: String,
         identity: String,
     },
-    SendInWorkspace {
-        req: SendRequest,
-        revive_conv_id: Option<String>,
-        draft_key: String,
-    },
-    ReplyInWorkspace {
-        req: ReplyRequest,
+    Submit {
+        request: WorkspaceRequest,
         revive_conv_id: Option<String>,
         draft_key: String,
     },
@@ -225,8 +227,9 @@ pub enum UiUpdate {
         conv_id: String,
         view: MessageStatusView,
     },
-    SendSucceeded {
+    SendRecorded {
         backend: String,
+        failed: bool,
         conversation_id: Option<String>,
         broadcast_summary: Option<BroadcastBatchSummary>,
         draft_key: String,
@@ -432,10 +435,10 @@ impl PanelState {
                 Some(true) => {
                     self.archived_conv_ids.insert(c.conversation_id.clone());
                 }
-                Some(false) => {
+                // Active entries omit suppressed on V2 hubs.
+                Some(false) | None => {
                     self.archived_conv_ids.remove(&c.conversation_id);
                 }
-                None => {}
             }
         }
     }
@@ -1041,8 +1044,9 @@ impl PanelState {
                 }
                 false
             }
-            UiUpdate::SendSucceeded {
+            UiUpdate::SendRecorded {
                 backend,
+                failed,
                 conversation_id,
                 broadcast_summary,
                 draft_key,
@@ -1053,7 +1057,9 @@ impl PanelState {
                     return false;
                 }
                 self.sending_in_flight = false;
-                self.drafts.remove(&draft_key);
+                if !failed {
+                    self.drafts.remove(&draft_key);
+                }
                 if let Some(summary) = broadcast_summary {
                     self.broadcast_history.insert(0, summary);
                     self.broadcast_history.truncate(30);
@@ -1074,7 +1080,7 @@ impl PanelState {
                         self.select_conversation(cid);
                     }
                 }
-                self.push_toast(false, message);
+                self.push_toast(failed, message);
                 true
             }
             UiUpdate::SendFailed { backend, error } => {
@@ -1084,7 +1090,8 @@ impl PanelState {
                 // Keep drafts[draft_key] intact so the user never loses a multi-line prompt!
                 self.sending_in_flight = false;
                 self.push_toast(true, error);
-                false
+                // Reconcile a possible archive change or an uncertain submission; never auto-retry.
+                true
             }
             UiUpdate::HealCompleted { backend, report } => {
                 if backend != self.backend_url {
@@ -1702,9 +1709,10 @@ mod tests {
             Some("multi-line\nimportant prompt")
         );
 
-        // SendSucceeded clears draft and locks the returned 1:1 conversationId!
+        // SendRecorded clears draft and locks the returned 1:1 conversationId!
         st.sending_in_flight = true;
-        let need_refresh = st.apply_update(UiUpdate::SendSucceeded {
+        let need_refresh = st.apply_update(UiUpdate::SendRecorded {
+            failed: false,
             backend: "http://127.0.0.1:4999".into(),
             conversation_id: Some("conv-panel-1to1".into()),
             broadcast_summary: None,
@@ -1839,10 +1847,11 @@ mod tests {
         );
 
         // 3. User switches to `other222` while a send to `client-claude-healed99` is in flight:
-        //    `SendSucceeded` for `new_dkey` must NOT overwrite `other222`'s `selected_conv_id`!
+        //    `SendRecorded` for `new_dkey` must NOT overwrite `other222`'s `selected_conv_id`!
         st.select_session_node(Some("client-codex-other222".into()), "other222".into(), None);
         assert!(st.selected_conv_id.is_none());
-        st.apply_update(UiUpdate::SendSucceeded {
+        st.apply_update(UiUpdate::SendRecorded {
+            failed: false,
             backend: "http://127.0.0.1:4999".into(),
             conversation_id: Some("conv-healed-1to1".into()),
             broadcast_summary: None,
@@ -1852,7 +1861,7 @@ mod tests {
         assert!(!st.drafts.contains_key(&new_dkey));
         assert!(
             st.selected_conv_id.is_none(),
-            "SendSucceeded from Session A must not hijack Session B's selected_conv_id"
+            "SendRecorded from Session A must not hijack Session B's selected_conv_id"
         );
 
         // 4. Archiving an open conversation remains known as archived even when omitted from active page

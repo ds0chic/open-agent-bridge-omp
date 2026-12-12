@@ -88,6 +88,49 @@ pub struct DshConnState {
     pub catalog: HashSet<String>,
 }
 
+/// A successful write is not proof of native delivery. Preserve the original
+/// JSON by default and expose the immediate dispatch result only on request.
+pub(crate) enum Submission {
+    Direct {
+        message: ChannelMessage,
+        peer: Option<String>,
+        state: ChannelDeliveryState,
+    },
+    Broadcast {
+        deliveries: Vec<Value>,
+        failed: usize,
+    },
+}
+
+impl Submission {
+    pub(crate) fn into_json(self, include_receipt: bool) -> Value {
+        match self {
+            Self::Direct { message, peer, state } => {
+                let mut body = json!({
+                    "ok": true, "targetAgentId": message.to_agent_id, "message": message
+                });
+                if let Some(peer) = peer {
+                    body["peerId"] = Value::String(peer);
+                }
+                if include_receipt {
+                    body["deliveryState"] = json!(state);
+                }
+                body
+            }
+            Self::Broadcast { deliveries, failed } => {
+                let mut body = json!({
+                    "ok": true, "broadcast": true,
+                    "sentCount": deliveries.len(), "deliveries": deliveries
+                });
+                if include_receipt {
+                    body["failedCount"] = json!(failed);
+                }
+                body
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub store: Arc<BridgeStore>,
     pub connectors: Arc<ConnectorRegistry>,
@@ -692,11 +735,15 @@ impl AppState {
     }
 
     pub async fn dispatch_message_to_targets(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<()> {
+        self.dispatch_with_receipt(msg).await.map(|_| ())
+    }
+
+    async fn dispatch_with_receipt(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<ChannelDeliveryState> {
         if let Some(to_id) = msg.to_agent_id.as_deref() {
             let surr = self.surrogates.read().await.get(to_id).cloned();
             if let Some(surr) = surr {
                 if !self.prepare_surrogate_delivery(&surr, msg, to_id)? {
-                    return Ok(());
+                    return Ok(ChannelDeliveryState::Failed);
                 }
                 let state = Arc::clone(self);
                 let msg_clone = msg.clone();
@@ -706,7 +753,7 @@ impl AppState {
                         tracing::error!(message_id = %msg_clone.message_id, "surrogate post-native ACK failed: {e:#}");
                     }
                 });
-                return Ok(());
+                return Ok(ChannelDeliveryState::DeliveredToBridge);
             }
 
             let identity = message_identity(msg);
@@ -733,20 +780,26 @@ impl AppState {
                     }
                 });
                 let routed = tx.is_some_and(|tx| tx.try_send(frame.to_string()).is_ok());
-                return self.record_and_broadcast_ack(ChannelAck {
+                let state = if routed {
+                    ChannelDeliveryState::DeliveredToBridge
+                } else {
+                    ChannelDeliveryState::Failed
+                };
+                self.record_and_broadcast_ack(ChannelAck {
                     conversation_id: msg.conversation_id.clone(), message_id: msg.message_id.clone(),
-                    state: if routed { ChannelDeliveryState::DeliveredToBridge } else { ChannelDeliveryState::Failed },
+                    state: state.clone(),
                     actor_id: "hub".into(), actor_type: "bridge".into(), timestamp: now_ms(),
                     detail: Some(if routed { "routed to DSH WebSocket".into() } else { format!("{PRE_NATIVE_FAILURE} DSH connection unavailable or full") }),
                     attempt_count: msg.attempt_count,
-                });
+                })?;
+                return Ok(state);
             }
             return self.push_to_agent(msg, to_id).await;
         }
         // An untargeted message goes to every identified agent of its namespace.
         let identity = msg.identity.as_deref().unwrap_or("global");
         self.publish(identity, None, "channel.message", json!(msg));
-        Ok(())
+        Ok(ChannelDeliveryState::Queued)
     }
 
     /// Validate surrogate binding/liveness and persist the pre-native `DeliveredToBridge`
@@ -844,7 +897,7 @@ impl AppState {
 
     /// Deliver a targeted channel message on the target's own WS connection only (RC-6),
     /// never through the shared event bus that every connection reads.
-    async fn push_to_agent(&self, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<()> {
+    async fn push_to_agent(&self, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<ChannelDeliveryState> {
         let identity = msg.identity.as_deref().unwrap_or("global");
         // Anonymous watchers of the namespace learn that something changed, not what.
         self.publish(identity, Some(Vec::new()), "channel.message", Value::Null);
@@ -860,7 +913,7 @@ impl AppState {
         })
         .to_string();
         if tx.is_some_and(|tx| tx.try_send(frame).is_ok()) {
-            return Ok(());
+            return Ok(ChannelDeliveryState::Queued);
         }
         let target = self.agents.read().await.get(to_id).cloned();
         if target.is_some_and(|t| self.is_exact_client(&t)) || self.store.known_dsh_session(to_id)? {
@@ -877,9 +930,10 @@ impl AppState {
                 )),
                 attempt_count: msg.attempt_count,
             })?;
+            return Ok(ChannelDeliveryState::Failed);
         }
         // Any other target reads the stored message from its inbox (V1 contract).
-        Ok(())
+        Ok(ChannelDeliveryState::Queued)
     }
 
     pub fn record_and_broadcast_ack(&self, ack: ChannelAck) -> anyhow::Result<()> {
@@ -1316,6 +1370,10 @@ impl AppState {
     }
 
     pub async fn send_v2(self: &Arc<Self>, req: SendRequest) -> Result<Value, (StatusCode, String)> {
+        self.submit_send(req).await.map(|result| result.into_json(false))
+    }
+
+    pub(crate) async fn submit_send(self: &Arc<Self>, req: SendRequest) -> Result<Submission, (StatusCode, String)> {
         let identity_owned = req.identity.as_deref().unwrap_or("global").to_string();
         let identity = identity_owned.as_str();
         if req.message.trim().is_empty() {
@@ -1343,6 +1401,7 @@ impl AppState {
                 ));
             }
             let mut deliveries = Vec::new();
+            let mut failed = 0;
             for item in targets {
                 let Some(to_agent_id) = item.agent_id else {
                     continue;
@@ -1369,15 +1428,12 @@ impl AppState {
                     identity: Some(identity.to_string()),
                 };
                 let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
-                if created { self.dispatch_message_to_targets(&saved).await.map_err(internal_error)?; }
+                if created && self.dispatch_with_receipt(&saved).await.map_err(internal_error)? == ChannelDeliveryState::Failed {
+                    failed += 1;
+                }
                 deliveries.push(json!({ "targetAgentId": to_agent_id, "shortId": item.short_id, "message": saved }));
             }
-            return Ok(json!({
-                "ok": true,
-                "broadcast": true,
-                "sentCount": deliveries.len(),
-                "deliveries": deliveries
-            }));
+            return Ok(Submission::Broadcast { deliveries, failed });
         }
 
         let remote_pair = req
@@ -1396,7 +1452,7 @@ impl AppState {
             if peer_slug == "local" || self_pid.as_deref() == Some(peer_slug.as_str()) {
                 let mut local_req = req;
                 local_req.target = Some(inner_target);
-                return Box::pin(self.send_v2(local_req)).await;
+                return Box::pin(self.submit_send(local_req)).await;
             }
             return self
                 .send_to_remote_peer(&peer_slug, &inner_target, req, identity, expects_response)
@@ -1440,15 +1496,12 @@ impl AppState {
             .store
             .create_message(msg)
             .map_err(store_write_error)?;
-        if created {
-            self.dispatch_message_to_targets(&saved).await.map_err(internal_error)?;
-        }
-
-        Ok(json!({
-            "ok": true,
-            "targetAgentId": to_agent_id,
-            "message": saved
-        }))
+        let state = if created {
+            self.dispatch_with_receipt(&saved).await.map_err(internal_error)?
+        } else {
+            ChannelDeliveryState::Queued
+        };
+        Ok(Submission::Direct { message: saved, peer: None, state })
     }
 
     /// Resolve a single send target by EXACT agentId or native session id among the
@@ -1641,6 +1694,10 @@ impl AppState {
     }
 
     pub async fn reply_v2(self: &Arc<Self>, req: ReplyRequest) -> Result<Value, (StatusCode, String)> {
+        self.submit_reply(req).await.map(|result| result.into_json(false))
+    }
+
+    pub(crate) async fn submit_reply(self: &Arc<Self>, req: ReplyRequest) -> Result<Submission, (StatusCode, String)> {
         let identity = req.identity.as_deref().unwrap_or("global");
         if req.message.trim().is_empty() {
             return Err((StatusCode::BAD_REQUEST, "`message` must not be empty.".into()));
@@ -1891,16 +1948,12 @@ impl AppState {
             .store
             .create_reply(msg, answered_ack)
             .map_err(store_write_error)?;
-        self.dispatch_message_to_targets(&saved).await.map_err(internal_error)?;
+        let state = self.dispatch_with_receipt(&saved).await.map_err(internal_error)?;
         if ack_created {
             self.publish_ack(&saved_ack).map_err(internal_error)?;
         }
 
-        Ok(json!({
-            "ok": true,
-            "targetAgentId": target_id,
-            "message": saved
-        }))
+        Ok(Submission::Direct { message: saved, peer: None, state })
     }
 
     /// A reply answers a message that exists in this conversation and identity, was
@@ -2248,7 +2301,7 @@ impl AppState {
         req: SendRequest,
         identity: &str,
         expects_response: bool,
-    ) -> Result<Value, (StatusCode, String)> {
+    ) -> Result<Submission, (StatusCode, String)> {
         let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2363,7 +2416,7 @@ impl AppState {
                 self.record_and_broadcast_ack(ChannelAck {
                     conversation_id: conv_id,
                     message_id: msg_id,
-                    state: peer_resp.delivery_state,
+                    state: peer_resp.delivery_state.clone(),
                     actor_id: final_to.clone(),
                     actor_type: "peer".into(),
                     timestamp: now_ms(),
@@ -2371,12 +2424,9 @@ impl AppState {
                     attempt_count: Some(1),
                 })
                 .map_err(internal_error)?;
-                Ok(json!({
-                    "ok": true,
-                    "peerId": remote_peer_id,
-                    "targetAgentId": final_to,
-                    "message": saved
-                }))
+                Ok(Submission::Direct {
+                    message: saved, peer: Some(remote_peer_id.to_owned()), state: peer_resp.delivery_state,
+                })
             }
         }
     }
@@ -2395,7 +2445,7 @@ impl AppState {
         from_agent_name: Option<String>,
         content: String,
         identity: &str,
-    ) -> Result<Value, (StatusCode, String)> {
+    ) -> Result<Submission, (StatusCode, String)> {
         let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2488,7 +2538,7 @@ impl AppState {
         self.record_and_broadcast_ack(ChannelAck {
             conversation_id: final_conv.to_string(),
             message_id: reply_msg_id,
-            state: peer_resp.delivery_state,
+            state: peer_resp.delivery_state.clone(),
             actor_id: qualified_target.to_string(),
             actor_type: "peer".into(),
             timestamp: now_ms(),
@@ -2497,12 +2547,9 @@ impl AppState {
         })
         .map_err(internal_error)?;
 
-        Ok(json!({
-            "ok": true,
-            "peerId": remote_peer_id,
-            "targetAgentId": qualified_target,
-            "message": saved
-        }))
+        Ok(Submission::Direct {
+            message: saved, peer: Some(remote_peer_id.to_owned()), state: peer_resp.delivery_state,
+        })
     }
 
     async fn resend_to_remote_peer(

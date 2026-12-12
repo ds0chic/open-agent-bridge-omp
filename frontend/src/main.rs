@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api_client;
+mod delivery;
 mod refresh;
 mod state;
 mod timeline;
@@ -13,7 +14,7 @@ use egui_commonmark::CommonMarkCache;
 use egui_ltreeview::TreeViewState;
 use egui_notify::Toasts;
 use refresh::{fetch_snapshot, next_action, run_self_check};
-use state::{ActiveModal, BroadcastBatchSummary, PanelState, PrimaryView, RefreshRequest, UiAction, UiUpdate};
+use state::{ActiveModal, PanelState, PrimaryView, RefreshRequest, UiAction, UiUpdate};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -289,105 +290,9 @@ fn spawn_worker(
                                 UiUpdate::Error(format!("移除失败: {e}")),
                             ),
                         },
-                        UiAction::SendInWorkspace {
-                            req,
-                            revive_conv_id,
-                            draft_key,
-                        } => {
-                            let req_id = req.identity.as_deref().unwrap_or(&identity);
-                            if let Some(cid) = revive_conv_id {
-                                let _ = client.revive_conversation(&cid, req_id).await;
-                            }
-                            let msg_preview: String = req.message.chars().take(120).collect();
-                            match client.send_message(&req).await {
-                                Ok(v) => {
-                                    let is_bc = v.get("broadcast").and_then(|b| b.as_bool()) == Some(true);
-                                    if is_bc {
-                                        let sent = v.get("sentCount").and_then(|c| c.as_u64()).unwrap_or(0);
-                                        let summary = BroadcastBatchSummary {
-                                            timestamp_str: chrono::Local::now()
-                                                .format("%H:%M:%S")
-                                                .to_string(),
-                                            message_preview: msg_preview,
-                                            sent_count: sent,
-                                        };
-                                        emit_update(
-                                            &update_tx,
-                                            &shared_ctx,
-                                            UiUpdate::SendSucceeded {
-                                                backend: client.base_url().to_string(),
-                                                conversation_id: None,
-                                                broadcast_summary: Some(summary),
-                                                draft_key,
-                                                message: format!("已广播至 {sent} 个本机在线会话"),
-                                            },
-                                        );
-                                    } else {
-                                        let conv_id = v
-                                            .pointer("/message/conversationId")
-                                            .and_then(|s| s.as_str())
-                                            .map(str::to_string)
-                                            .or(req.conversation_id);
-                                        emit_update(
-                                            &update_tx,
-                                            &shared_ctx,
-                                            UiUpdate::SendSucceeded {
-                                                backend: client.base_url().to_string(),
-                                                conversation_id: conv_id,
-                                                broadcast_summary: None,
-                                                draft_key,
-                                                message: "消息已发送".into(),
-                                            },
-                                        );
-                                    }
-                                }
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::SendFailed {
-                                        backend: client.base_url().to_string(),
-                                        error: format!("发送失败: {e}"),
-                                    },
-                                ),
-                            }
-                        }
-                        UiAction::ReplyInWorkspace {
-                            req,
-                            revive_conv_id,
-                            draft_key,
-                        } => {
-                            let req_id = req.identity.as_deref().unwrap_or(&identity);
-                            if let Some(cid) = revive_conv_id {
-                                let _ = client.revive_conversation(&cid, req_id).await;
-                            }
-                            match client.reply_message(&req).await {
-                                Ok(v) => {
-                                    let conv_id = v
-                                        .pointer("/message/conversationId")
-                                        .and_then(|s| s.as_str())
-                                        .map(str::to_string)
-                                        .or(req.conversation_id);
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::SendSucceeded {
-                                            backend: client.base_url().to_string(),
-                                            conversation_id: conv_id,
-                                            broadcast_summary: None,
-                                            draft_key,
-                                            message: "已回复提问并核销回执".into(),
-                                        },
-                                    );
-                                }
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::SendFailed {
-                                        backend: client.base_url().to_string(),
-                                        error: format!("回复失败: {e}"),
-                                    },
-                                ),
-                            }
+                        UiAction::Submit { request, revive_conv_id, draft_key } => {
+                            let update = delivery::submit(&client, &identity, request, revive_conv_id, draft_key).await;
+                            emit_update(&update_tx, &shared_ctx, update);
                         }
                         UiAction::SelectConversation {
                             conv_id,
