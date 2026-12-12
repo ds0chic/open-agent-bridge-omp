@@ -2,6 +2,7 @@
 
 mod api_client;
 mod state;
+mod timeline;
 mod ui;
 
 use anyhow::Result;

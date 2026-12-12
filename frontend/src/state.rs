@@ -1,11 +1,12 @@
+use crate::timeline::Timeline;
+use std::rc::Rc;
 use oab_protocol::api::{
     BridgeState, ConnectorSetupRequest, DiscoveredSession, HarnessDescriptor, HealReport,
     MetadataUpdateRequest, PeerBridgeState, ReplyRequest, SendRequest, ServerStatusResponse,
     TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
-    is_resendable_failure, ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot,
-    ChannelDeliveryState, MessageStatusView,
+    ChannelConversationListEntry, ChannelConversationSnapshot, MessageStatusView,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -253,7 +254,7 @@ pub struct PanelState {
     pub workspace_target: Option<WorkspaceTarget>,
     pub forced_new_conv_id: Option<String>,
     pub selected_conv_id: Option<String>,
-    pub selected_conv_detail: Option<ChannelConversationSnapshot>,
+    pub selected_conv_detail: Option<Rc<Timeline>>,
     pub selected_reply_to: Option<String>,
     pub inspected_msg_status: Option<MessageStatusView>,
 
@@ -809,7 +810,7 @@ impl PanelState {
                     self.selected_conv_id
                         .as_deref()
                         .is_none_or(|sel| sel == d.conversation_id.as_str())
-                });
+                }).map(|d| Rc::new(Timeline::from(d)));
 
                 self.reconcile_selected_session_target();
 
@@ -974,7 +975,7 @@ impl PanelState {
                 if backend == self.backend_url
                     && self.selected_conv_id.as_deref() == Some(detail.conversation_id.as_str())
                 {
-                    self.selected_conv_detail = Some(detail);
+                    self.selected_conv_detail = Some(Rc::new(Timeline::from(detail)));
                 }
                 false
             }
@@ -1257,119 +1258,6 @@ pub fn group_sessions_by_device<'a>(
     groups
 }
 
-// --- ACK Stepper Pure Model ---
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AckStepStatus {
-    Pending,
-    Reached,
-    Current,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AckStepperModel {
-    pub steps: Vec<(&'static str, AckStepStatus)>,
-    pub attempt_count: u32,
-    pub failure_detail: Option<String>,
-    pub is_resendable: bool,
-}
-
-pub fn build_ack_stepper_model(
-    all_acks: &[ChannelAck],
-    message_id: &str,
-    attempt_count: Option<u32>,
-    expects_response: Option<bool>,
-) -> AckStepperModel {
-    let cur_attempt = attempt_count.unwrap_or(1);
-    let msg_acks: Vec<&ChannelAck> = all_acks
-        .iter()
-        .filter(|a| a.message_id == message_id)
-        .collect();
-    let delivered_any_attempt = msg_acks.iter().any(|a| {
-        matches!(
-            a.state,
-            ChannelDeliveryState::DisplayedToClient | ChannelDeliveryState::Answered
-        )
-    });
-    let cur_acks: Vec<&ChannelAck> = msg_acks
-        .into_iter()
-        .filter(|a| a.attempt_count.unwrap_or(1) == cur_attempt)
-        .collect();
-
-    let labels: &[&'static str] = if expects_response == Some(false) {
-        &["排队", "到桥", "已送达"]
-    } else {
-        &["排队", "到桥", "已送达", "已回复"]
-    };
-    let max_idx = labels.len() - 1;
-
-    let mut highest_ok: usize = 0; // A persisted message is always at least Queued (step 0)
-    let mut failed_detail: Option<String> = None;
-    let mut last_was_failed = false;
-
-    for a in &cur_acks {
-        match a.state {
-            ChannelDeliveryState::Queued => {
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::DeliveredToBridge => {
-                highest_ok = highest_ok.max(1);
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::DisplayedToClient => {
-                highest_ok = highest_ok.max(2);
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::Answered => {
-                highest_ok = highest_ok.max(max_idx);
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::Failed => {
-                last_was_failed = true;
-                failed_detail = Some(a.detail.clone().unwrap_or_default());
-            }
-        }
-    }
-
-    let mut steps = Vec::with_capacity(labels.len());
-    if last_was_failed {
-        let fail_idx = (highest_ok + 1).min(max_idx);
-        for (idx, &lbl) in labels.iter().enumerate() {
-            let st = if idx < fail_idx {
-                AckStepStatus::Reached
-            } else if idx == fail_idx {
-                AckStepStatus::Failed
-            } else {
-                AckStepStatus::Pending
-            };
-            steps.push((lbl, st));
-        }
-    } else {
-        for (idx, &lbl) in labels.iter().enumerate() {
-            let st = if idx < highest_ok || highest_ok == max_idx && idx == max_idx {
-                AckStepStatus::Reached
-            } else if idx == highest_ok {
-                AckStepStatus::Current
-            } else {
-                AckStepStatus::Pending
-            };
-            steps.push((lbl, st));
-        }
-    }
-
-    let is_resendable = last_was_failed
-        && !delivered_any_attempt
-        && is_resendable_failure(failed_detail.as_deref());
-
-    AckStepperModel {
-        steps,
-        attempt_count: cur_attempt,
-        failure_detail: if last_was_failed { failed_detail } else { None },
-        is_resendable,
-    }
-}
-
 pub fn filter_sessions<'a>(
     sessions: &'a [DiscoveredSession],
     query: &str,
@@ -1444,7 +1332,7 @@ pub fn parity_tooltip(rest_endpoint: &str, mcp_tool: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oab_protocol::compat::{ChannelMessage, ChannelMessageKind, PRE_NATIVE_FAILURE};
+    use oab_protocol::compat::{ChannelMessage, ChannelMessageKind};
 
     fn sample_session(
         short_id: &str,
@@ -1759,73 +1647,6 @@ mod tests {
 
         st.request_run_gc();
         assert!(matches!(st.confirm_modal(), Some(UiAction::RunGc { .. })));
-    }
-
-    #[test]
-    fn ack_stepper_filters_by_current_attempt_and_respects_expects_response() {
-        let acks = vec![
-            // Attempt 1 failed pre-native
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::DeliveredToBridge,
-                actor_id: "hub".into(),
-                actor_type: "hub".into(),
-                timestamp: 10,
-                detail: None,
-                attempt_count: Some(1),
-            },
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::Failed,
-                actor_id: "hub".into(),
-                actor_type: "hub".into(),
-                timestamp: 11,
-                detail: Some(format!("{PRE_NATIVE_FAILURE} pipe timeout")),
-                attempt_count: Some(1),
-            },
-            // Attempt 2 succeeded (`DisplayedToClient`)
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::DeliveredToBridge,
-                actor_id: "hub".into(),
-                actor_type: "hub".into(),
-                timestamp: 20,
-                detail: None,
-                attempt_count: Some(2),
-            },
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::DisplayedToClient,
-                actor_id: "client".into(),
-                actor_type: "client".into(),
-                timestamp: 21,
-                detail: None,
-                attempt_count: Some(2),
-            },
-        ];
-
-        // Viewing Attempt 1 while `attempt_count = Some(1)` -> failed & resendable
-        let m_att1 = build_ack_stepper_model(&acks[..2], "m1", Some(1), Some(true));
-        assert_eq!(m_att1.steps.len(), 4);
-        assert!(m_att1.is_resendable);
-        assert!(m_att1.steps.iter().any(|(_, s)| *s == AckStepStatus::Failed));
-
-        // Viewing Attempt 2 (`attempt_count = Some(2)`) -> NOT stained red by Attempt 1's failure!
-        let m_att2 = build_ack_stepper_model(&acks, "m1", Some(2), Some(true));
-        assert_eq!(m_att2.steps.len(), 4);
-        assert!(!m_att2.is_resendable);
-        assert!(m_att2.failure_detail.is_none());
-        assert!(!m_att2.steps.iter().any(|(_, s)| *s == AckStepStatus::Failed));
-        assert_eq!(m_att2.steps[2], ("已送达", AckStepStatus::Current));
-
-        // Reply message (`expects_response = Some(false)`) -> 3-step terminal bar (`已送达` is Reached)
-        let m_no_resp = build_ack_stepper_model(&acks, "m1", Some(2), Some(false));
-        assert_eq!(m_no_resp.steps.len(), 3);
-        assert_eq!(m_no_resp.steps[2], ("已送达", AckStepStatus::Reached));
     }
 
     #[test]

@@ -1240,19 +1240,9 @@ fn render_conversation_observer_workspace(
         .clone()
         .filter(|d| d.conversation_id == conv_id);
 
-    let mut participants: Vec<String> = Vec::new();
-    if let Some(d) = &detail_opt {
-        for m in &d.messages {
-            if m.from_agent_id != "oab-panel" && !participants.contains(&m.from_agent_id) {
-                participants.push(m.from_agent_id.clone());
-            }
-            if let Some(to) = &m.to_agent_id {
-                if to != "oab-panel" && !participants.contains(to) {
-                    participants.push(to.clone());
-                }
-            }
-        }
-    }
+    let participants = detail_opt.as_ref()
+        .map(|d| d.participants.as_slice())
+        .unwrap_or_default();
 
     let obs_hdr = egui::Panel::top("workspace_conv_obs_header")
         .frame(
@@ -1274,7 +1264,7 @@ fn render_conversation_observer_workspace(
                 };
                 ui.strong(egui::RichText::new(title).size(15.0));
 
-                for pid in &participants {
+                for pid in participants {
                     if let Some(s) = state
                         .sessions
                         .iter()
@@ -1339,11 +1329,8 @@ fn render_conversation_observer_workspace(
     theme::paint_rect_bottom_hairline(ui, obs_hdr.response.rect, p);
 
     let single_1to1_partner = if participants.len() == 1
-        && detail_opt.as_ref().is_some_and(|d| {
-            d.messages
-                .iter()
-                .any(|m| m.from_agent_id == "oab-panel" || m.to_agent_id.as_deref() == Some("oab-panel"))
-        }) {
+        && detail_opt.as_ref().is_some_and(|d| d.includes_panel)
+    {
         Some(participants[0].clone())
     } else {
         None
@@ -1483,7 +1470,7 @@ fn render_conversation_observer_workspace(
             conversations::render_timeline(
                 ui,
                 state,
-                detail_opt.as_ref(),
+                detail_opt.as_deref(),
                 "正在加载对话",
                 "对话详情加载完成后将自动显示在此处。",
                 md_cache,
@@ -1959,7 +1946,7 @@ fn render_session_1to1_workspace(
             conversations::render_timeline(
                 ui,
                 state,
-                detail_opt.as_ref(),
+                detail_opt.as_deref(),
                 &empty_title,
                 empty_hint,
                 md_cache,
