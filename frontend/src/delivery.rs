@@ -12,11 +12,15 @@ pub async fn submit(
     draft_key: String,
 ) -> UiUpdate {
     let backend = client.base_url().to_owned();
-    let fail = |error| UiUpdate::SendFailed {backend: backend.clone(), error};
-    let owner = match &request {
-        WorkspaceRequest::Send(req) => req.identity.as_deref(),
-        WorkspaceRequest::Reply(req) => req.identity.as_deref(),
-    }.unwrap_or(identity);
+    let fail = |error| UiUpdate::SendFailed {
+        backend: backend.clone(),
+        error,
+    };
+    let (owner, submitted_from) = match &request {
+        WorkspaceRequest::Send(req) => (req.identity.as_deref(), req.conversation_id.clone()),
+        WorkspaceRequest::Reply(req) => (req.identity.as_deref(), req.conversation_id.clone()),
+    };
+    let owner = owner.unwrap_or(identity);
     if let Some(cid) = revive_conv_id {
         if let Err(e) = client.revive_conversation(&cid, owner).await {
             return fail(format!("恢复归档失败，未提交消息：{e}"));
@@ -39,7 +43,11 @@ pub async fn submit(
             };
             let failed = receipt.failed_count;
             return UiUpdate::SendRecorded {
-                backend, draft_key, conversation_id: None, failed: failed > 0,
+                backend,
+                submitted_from,
+                draft_key,
+                conversation_id: None,
+                failed: failed > 0,
                 broadcast_summary: Some(BroadcastBatchSummary {
                     timestamp_str: chrono::Local::now().format("%H:%M:%S").to_string(),
                     message_preview: req.message.chars().take(120).collect(),
@@ -47,7 +55,9 @@ pub async fn submit(
                     failed_count: failed,
                 }),
                 message: if failed > 0 {
-                    format!("已提交 {sent} 条广播，其中 {failed} 条投递失败。请核对回执，勿重复广播。")
+                    format!(
+                        "已提交 {sent} 条广播，其中 {failed} 条投递失败。请核对回执，勿重复广播。"
+                    )
                 } else {
                     format!("已提交 {sent} 条广播，送达以回执为准。")
                 },
@@ -64,8 +74,12 @@ pub async fn submit(
         WorkspaceRequest::Reply(_) => "回复",
     };
     UiUpdate::SendRecorded {
-        backend, conversation_id: Some(message.conversation_id), broadcast_summary: None,
-        failed, draft_key,
+        backend,
+        submitted_from,
+        conversation_id: Some(message.conversation_id),
+        broadcast_summary: None,
+        failed,
+        draft_key,
         message: if failed {
             format!("{kind}已记录，但投递回执异常。草稿已保留，请先查询状态，勿重复提交。")
         } else {

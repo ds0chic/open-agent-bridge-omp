@@ -1046,7 +1046,7 @@ fn render_broadcast_workspace(
         });
     theme::paint_rect_bottom_hairline(ui, broadcast_hdr.response.rect, p);
 
-    let draft_key = WorkspaceTarget::Broadcast.draft_key();
+    let draft_key = state.draft_key(&WorkspaceTarget::Broadcast);
     egui::Panel::bottom("workspace_broadcast_composer")
         .frame(
             egui::Frame::new()
@@ -1315,7 +1315,9 @@ fn render_conversation_observer_workspace(
         None
     };
 
-    let draft_key = format!("conv:{conv_id}");
+    let draft_key = state.draft_key(&WorkspaceTarget::Conversation {
+        conversation_id: conv_id.to_owned(),
+    });
     egui::Panel::bottom("workspace_conv_obs_composer")
         .frame(
             egui::Frame::new()
@@ -1758,12 +1760,11 @@ fn render_session_1to1_workspace(
     theme::paint_rect_bottom_hairline(ui, session_hdr.response.rect, p);
 
     // 2. Floating Unified Rounded Chat Composer Card
-    let draft_key = WorkspaceTarget::Session {
+    let draft_key = state.draft_key(&WorkspaceTarget::Session {
         exact_id: exact_id.clone(),
         short_id,
         peer_id: peer_id.clone(),
-    }
-    .draft_key();
+    });
     let can_send = exact_id.is_some()
         && !state.sending_in_flight
         && (is_live || (healable_local && state.auto_heal_on_send));

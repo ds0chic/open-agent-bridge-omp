@@ -7,8 +7,8 @@ use oab_protocol::api::{
     StatusSnapshot, TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
-    ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState, ClientSessionMetadata,
-    MessageStatusView,
+    ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState,
+    ClientSessionMetadata, MessageStatusView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -310,7 +310,10 @@ impl ApiClient {
     ) -> Result<Option<ChannelConversationSnapshot>> {
         let res = self
             .http
-            .get(format!("{}/api/v1/conversations/{}", self.base_url, conv_id))
+            .get(format!(
+                "{}/api/v1/conversations/{}",
+                self.base_url, conv_id
+            ))
             .query(&[
                 (
                     "includeSuppressed",
@@ -464,7 +467,10 @@ pub fn spawn_ws_watcher(
                     }
                 }
             }
-            notify(WsNotice::Connected { backend: base, connected: false });
+            notify(WsNotice::Connected {
+                backend: base,
+                connected: false,
+            });
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(1800)) => {}
                 changed = url_rx.changed() => if changed.is_err() { return; }
@@ -518,13 +524,21 @@ mod tests {
     async fn switching_hubs_cancels_an_incomplete_websocket_handshake() {
         let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (url, rx) = tokio::sync::watch::channel(format!("http://{}", old.local_addr().unwrap()));
+        let (url, rx) =
+            tokio::sync::watch::channel(format!("http://{}", old.local_addr().unwrap()));
         let (tx, _rx) = mpsc::unbounded_channel();
         spawn_ws_watcher(rx, "global".into(), tx, None);
         let limit = Duration::from_secs(2);
-        let (_stalled, _) = tokio::time::timeout(limit, old.accept()).await.unwrap().unwrap();
-        url.send(format!("http://{}", new.local_addr().unwrap())).unwrap();
-        tokio::time::timeout(limit, new.accept()).await.unwrap().unwrap();
+        let (_stalled, _) = tokio::time::timeout(limit, old.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        url.send(format!("http://{}", new.local_addr().unwrap()))
+            .unwrap();
+        tokio::time::timeout(limit, new.accept())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -535,7 +549,10 @@ mod tests {
             ("404 Not Found", not_found),
             ("200 OK", json!({ "ok": true }).to_string()),
             ("200 OK", json!({ "ok": true }).to_string()),
-            ("409 Conflict", json!({ "error": "not resendable" }).to_string()),
+            (
+                "409 Conflict",
+                json!({ "error": "not resendable" }).to_string(),
+            ),
         ])
         .await;
         let client = ApiClient::new(base);
@@ -546,7 +563,10 @@ mod tests {
             .is_none());
         client.suppress_conversation("c1", "team-b").await.unwrap();
         client.revive_conversation("c1", "team-b").await.unwrap();
-        let err = client.resend_message("c1", "m1", "team-b").await.unwrap_err();
+        let err = client
+            .resend_message("c1", "m1", "team-b")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("not resendable"));
         let seen = hub.await.unwrap();
         assert_eq!(seen.len(), 4);
@@ -565,19 +585,29 @@ mod tests {
         let (base, hub) = scripted_hub(vec![
             ("200 OK", status.to_string()),
             ("200 OK", "[]".into()),
-        ]).await;
-        ApiClient::new(base).fetch_local_status("team").await.unwrap();
+        ])
+        .await;
+        ApiClient::new(base)
+            .fetch_local_status("team")
+            .await
+            .unwrap();
         let requests = hub.await.unwrap();
         assert!(requests[0].contains("/status?identity=team&includeSessions=true"));
         assert!(requests[1].contains("/sessions?identity=team&includeDropped=true"));
 
         status["sessions"] = json!([]);
         let (base, hub) = scripted_hub(vec![("200 OK", status.to_string())]).await;
-        ApiClient::new(base).fetch_local_status("team").await.unwrap();
+        ApiClient::new(base)
+            .fetch_local_status("team")
+            .await
+            .unwrap();
         assert_eq!(hub.await.unwrap().len(), 1);
 
         let (base, hub) = scripted_hub(vec![("503 Unavailable", "offline".into())]).await;
-        let err = ApiClient::new(base).fetch_local_status("team").await.unwrap_err();
+        let err = ApiClient::new(base)
+            .fetch_local_status("team")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("503"));
         assert_eq!(hub.await.unwrap().len(), 1);
     }
@@ -587,19 +617,27 @@ mod tests {
         use crate::state::{PanelState, RefreshRequest, UiUpdate};
         let (base, hub) = routed_hub(5, |line| {
             if line.contains("/status?") {
-                ("200 OK", json!({
-                    "status": "ok", "version": "2", "uptimeMs": 12, "identity": "global",
-                    "counts": oab_protocol::api::StatusCounts::default(), "sessions": [],
-                    "dbPath": "db", "runtimeDir": "run", "httpMcpEndpoint": "/mcp"
-                }).to_string())
+                (
+                    "200 OK",
+                    json!({
+                        "status": "ok", "version": "2", "uptimeMs": 12, "identity": "global",
+                        "counts": oab_protocol::api::StatusCounts::default(), "sessions": [],
+                        "dbPath": "db", "runtimeDir": "run", "httpMcpEndpoint": "/mcp"
+                    })
+                    .to_string(),
+                )
             } else if line.contains("agentId=client") {
                 ("503 Unavailable", "thread list offline".into())
             } else if line.contains("/conversations/c?") {
-                ("200 OK", json!({"conversationId":"c","messages":[],"acknowledgements":[]}).to_string())
+                (
+                    "200 OK",
+                    json!({"conversationId":"c","messages":[],"acknowledgements":[]}).to_string(),
+                )
             } else {
                 ("200 OK", "[]".into())
             }
-        }).await;
+        })
+        .await;
         let client = ApiClient::new(&base);
         let mut state = PanelState::new(base.clone());
         state.bound_agent_for_conversations = Some("client".into());
@@ -609,7 +647,8 @@ mod tests {
             "lastMessage": {"conversationId":"c","messageId":"m","fromAgentId":"client","content":"old","createdAt":1}
         })).unwrap());
         let req = RefreshRequest {
-            bound_agent_id: Some("client".into()), selected_conv_id: Some("c".into()),
+            bound_agent_id: Some("client".into()),
+            selected_conv_id: Some("c".into()),
             ..RefreshRequest::initial("global")
         };
         state.apply_update(crate::refresh::fetch_snapshot(&client, req).await);
@@ -618,7 +657,9 @@ mod tests {
         assert_eq!(state.agent_conversations.len(), 1);
         assert!(state.agent_notice.as_deref().unwrap().contains("503"));
         state.apply_update(UiUpdate::AgentConversationsLoaded {
-            backend: base, agent_id: "client".into(), list: vec![],
+            backend: base,
+            agent_id: "client".into(),
+            list: vec![],
         });
         assert!(state.agent_conversations.is_empty() && state.agent_notice.is_none());
         assert_eq!(hub.await.unwrap().len(), 5);
@@ -637,23 +678,42 @@ mod tests {
         let (base, hub) = scripted_hub(vec![
             ("200 OK", mesh.to_string()),
             ("503 Unavailable", "test timeout".into()),
-            ("200 OK", json!({"enabled":true,"backendState":"Unavailable","detail":"provider error"}).to_string()),
-            ("200 OK", json!({"enabled":false,"backendState":"Disabled"}).to_string()),
-            ("200 OK", json!({"enabled":true,"backendState":"Running","peers":[]}).to_string()),
-        ]).await;
+            (
+                "200 OK",
+                json!({"enabled":true,"backendState":"Unavailable","detail":"provider error"})
+                    .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"enabled":false,"backendState":"Disabled"}).to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"enabled":true,"backendState":"Running","peers":[]}).to_string(),
+            ),
+        ])
+        .await;
         let client = ApiClient::new(format!(" {base}/ "));
         assert_eq!(client.base_url(), base);
-        assert!(matches!(crate::refresh::fetch_peers(&client, "team", true).await,
+        assert!(
+            matches!(crate::refresh::fetch_peers(&client, "team", true).await,
             UiUpdate::PeersLoaded { result:PeerRefresh::Failed(msg), user_triggered:true, .. }
-                if msg.contains("test timeout")));
-        assert!(matches!(crate::refresh::fetch_peers(&client, "team", true).await,
-            UiUpdate::PeersLoaded { result: PeerRefresh::Failed(msg), .. } if msg.contains("provider error")));
-        assert!(matches!(crate::refresh::fetch_peers(&client, "team", false).await,
+                if msg.contains("test timeout"))
+        );
+        assert!(
+            matches!(crate::refresh::fetch_peers(&client, "team", true).await,
+            UiUpdate::PeersLoaded { result: PeerRefresh::Failed(msg), .. } if msg.contains("provider error"))
+        );
+        assert!(
+            matches!(crate::refresh::fetch_peers(&client, "team", false).await,
             UiUpdate::PeersLoaded { result: PeerRefresh::Ready { mesh, sessions }, .. }
-                if !mesh.enabled && sessions.is_empty()));
-        assert!(matches!(crate::refresh::fetch_peers(&client, "team", false).await,
+                if !mesh.enabled && sessions.is_empty())
+        );
+        assert!(
+            matches!(crate::refresh::fetch_peers(&client, "team", false).await,
             UiUpdate::PeersLoaded { result: PeerRefresh::Ready { sessions, .. }, .. }
-                if sessions.is_empty()));
+                if sessions.is_empty())
+        );
         let seen = hub.await.unwrap();
         assert_eq!(seen.len(), 5);
         assert!(seen[1].contains("includePeers=true"));
@@ -677,37 +737,111 @@ mod tests {
     async fn submission_reports_immediate_failure_and_preserves_the_draft() {
         use crate::state::{PanelState, WorkspaceRequest, WorkspaceTarget};
         let (base, hub) = scripted_hub(vec![
-            ("201 Created", json!({"ok":true,"message":{"conversationId":"c"},"deliveryState":"failed"}).to_string()),
-            ("201 Created", json!({"ok":true,"message":{"conversationId":"c"}}).to_string()),
-            ("201 Created", json!({"ok":true,"broadcast":true,"sentCount":3,"failedCount":1}).to_string()),
+            (
+                "201 Created",
+                json!({"ok":true,"message":{"conversationId":"c"},"deliveryState":"failed"})
+                    .to_string(),
+            ),
+            (
+                "201 Created",
+                json!({"ok":true,"message":{"conversationId":"c"}}).to_string(),
+            ),
+            (
+                "201 Created",
+                json!({"ok":true,"broadcast":true,"sentCount":3,"failedCount":1}).to_string(),
+            ),
             ("500 Internal Server Error", "archive unavailable".into()),
-        ]).await;
+        ])
+        .await;
         let client = ApiClient::new(&base);
         let mut st = PanelState::new(base);
-        st.workspace_target = Some(WorkspaceTarget::Conversation {conversation_id:"c".into()});
-        let key = st.workspace_target.as_ref().unwrap().draft_key();
+        st.workspace_target = Some(WorkspaceTarget::Conversation {
+            conversation_id: "c".into(),
+        });
+        let key = st.draft_key(st.workspace_target.as_ref().unwrap());
         st.drafts.insert(key.clone(), "text".into());
-        let send = WorkspaceRequest::Send(SendRequest {message:"text".into(), ..Default::default()});
-        let reply = WorkspaceRequest::Reply(ReplyRequest {message:"text".into(), ..Default::default()});
-        let broadcast = WorkspaceRequest::Send(SendRequest {message:"text".into(),broadcast:Some(true),..Default::default()});
+        let send = WorkspaceRequest::Send(SendRequest {
+            message: "text".into(),
+            ..Default::default()
+        });
+        let reply = WorkspaceRequest::Reply(ReplyRequest {
+            message: "text".into(),
+            ..Default::default()
+        });
+        let broadcast = WorkspaceRequest::Send(SendRequest {
+            message: "text".into(),
+            broadcast: Some(true),
+            ..Default::default()
+        });
         st.sending_in_flight = true;
-        assert!(st.apply_update(crate::delivery::submit(&client, "team", send.clone(), None, key.clone()).await));
+        assert!(st.apply_update(
+            crate::delivery::submit(&client, "team", send.clone(), None, key.clone()).await
+        ));
         assert_eq!(st.selected_conv_id.as_deref(), Some("c"));
         assert!(!st.sending_in_flight && st.drafts.contains_key(&key));
         assert!(st.toast_queue.last().unwrap().is_err);
         st.apply_update(crate::delivery::submit(&client, "team", reply, None, key.clone()).await);
         assert!(!st.drafts.contains_key(&key)); // Legacy accepted reply with no dispatch field.
-        let bc_key = WorkspaceTarget::Broadcast.draft_key();
+        let bc_key = st.draft_key(&WorkspaceTarget::Broadcast);
         st.drafts.insert(bc_key.clone(), "text".into());
-        st.apply_update(crate::delivery::submit(&client, "team", broadcast, None, bc_key.clone()).await);
+        st.apply_update(
+            crate::delivery::submit(&client, "team", broadcast, None, bc_key.clone()).await,
+        );
         assert!(st.drafts.contains_key(&bc_key));
         assert_eq!(st.broadcast_history[0].failed_count, 1);
-        st.apply_update(crate::delivery::submit(&client, "team", send, Some("c".into()), key).await);
+        st.switch_backend("http://other-hub".into());
+        assert!(!st
+            .drafts
+            .contains_key(&st.draft_key(&WorkspaceTarget::Broadcast)));
+        st.switch_backend(format!(" {}/ ", client.base_url()));
+        st.identity = "other".into();
+        assert!(!st
+            .drafts
+            .contains_key(&st.draft_key(&WorkspaceTarget::Broadcast)));
+        st.identity = "global".into();
+        assert_eq!(
+            st.drafts[&st.draft_key(&WorkspaceTarget::Broadcast)],
+            "text"
+        );
+        st.apply_update(
+            crate::delivery::submit(&client, "team", send, Some("c".into()), key).await,
+        );
         assert!(st.toast_queue.last().unwrap().message.contains("未提交"));
         let seen = hub.await.unwrap();
         assert!(seen[0].contains("/send?includeReceipt=true"));
         assert!(seen[1].contains("/reply?includeReceipt=true"));
         assert!(seen[3].contains("/c/revive?identity=team"));
+    }
+
+    #[tokio::test]
+    async fn late_reply_does_not_replace_a_new_thread_on_the_same_agent() {
+        use crate::state::{PanelState, WorkspaceRequest};
+        let (base, hub) = scripted_hub(vec![(
+            "201 Created",
+            json!({"ok":true,"message":{"conversationId":"original"}}).to_string(),
+        )])
+        .await;
+        let client = ApiClient::new(&base);
+        let mut st = PanelState::new(base);
+        st.select_session_node(Some("agent".into()), "agent".into(), None);
+        st.select_conversation("original".into());
+        let key = st.draft_key(st.workspace_target.as_ref().unwrap());
+        st.drafts.insert(key.clone(), "text".into());
+        st.sending_in_flight = true;
+        let request = WorkspaceRequest::Reply(ReplyRequest {
+            message: "text".into(),
+            conversation_id: Some("original".into()),
+            reply_to: Some("m".into()),
+            ..Default::default()
+        });
+        let receipt = crate::delivery::submit(&client, "global", request, None, key.clone()).await;
+        let next = st.start_new_1to1_conversation();
+        assert!(st.apply_update(receipt));
+        assert_eq!(st.selected_conv_id.as_ref(), Some(&next));
+        assert_eq!(st.forced_new_conv_id.as_ref(), Some(&next));
+        assert!(!st.drafts.contains_key(&key) && !st.sending_in_flight);
+        assert!(!st.toast_queue.last().unwrap().is_err);
+        hub.await.unwrap();
     }
 
     #[tokio::test]

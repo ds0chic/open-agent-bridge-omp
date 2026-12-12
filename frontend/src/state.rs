@@ -52,7 +52,7 @@ pub enum WorkspaceTarget {
 }
 
 impl WorkspaceTarget {
-    pub fn draft_key(&self) -> String {
+    fn draft_suffix(&self) -> String {
         match self {
             WorkspaceTarget::Session {
                 exact_id,
@@ -229,6 +229,7 @@ pub enum UiUpdate {
     },
     SendRecorded {
         backend: String,
+        submitted_from: Option<String>,
         failed: bool,
         conversation_id: Option<String>,
         broadcast_summary: Option<BroadcastBatchSummary>,
@@ -327,6 +328,7 @@ fn detect_local_hostname() -> String {
 
 impl PanelState {
     pub fn new(backend_url: String) -> Self {
+        let backend_url = crate::api_client::normalize_backend_url(&backend_url);
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into());
@@ -380,6 +382,11 @@ impl PanelState {
         }
     }
 
+    pub fn draft_key(&self, target: &WorkspaceTarget) -> String {
+        // URL and identity are independent scopes, even for a local broadcast.
+        format!("{}\0{}\0{}", self.backend_url, self.identity, target.draft_suffix())
+    }
+
     pub fn refresh_action(&self) -> UiAction {
         UiAction::RefreshAll(RefreshRequest {
             identity: self.identity.clone(),
@@ -400,6 +407,7 @@ impl PanelState {
 
     /// Points the panel at another hub and forgets everything read from the old one.
     pub fn switch_backend(&mut self, url: String) {
+        let url = crate::api_client::normalize_backend_url(&url);
         self.backend_url = url.clone();
         self.backend_url_draft = url;
         self.ws_connected = false;
@@ -530,12 +538,11 @@ impl PanelState {
         else {
             return;
         };
-        let old_key = WorkspaceTarget::Session {
+        let old_key = self.draft_key(&WorkspaceTarget::Session {
             exact_id: old_eid.clone(),
             short_id: old_short.clone(),
             peer_id: old_peer.clone(),
-        }
-        .draft_key();
+        });
 
         let Some(found) = self.resolve_selected_session() else {
             return;
@@ -552,7 +559,7 @@ impl PanelState {
                 short_id: new_short,
                 peer_id: new_peer,
             };
-            let new_key = new_target.draft_key();
+            let new_key = self.draft_key(&new_target);
             if old_key != new_key {
                 if let Some(draft) = self.drafts.remove(&old_key) {
                     self.drafts.entry(new_key).or_insert(draft);
@@ -1047,6 +1054,7 @@ impl PanelState {
             }
             UiUpdate::SendRecorded {
                 backend,
+                submitted_from,
                 failed,
                 conversation_id,
                 broadcast_summary,
@@ -1071,10 +1079,10 @@ impl PanelState {
                 let still_on_same_target = self
                     .workspace_target
                     .as_ref()
-                    .map(WorkspaceTarget::draft_key)
+                    .map(|target| self.draft_key(target))
                     .as_deref()
                     == Some(draft_key.as_str());
-                if still_on_same_target {
+                if still_on_same_target && self.selected_conv_id == submitted_from {
                     self.selected_reply_to = None;
                     self.forced_new_conv_id = None;
                     if let Some(cid) = conversation_id {
@@ -1714,7 +1722,7 @@ mod tests {
             .any(|a| matches!(a, UiAction::BindAgentConversations { .. })));
 
         // Draft survives SendFailed!
-        let dkey = st.workspace_target.as_ref().unwrap().draft_key();
+        let dkey = st.draft_key(st.workspace_target.as_ref().unwrap());
         st.drafts
             .insert(dkey.clone(), "multi-line\nimportant prompt".into());
         st.sending_in_flight = true;
@@ -1731,6 +1739,7 @@ mod tests {
         // SendRecorded clears draft and locks the returned 1:1 conversationId!
         st.sending_in_flight = true;
         let need_refresh = st.apply_update(UiUpdate::SendRecorded {
+            submitted_from: None,
             failed: false,
             backend: "http://127.0.0.1:4999".into(),
             conversation_id: Some("conv-panel-1to1".into()),
@@ -1822,7 +1831,7 @@ mod tests {
         st.sessions = vec![dropped.clone()];
 
         st.select_session_node(Some("sid-drop".into()), "drop1111".into(), None);
-        let old_dkey = st.workspace_target.as_ref().unwrap().draft_key();
+        let old_dkey = st.draft_key(st.workspace_target.as_ref().unwrap());
         st.drafts.insert(old_dkey, "draft while dropped".into());
 
         // 2. After healing, Snapshot arrives with `agent_id: Some("client-claude-healed99")`, `short_id: "healed99"`
@@ -1858,7 +1867,7 @@ mod tests {
                 peer_id: None,
             })
         );
-        let new_dkey = st.workspace_target.as_ref().unwrap().draft_key();
+        let new_dkey = st.draft_key(st.workspace_target.as_ref().unwrap());
         assert_eq!(
             st.drafts.get(&new_dkey).map(String::as_str),
             Some("draft while dropped"),
@@ -1870,6 +1879,7 @@ mod tests {
         st.select_session_node(Some("client-codex-other222".into()), "other222".into(), None);
         assert!(st.selected_conv_id.is_none());
         st.apply_update(UiUpdate::SendRecorded {
+            submitted_from: None,
             failed: false,
             backend: "http://127.0.0.1:4999".into(),
             conversation_id: Some("conv-healed-1to1".into()),

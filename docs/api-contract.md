@@ -57,6 +57,8 @@ immediate `deliveryState`; a broadcast adds `failedCount` without changing
 existing response shape. Older hubs may omit both receipt fields.
 
 A failure known at submission keeps the draft, as does a failed archive revival.
+Drafts are scoped by hub, identity and destination. A late receipt does not
+switch the panel back to a previously selected thread on the same agent.
 Later acknowledgements can still change the status. Inspect the original message
 before any retry; the panel does not automatically submit a second copy.
 If an explicit local resend records an attempt but the native route is already
