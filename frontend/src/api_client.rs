@@ -49,6 +49,22 @@ pub fn normalize_backend_url(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_owned()
 }
 
+/// A non-success answer from the hub, with its status kept for callers that must tell a
+/// refusal from an uncertain outcome.
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
 impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = normalize_backend_url(&base_url.into());
@@ -77,12 +93,11 @@ impl ApiClient {
             Ok(res.json::<T>().await?)
         } else {
             let txt = res.text().await.unwrap_or_default();
-            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                if let Some(msg) = v.get("error").and_then(|e| e.as_str()) {
-                    anyhow::bail!("HTTP {status}: {msg}");
-                }
-            }
-            anyhow::bail!("HTTP {status}: {txt}");
+            let message = serde_json::from_str::<Value>(&txt)
+                .ok()
+                .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                .unwrap_or(txt);
+            Err(HttpError { status, message }.into())
         }
     }
 
@@ -731,6 +746,61 @@ mod tests {
         let seen = hub.await.unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].contains("/api/v1/peers?refresh=false"));
+    }
+
+    #[tokio::test]
+    async fn failed_reply_keeps_its_target_and_refusals_are_not_uncertain() {
+        use crate::delivery::submit;
+        use crate::state::{PanelState, WorkspaceRequest, WorkspaceTarget};
+        let recorded = |state: &str| {
+            json!({"ok":true,"message":{"conversationId":"c"},"deliveryState":state}).to_string()
+        };
+        let refused = json!({"error":"offline"}).to_string();
+        let (base, hub) = scripted_hub(vec![
+            ("201 Created", recorded("failed")),
+            ("409 Conflict", refused.clone()),
+            ("201 Created", recorded("queued")),
+            ("409 Conflict", refused),
+            ("504 Gateway Timeout", json!({"error":"timed out"}).to_string()),
+        ])
+        .await;
+        let client = ApiClient::new(&base);
+        let mut st = PanelState::new(base);
+        st.select_conversation_node("c".into());
+        st.selected_reply_to = Some("question".into());
+        let key = st.draft_key(&WorkspaceTarget::Conversation {
+            conversation_id: "c".into(),
+        });
+        st.drafts.insert(key.clone(), "answer".into());
+        let reply = WorkspaceRequest::Reply(ReplyRequest {
+            conversation_id: Some("c".into()),
+            reply_to: Some("question".into()),
+            message: "answer".into(),
+            ..Default::default()
+        });
+        let toast = |st: &PanelState| st.toast_queue.last().unwrap().message.clone();
+
+        // Recorded but undelivered, then refused: draft and reply target survive together.
+        for expected in ["投递回执异常", "未发送"] {
+            st.apply_update(submit(&client, "global", reply.clone(), None, key.clone()).await);
+            assert!(toast(&st).contains(expected), "{}", toast(&st));
+            assert!(st.drafts.contains_key(&key));
+            assert_eq!(st.selected_reply_to.as_deref(), Some("question"));
+        }
+        st.apply_update(submit(&client, "global", reply.clone(), None, key.clone()).await);
+        assert!(!st.drafts.contains_key(&key) && st.selected_reply_to.is_none());
+
+        // A partially stored broadcast and a lost remote response remain unconfirmed.
+        let broadcast = WorkspaceRequest::Send(SendRequest {
+            message: "all".into(),
+            broadcast: Some(true),
+            ..Default::default()
+        });
+        for request in [broadcast, reply] {
+            st.apply_update(submit(&client, "global", request, None, key.clone()).await);
+            assert!(toast(&st).contains("提交未获确认"), "{}", toast(&st));
+        }
+        hub.await.unwrap();
     }
 
     #[tokio::test]

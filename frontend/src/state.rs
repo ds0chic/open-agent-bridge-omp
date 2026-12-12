@@ -1083,7 +1083,11 @@ impl PanelState {
                     .as_deref()
                     == Some(draft_key.as_str());
                 if still_on_same_target && self.selected_conv_id == submitted_from {
-                    self.selected_reply_to = None;
+                    // A kept draft still answers the same question; dropping the target would
+                    // turn it into a new message or hide the observer composer.
+                    if !failed {
+                        self.selected_reply_to = None;
+                    }
                     self.forced_new_conv_id = None;
                     if let Some(cid) = conversation_id {
                         self.select_conversation(cid);

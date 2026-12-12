@@ -1,4 +1,4 @@
-use crate::api_client::ApiClient;
+use crate::api_client::{ApiClient, HttpError};
 use crate::state::{BroadcastBatchSummary, UiUpdate, WorkspaceRequest};
 use oab_protocol::compat::ChannelDeliveryState;
 
@@ -26,6 +26,7 @@ pub async fn submit(
             return fail(format!("恢复归档失败，未提交消息：{e}"));
         }
     }
+    let broadcast = matches!(&request, WorkspaceRequest::Send(r) if r.broadcast == Some(true));
     let result = match &request {
         WorkspaceRequest::Send(req) => client.send_message(req).await,
         WorkspaceRequest::Reply(req) => client.reply_message(req).await,
@@ -33,6 +34,15 @@ pub async fn submit(
     let receipt = match result {
         Ok(r) if r.ok => r,
         Ok(_) => return fail("Hub 未接受提交，草稿已保留。".into()),
+        // The hub answers 4xx before storing a direct message or reply. A broadcast may be
+        // refused after some recipients were stored, so it stays unconfirmed.
+        Err(e)
+            if !broadcast
+                && e.downcast_ref::<HttpError>()
+                    .is_some_and(|h| h.status.is_client_error()) =>
+        {
+            return fail(format!("未发送，Hub 已拒绝：{e}。草稿已保留。"))
+        }
         Err(e) => return fail(format!("提交未获确认：{e}。草稿已保留，请先核对记录。")),
     };
 
