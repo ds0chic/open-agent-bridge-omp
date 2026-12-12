@@ -52,8 +52,13 @@ pub async fn fetch_snapshot(client: &ApiClient, request: RefreshRequest) -> UiUp
     let id = &request.identity;
     let agent = async {
         match &request.bound_agent_id {
-            Some(aid) => client.fetch_conversations_for_agent(id, aid).await.map(Some),
-            None => Ok(None),
+            Some(aid) => Some(
+                client
+                    .fetch_conversations_for_agent(id, aid)
+                    .await
+                    .map_err(|e| format!("读取该会话的对话列表失败：{e}")),
+            ),
+            None => None,
         }
     };
     let detail = async {
@@ -63,17 +68,37 @@ pub async fn fetch_snapshot(client: &ApiClient, request: RefreshRequest) -> UiUp
         }
     };
     let backend = client.base_url().to_owned();
-    match tokio::try_join!(
-        client.fetch_local_status(id),
-        client.fetch_harnesses(id),
-        client.fetch_conversations(request.pending_only, request.include_suppressed, id, request.offset),
-        agent,
-        detail,
-    ) {
-        Ok(((status, sessions), harnesses, conversations, agent_conversations, detail)) => UiUpdate::Snapshot {
-            backend, request, status, harnesses, sessions, conversations, agent_conversations, detail,
+    // A bound agent's thread list is supplementary. A failed list must not
+    // discard a fresh page, status, or the conversation the user is reading.
+    let local = async {
+        tokio::try_join!(
+            client.fetch_local_status(id),
+            client.fetch_harnesses(id),
+            client.fetch_conversations(
+                request.pending_only,
+                request.include_suppressed,
+                id,
+                request.offset
+            ),
+            detail,
+        )
+    };
+    let (snapshot, agent_conversations) = tokio::join!(local, agent);
+    match snapshot {
+        Ok(((status, sessions), harnesses, conversations, detail)) => UiUpdate::Snapshot {
+            backend,
+            request,
+            status,
+            harnesses,
+            sessions,
+            conversations,
+            agent_conversations,
+            detail,
         },
-        Err(e) => UiUpdate::ConnectionError { backend, error: format!("刷新失败: {e}") },
+        Err(e) => UiUpdate::ConnectionError {
+            backend,
+            error: format!("刷新失败: {e}"),
+        },
     }
 }
 
@@ -81,9 +106,18 @@ pub async fn fetch_peers(client: &ApiClient, identity: &str, force: bool) -> UiU
     let result = match client.fetch_peers(force).await {
         Err(e) => PeerRefresh::Failed(format!("设备探测失败: {e}")),
         Ok(None) => PeerRefresh::Unsupported,
+        Ok(Some(mesh)) if mesh.enabled && mesh.backend_state == "Unavailable" => {
+            PeerRefresh::Failed(format!(
+                "设备探测不可用：{}",
+                mesh.detail.as_deref().unwrap_or("Unavailable")
+            ))
+        }
         Ok(Some(mesh)) => {
-            let ready = mesh.peers.iter()
-                .any(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady);
+            let ready = mesh.enabled
+                && mesh
+                    .peers
+                    .iter()
+                    .any(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady);
             let sessions = if ready {
                 client.fetch_remote_sessions(identity).await
             } else {
@@ -95,7 +129,11 @@ pub async fn fetch_peers(client: &ApiClient, identity: &str, force: bool) -> UiU
             }
         }
     };
-    UiUpdate::PeersLoaded { backend: client.base_url().to_owned(), result, user_triggered: force }
+    UiUpdate::PeersLoaded {
+        backend: client.base_url().to_owned(),
+        result,
+        user_triggered: force,
+    }
 }
 
 #[cfg(test)]
@@ -107,13 +145,20 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut deferred = None;
         for offset in 0..100 {
-            tx.send(UiAction::RefreshAll(RefreshRequest { offset, ..RefreshRequest::initial("a") })).unwrap();
+            tx.send(UiAction::RefreshAll(RefreshRequest {
+                offset,
+                ..RefreshRequest::initial("a")
+            }))
+            .unwrap();
         }
         tx.send(UiAction::SwitchBackend("second".into())).unwrap();
-        tx.send(UiAction::RefreshAll(RefreshRequest::initial("b"))).unwrap();
+        tx.send(UiAction::RefreshAll(RefreshRequest::initial("b")))
+            .unwrap();
         drop(tx);
-        assert!(matches!(next_action(&mut rx, &mut deferred).await,
-            Some(UiAction::RefreshAll(RefreshRequest { offset: 99, .. }))));
+        assert!(matches!(
+            next_action(&mut rx, &mut deferred).await,
+            Some(UiAction::RefreshAll(RefreshRequest { offset: 99, .. }))
+        ));
         assert!(matches!(next_action(&mut rx, &mut deferred).await,
             Some(UiAction::SwitchBackend(url)) if url == "second"));
         assert!(matches!(next_action(&mut rx, &mut deferred).await,

@@ -200,7 +200,7 @@ pub enum UiUpdate {
         harnesses: Vec<HarnessDescriptor>,
         sessions: Vec<DiscoveredSession>,
         conversations: Vec<ChannelConversationListEntry>,
-        agent_conversations: Option<Vec<ChannelConversationListEntry>>,
+        agent_conversations: Option<Result<Vec<ChannelConversationListEntry>, String>>,
         detail: Option<ChannelConversationSnapshot>,
     },
     ConversationArchiveChanged {
@@ -269,6 +269,7 @@ pub struct PanelState {
     pub peer_notice: Option<String>,
     pub conversations: Vec<ChannelConversationListEntry>,
     pub agent_conversations: Vec<ChannelConversationListEntry>,
+    pub agent_notice: Option<String>,
     pub bound_agent_for_conversations: Option<String>,
 
     pub workspace_target: Option<WorkspaceTarget>,
@@ -343,6 +344,7 @@ impl PanelState {
             peer_notice: None,
             conversations: Vec::new(),
             agent_conversations: Vec::new(),
+            agent_notice: None,
             bound_agent_for_conversations: None,
             workspace_target: None,
             forced_new_conv_id: None,
@@ -412,6 +414,7 @@ impl PanelState {
         self.include_suppressed = false;
         self.conversations.clear();
         self.agent_conversations.clear();
+        self.agent_notice = None;
         self.bound_agent_for_conversations = None;
         self.workspace_target = None;
         self.forced_new_conv_id = None;
@@ -429,8 +432,10 @@ impl PanelState {
         self.visible_msg_limit = DEFAULT_VISIBLE_MESSAGES;
     }
 
-    fn sync_archived_flags(&mut self) {
-        for c in self.agent_conversations.iter().chain(self.conversations.iter()) {
+    // Update archive state only from the rows just fetched. The other page can
+    // still hold a stale copy of the same thread after a successful revival.
+    fn remember_archive_flags(&mut self, rows: &[ChannelConversationListEntry]) {
+        for c in rows {
             match c.suppressed {
                 Some(true) => {
                     self.archived_conv_ids.insert(c.conversation_id.clone());
@@ -441,6 +446,12 @@ impl PanelState {
                 }
             }
         }
+    }
+
+    fn set_agent_conversations(&mut self, list: Vec<ChannelConversationListEntry>) {
+        self.remember_archive_flags(&list);
+        self.agent_conversations = list;
+        self.agent_notice = None;
     }
 
     /// Combined local + remote sessions currently known to the panel.
@@ -550,6 +561,8 @@ impl PanelState {
             self.workspace_target = Some(new_target);
             if let Some(ref eid) = new_eid {
                 if old_eid.as_ref() != Some(eid) {
+                    self.agent_notice = None;
+                    self.agent_conversations.clear();
                     self.bound_agent_for_conversations = Some(eid.clone());
                     self.pending_actions.push(UiAction::BindAgentConversations {
                         identity: self.identity.clone(),
@@ -650,6 +663,7 @@ impl PanelState {
         if let Some(eid) = exact_id {
             if self.bound_agent_for_conversations.as_deref() != Some(eid.as_str()) {
                 self.agent_conversations.clear();
+                self.agent_notice = None;
                 self.bound_agent_for_conversations = Some(eid.clone());
             }
             if let Some(best_cid) = self.find_best_1to1_conversation_id(&eid) {
@@ -697,10 +711,8 @@ impl PanelState {
             return None;
         }
         candidates.sort_by(|a, b| {
-            let a_arch = self.archived_conv_ids.contains(&a.conversation_id)
-                || a.suppressed.unwrap_or(false);
-            let b_arch = self.archived_conv_ids.contains(&b.conversation_id)
-                || b.suppressed.unwrap_or(false);
+            let a_arch = self.archived_conv_ids.contains(&a.conversation_id);
+            let b_arch = self.archived_conv_ids.contains(&b.conversation_id);
             (!b_arch)
                 .cmp(&(!a_arch))
                 .then_with(|| b.last_message.created_at.cmp(&a.last_message.created_at))
@@ -721,9 +733,7 @@ impl PanelState {
                 || c.last_message.to_agent_id.as_deref() == Some(exact_id);
             if involves && seen.insert(c.conversation_id.clone()) {
                 let mut copy = c.clone();
-                if self.archived_conv_ids.contains(&copy.conversation_id) {
-                    copy.suppressed = Some(true);
-                }
+                copy.suppressed = Some(self.archived_conv_ids.contains(&copy.conversation_id));
                 out.push(copy);
             }
         }
@@ -746,7 +756,7 @@ impl PanelState {
             .iter()
             .chain(self.agent_conversations.iter())
             .find(|c| c.conversation_id == cid)
-            .map(|c| c.suppressed.unwrap_or(false))
+            .map(|_| false)
     }
 
     // --- Modal Staging State Machine (Testable Headlessly) ---
@@ -839,14 +849,16 @@ impl PanelState {
                     && request.pending_only == self.pending_only
                     && request.include_suppressed == self.include_suppressed
                 {
+                    self.remember_archive_flags(&conversations);
                     self.conversations = conversations;
                 }
                 if request.bound_agent_id == self.bound_agent_for_conversations {
-                    if let Some(ac) = agent_conversations {
-                        self.agent_conversations = ac;
+                    match agent_conversations {
+                        Some(Ok(list)) => self.set_agent_conversations(list),
+                        Some(Err(error)) => self.agent_notice = Some(error),
+                        None => {}
                     }
                 }
-                self.sync_archived_flags();
                 // A missing detail is authoritative only for the selection that was requested.
                 if request.selected_conv_id == self.selected_conv_id {
                     self.selected_conv_detail = detail
@@ -899,15 +911,6 @@ impl PanelState {
                         } else {
                             self.archived_conv_ids.remove(&cid);
                         }
-                        for c in self
-                            .conversations
-                            .iter_mut()
-                            .chain(self.agent_conversations.iter_mut())
-                        {
-                            if c.conversation_id == cid {
-                                c.suppressed = Some(archived);
-                            }
-                        }
                     }
                     None if archived => {
                         if let Some(cur) = &self.selected_conv_id {
@@ -917,10 +920,9 @@ impl PanelState {
                         }
                         for c in self
                             .conversations
-                            .iter_mut()
-                            .chain(self.agent_conversations.iter_mut())
+                            .iter()
+                            .chain(self.agent_conversations.iter())
                         {
-                            c.suppressed = Some(true);
                             self.archived_conv_ids.insert(c.conversation_id.clone());
                         }
                     }
@@ -1000,8 +1002,7 @@ impl PanelState {
                     return false;
                 }
                 if self.bound_agent_for_conversations.as_deref() == Some(agent_id.as_str()) {
-                    self.agent_conversations = list;
-                    self.sync_archived_flags();
+                    self.set_agent_conversations(list);
                     if let Some(WorkspaceTarget::Session {
                         exact_id: Some(cur_eid),
                         ..
@@ -1545,6 +1546,24 @@ mod tests {
     }
 
     #[test]
+    fn revived_thread_does_not_reuse_an_old_archive_flag() {
+        let mut st = PanelState::new("hub".into());
+        st.bound_agent_for_conversations = Some("agent".into());
+        st.select_conversation("c".into());
+        let mut row = make_conv_entry("c", "agent", Some("oab-panel"), 1, true);
+        st.conversations.push(row.clone());
+        st.archived_conv_ids.insert("c".into());
+        row.suppressed = None;
+        st.apply_update(UiUpdate::AgentConversationsLoaded {
+            backend: "hub".into(),
+            agent_id: "agent".into(),
+            list: vec![row],
+        });
+        assert_eq!(st.selected_conversation_is_archived(), Some(false));
+        assert_eq!(st.threads_for_agent("agent")[0].suppressed, Some(false));
+    }
+
+    #[test]
     fn old_refresh_does_not_replace_the_new_page_binding_or_detail() {
         let mut st = PanelState::new("hub".into());
         st.select_conversation("current".into());
@@ -1558,7 +1577,7 @@ mod tests {
         let mut late = snapshot_from("hub", "old");
         if let UiUpdate::Snapshot { request, agent_conversations, .. } = &mut late {
             request.bound_agent_id = Some("old-agent".into());
-            *agent_conversations = Some(vec![]);
+            *agent_conversations = Some(Ok(vec![]));
         }
         st.apply_update(late);
         assert_eq!(st.conversations.len(), 1);

@@ -565,7 +565,7 @@ fn render_left_nav(
                                 .as_deref()
                                 .map(|id| state.friendly_agent_label(id))
                                 .unwrap_or_else(|| "*".into());
-                            let archived = entry.suppressed.unwrap_or(false);
+                            let archived = state.archived_conv_ids.contains(&entry.conversation_id);
                             let pend = entry.pending_reply;
                             let lbl = format!("{from} ↔ {to}");
                             let warn_c = p.warning;
@@ -1590,6 +1590,9 @@ fn render_session_1to1_workspace(
 
             // Thread Switcher Row
             if let Some(eid) = &exact_id {
+                if let Some(notice) = &state.agent_notice {
+                    ui.colored_label(p.warning, notice);
+                }
                 let threads: Vec<_> = state
                     .threads_for_agent(eid)
                     .into_iter()

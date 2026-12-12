@@ -428,61 +428,46 @@ pub fn spawn_ws_watcher(
     };
 
     tokio::spawn(async move {
-        loop {
-            let base = url_rx.borrow().clone();
-            let connected = async {
+        'watch: loop {
+            let base = url_rx.borrow_and_update().clone();
+            let connect = async {
                 let ws_url = ws_watch_url(&base, &identity)?;
                 anyhow::Ok(tokio_tungstenite::connect_async(ws_url.as_str()).await?)
-            }
-            .await;
-            match connected {
-                Ok((mut ws, _)) => {
-                    notify(WsNotice::Connected {
-                        backend: base.clone(),
-                        connected: true,
-                    });
-                    let mut url_changed = false;
-                    loop {
-                        tokio::select! {
-                            changed = url_rx.changed() => {
-                                if changed.is_ok() {
-                                    url_changed = true;
-                                    break;
-                                }
+            };
+            // A socket may open but never complete the handshake. Changing the
+            // hub must cancel that attempt as well as an established connection.
+            let connected = tokio::select! {
+                changed = url_rx.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                result = tokio::time::timeout(Duration::from_secs(8), connect) => result,
+            };
+            if let Ok(Ok((mut ws, _))) = connected {
+                notify(WsNotice::Connected {
+                    backend: base.clone(),
+                    connected: true,
+                });
+                loop {
+                    tokio::select! {
+                        changed = url_rx.changed() => {
+                            if changed.is_err() { return; }
+                            continue 'watch;
+                        }
+                        frame = ws.next() => match frame {
+                            Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {
+                                notify(WsNotice::RefreshNeeded { backend: base.clone() });
                             }
-                            frame = ws.next() => {
-                                match frame {
-                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {
-                                        notify(WsNotice::RefreshNeeded {
-                                            backend: base.clone(),
-                                        });
-                                    }
-                                    Some(Ok(_)) => {}
-                                    _ => {
-                                        notify(WsNotice::Connected {
-                                            backend: base.clone(),
-                                            connected: false,
-                                        });
-                                        break;
-                                    }
-                                }
-                            }
+                            Some(Ok(_)) => {}
+                            _ => break,
                         }
                     }
-                    if url_changed {
-                        continue;
-                    }
-                }
-                Err(_) => {
-                    notify(WsNotice::Connected {
-                        backend: base.clone(),
-                        connected: false,
-                    });
                 }
             }
+            notify(WsNotice::Connected { backend: base, connected: false });
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(1800)) => {}
-                _ = url_rx.changed() => {}
+                changed = url_rx.changed() => if changed.is_err() { return; }
             }
         }
     });
@@ -497,16 +482,26 @@ mod tests {
     async fn scripted_hub(
         replies: Vec<(&'static str, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let mut replies = replies.into_iter();
+        routed_hub(replies.len(), move |_| replies.next().unwrap()).await
+    }
+
+    async fn routed_hub(
+        count: usize,
+        mut reply: impl FnMut(&str) -> (&'static str, String) + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
             let mut seen = Vec::new();
-            for (status, body) in replies {
+            for _ in 0..count {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                seen.push(req.lines().next().unwrap().to_string());
+                let line = req.lines().next().unwrap();
+                let (status, body) = reply(line);
+                seen.push(line.to_string());
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -517,6 +512,19 @@ mod tests {
             seen
         });
         (base, handle)
+    }
+
+    #[tokio::test]
+    async fn switching_hubs_cancels_an_incomplete_websocket_handshake() {
+        let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, rx) = tokio::sync::watch::channel(format!("http://{}", old.local_addr().unwrap()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        spawn_ws_watcher(rx, "global".into(), tx, None);
+        let limit = Duration::from_secs(2);
+        let (_stalled, _) = tokio::time::timeout(limit, old.accept()).await.unwrap().unwrap();
+        url.send(format!("http://{}", new.local_addr().unwrap())).unwrap();
+        tokio::time::timeout(limit, new.accept()).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -575,6 +583,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_thread_list_keeps_last_good_rows_and_refreshes_open_detail() {
+        use crate::state::{PanelState, RefreshRequest, UiUpdate};
+        let (base, hub) = routed_hub(5, |line| {
+            if line.contains("/status?") {
+                ("200 OK", json!({
+                    "status": "ok", "version": "2", "uptimeMs": 12, "identity": "global",
+                    "counts": oab_protocol::api::StatusCounts::default(), "sessions": [],
+                    "dbPath": "db", "runtimeDir": "run", "httpMcpEndpoint": "/mcp"
+                }).to_string())
+            } else if line.contains("agentId=client") {
+                ("503 Unavailable", "thread list offline".into())
+            } else if line.contains("/conversations/c?") {
+                ("200 OK", json!({"conversationId":"c","messages":[],"acknowledgements":[]}).to_string())
+            } else {
+                ("200 OK", "[]".into())
+            }
+        }).await;
+        let client = ApiClient::new(&base);
+        let mut state = PanelState::new(base.clone());
+        state.bound_agent_for_conversations = Some("client".into());
+        state.select_conversation("c".into());
+        state.agent_conversations.push(serde_json::from_value(json!({
+            "conversationId": "c", "pendingReply": false, "expired": false,
+            "lastMessage": {"conversationId":"c","messageId":"m","fromAgentId":"client","content":"old","createdAt":1}
+        })).unwrap());
+        let req = RefreshRequest {
+            bound_agent_id: Some("client".into()), selected_conv_id: Some("c".into()),
+            ..RefreshRequest::initial("global")
+        };
+        state.apply_update(crate::refresh::fetch_snapshot(&client, req).await);
+        assert!(state.connection_error.is_none() && state.status.is_some());
+        assert!(state.selected_conv_detail.is_some());
+        assert_eq!(state.agent_conversations.len(), 1);
+        assert!(state.agent_notice.as_deref().unwrap().contains("503"));
+        state.apply_update(UiUpdate::AgentConversationsLoaded {
+            backend: base, agent_id: "client".into(), list: vec![],
+        });
+        assert!(state.agent_conversations.is_empty() && state.agent_notice.is_none());
+        assert_eq!(hub.await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
     async fn peer_refresh_surfaces_remote_query_errors_and_accepts_a_real_empty_mesh() {
         use crate::state::{PeerRefresh, UiUpdate};
         let mesh = json!({
@@ -587,6 +637,8 @@ mod tests {
         let (base, hub) = scripted_hub(vec![
             ("200 OK", mesh.to_string()),
             ("503 Unavailable", "test timeout".into()),
+            ("200 OK", json!({"enabled":true,"backendState":"Unavailable","detail":"provider error"}).to_string()),
+            ("200 OK", json!({"enabled":false,"backendState":"Disabled"}).to_string()),
             ("200 OK", json!({"enabled":true,"backendState":"Running","peers":[]}).to_string()),
         ]).await;
         let client = ApiClient::new(format!(" {base}/ "));
@@ -594,11 +646,16 @@ mod tests {
         assert!(matches!(crate::refresh::fetch_peers(&client, "team", true).await,
             UiUpdate::PeersLoaded { result:PeerRefresh::Failed(msg), user_triggered:true, .. }
                 if msg.contains("test timeout")));
+        assert!(matches!(crate::refresh::fetch_peers(&client, "team", true).await,
+            UiUpdate::PeersLoaded { result: PeerRefresh::Failed(msg), .. } if msg.contains("provider error")));
+        assert!(matches!(crate::refresh::fetch_peers(&client, "team", false).await,
+            UiUpdate::PeersLoaded { result: PeerRefresh::Ready { mesh, sessions }, .. }
+                if !mesh.enabled && sessions.is_empty()));
         assert!(matches!(crate::refresh::fetch_peers(&client, "team", false).await,
             UiUpdate::PeersLoaded { result: PeerRefresh::Ready { sessions, .. }, .. }
                 if sessions.is_empty()));
         let seen = hub.await.unwrap();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 5);
         assert!(seen[1].contains("includePeers=true"));
     }
 
