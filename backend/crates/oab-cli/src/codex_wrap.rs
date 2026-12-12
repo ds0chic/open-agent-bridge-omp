@@ -52,7 +52,10 @@ pub async fn cmd_wrap_codex(
         use std::os::windows::process::CommandExt;
         app_cmd.creation_flags(0x08000000);
     }
-    let mut app = AppServer(app_cmd.group().kill_on_drop(true).spawn()?);
+    let mut group = app_cmd.group();
+    #[cfg(windows)]
+    group.kill_on_drop(true);
+    let mut app = AppServer(group.spawn()?);
     let owner = ProcessOwner::capture(app.0.id()).context("app-server exited during startup")?;
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
