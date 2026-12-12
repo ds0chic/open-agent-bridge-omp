@@ -88,30 +88,35 @@ pub struct DshConnState {
     pub catalog: HashSet<String>,
 }
 
+/// A client resolved before a store write may disconnect during that write.
+/// Only a genuine inbox can accept a message without a live native receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    NativeOnly,
+    InboxAllowed,
+}
+
 /// A successful write is not proof of native delivery. Preserve the original
 /// JSON by default and expose the immediate dispatch result only on request.
 pub(crate) enum Submission {
-    Direct {
-        message: ChannelMessage,
-        peer: Option<String>,
-        state: ChannelDeliveryState,
-    },
-    Broadcast {
-        deliveries: Vec<Value>,
-        failed: usize,
-    },
+    Direct { body: Value, state: ChannelDeliveryState },
+    Broadcast { deliveries: Vec<Value>, failed: usize },
 }
 
 impl Submission {
+    fn direct(message: &ChannelMessage, peer: Option<&str>, state: ChannelDeliveryState) -> Self {
+        let mut body = json!({
+            "ok": true, "targetAgentId": message.to_agent_id, "message": message
+        });
+        if let Some(peer) = peer {
+            body["peerId"] = json!(peer);
+        }
+        Self::Direct { body, state }
+    }
+
     pub(crate) fn into_json(self, include_receipt: bool) -> Value {
         match self {
-            Self::Direct { message, peer, state } => {
-                let mut body = json!({
-                    "ok": true, "targetAgentId": message.to_agent_id, "message": message
-                });
-                if let Some(peer) = peer {
-                    body["peerId"] = Value::String(peer);
-                }
+            Self::Direct { mut body, state } => {
                 if include_receipt {
                     body["deliveryState"] = json!(state);
                 }
@@ -646,7 +651,7 @@ impl AppState {
                 "Client session {target_id} has no bound native session id; it is not addressable and the message was not stored."
             )));
         }
-        if self.is_exact_client(&target) && !self.is_agent_ws_live(target_id).await {
+        if self.route_for(&target) == Route::NativeOnly && !self.is_agent_ws_live(target_id).await {
             return Ok(Some(format!(
                 "Client session {target_id} is not connected to this registry yet (reconnecting); the message was not stored."
             )));
@@ -735,10 +740,15 @@ impl AppState {
     }
 
     pub async fn dispatch_message_to_targets(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<()> {
-        self.dispatch_with_receipt(msg).await.map(|_| ())
+        let route = self.registered_route(msg.to_agent_id.as_deref()).await;
+        self.dispatch_with_receipt(msg, route).await.map(|_| ())
     }
 
-    async fn dispatch_with_receipt(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<ChannelDeliveryState> {
+    pub(crate) async fn dispatch_with_receipt(
+        self: &Arc<Self>,
+        msg: &ChannelMessage,
+        route: Route,
+    ) -> anyhow::Result<ChannelDeliveryState> {
         if let Some(to_id) = msg.to_agent_id.as_deref() {
             let surr = self.surrogates.read().await.get(to_id).cloned();
             if let Some(surr) = surr {
@@ -794,7 +804,7 @@ impl AppState {
                 })?;
                 return Ok(state);
             }
-            return self.push_to_agent(msg, to_id).await;
+            return self.push_to_agent(msg, to_id, route).await;
         }
         // An untargeted message goes to every identified agent of its namespace.
         let identity = msg.identity.as_deref().unwrap_or("global");
@@ -886,18 +896,52 @@ impl AppState {
     }
 
     /// Exact-harness clients are reachable only through their live WS connection.
-    fn is_exact_client(&self, entry: &RegistryEntry) -> bool {
-        entry.registration.entry_type.as_deref() == Some("client")
+    fn route_for(&self, entry: &RegistryEntry) -> Route {
+        if entry.registration.entry_type.as_deref() == Some("client")
             && entry
                 .registration
                 .session
                 .as_ref()
                 .is_some_and(|s| self.connectors.by_id(&s.client).is_some())
+        {
+            Route::NativeOnly
+        } else {
+            Route::InboxAllowed
+        }
+    }
+
+    async fn registered_route(&self, id: Option<&str>) -> Route {
+        let agents = self.agents.read().await;
+        id.and_then(|id| agents.get(id))
+            .map(|entry| self.route_for(entry))
+            .unwrap_or(Route::InboxAllowed)
+    }
+
+    /// V1 sends and explicit replies can target a real inbox without a live agent.
+    pub(crate) async fn checked_route(
+        &self,
+        id: Option<&str>,
+        identity: &str,
+    ) -> Result<Route, (StatusCode, String)> {
+        let route = self.registered_route(id).await;
+        if let Some(err) = self
+            .offline_target_error(id, identity)
+            .await
+            .map_err(internal_error)?
+        {
+            return Err((StatusCode::CONFLICT, err));
+        }
+        Ok(route)
     }
 
     /// Deliver a targeted channel message on the target's own WS connection only (RC-6),
     /// never through the shared event bus that every connection reads.
-    async fn push_to_agent(&self, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<ChannelDeliveryState> {
+    async fn push_to_agent(
+        &self,
+        msg: &ChannelMessage,
+        to_id: &str,
+        route: Route,
+    ) -> anyhow::Result<ChannelDeliveryState> {
         let identity = msg.identity.as_deref().unwrap_or("global");
         // Anonymous watchers of the namespace learn that something changed, not what.
         self.publish(identity, Some(Vec::new()), "channel.message", Value::Null);
@@ -915,8 +959,7 @@ impl AppState {
         if tx.is_some_and(|tx| tx.try_send(frame).is_ok()) {
             return Ok(ChannelDeliveryState::Queued);
         }
-        let target = self.agents.read().await.get(to_id).cloned();
-        if target.is_some_and(|t| self.is_exact_client(&t)) || self.store.known_dsh_session(to_id)? {
+        if route == Route::NativeOnly || self.store.known_dsh_session(to_id)? {
             // The session disconnected between the liveness check and this push.
             self.record_and_broadcast_ack(ChannelAck {
                 conversation_id: msg.conversation_id.clone(),
@@ -957,15 +1000,27 @@ impl AppState {
     /// only another identity ever registered is not returned. A session nobody registered
     /// is listed read-only (unbridged, not healable, so not addressable by `send`).
     pub async fn discover_sessions(&self, identity: &str) -> anyhow::Result<Vec<DiscoveredSession>> {
+        let snap = self.discovery_snapshot(identity).await;
+        self.sessions_from_snapshot(&snap).await
+    }
+
+    async fn discovery_snapshot(&self, identity: &str) -> SystemSnapshot {
         let live = self
             .list_agents_enriched(&AgentQuery {
                 identity: Some(identity.to_string()),
                 ..Default::default()
             })
             .await;
-        let snap = self.capture_snapshot(live, identity);
+        self.capture_snapshot(live, identity)
+    }
+
+    async fn sessions_from_snapshot(
+        &self,
+        snap: &SystemSnapshot,
+    ) -> anyhow::Result<Vec<DiscoveredSession>> {
+        let identity = snap.identity.as_str();
         let mut out = Vec::new();
-        for mut s in self.connectors.discover_all(&snap).await {
+        for mut s in self.connectors.discover_all(snap).await {
             if s.agent_id.is_some() {
                 out.push(s);
                 continue;
@@ -1369,11 +1424,51 @@ impl AppState {
         Ok(ids)
     }
 
-    pub async fn send_v2(self: &Arc<Self>, req: SendRequest) -> Result<Value, (StatusCode, String)> {
-        self.submit_send(req).await.map(|result| result.into_json(false))
+    async fn broadcast_targets(
+        &self,
+        identity: &str,
+        from_id: &str,
+    ) -> anyhow::Result<Vec<(DiscoveredSession, Route)>> {
+        // Use the exact same registry snapshot as discovery, including legacy agents.
+        let snap = self.discovery_snapshot(identity).await;
+        let routes: HashMap<&str, Route> = snap
+            .live_agents
+            .iter()
+            .map(|entry| (entry.registration.agent_id.as_str(), self.route_for(entry)))
+            .collect();
+        Ok(self
+            .sessions_from_snapshot(&snap)
+            .await?
+            .into_iter()
+            .filter_map(|item| {
+                let id = item.agent_id.as_deref()?;
+                if id == from_id
+                    || !matches!(
+                        item.bridge_state,
+                        BridgeState::Online | BridgeState::SurrogateOnline
+                    )
+                {
+                    return None;
+                }
+                let route = routes.get(id).copied().unwrap_or(Route::NativeOnly);
+                Some((item, route))
+            })
+            .collect())
     }
 
-    pub(crate) async fn submit_send(self: &Arc<Self>, req: SendRequest) -> Result<Submission, (StatusCode, String)> {
+    pub async fn send_v2(
+        self: &Arc<Self>,
+        req: SendRequest,
+    ) -> Result<Value, (StatusCode, String)> {
+        self.submit_send(req)
+            .await
+            .map(|result| result.into_json(false))
+    }
+
+    pub(crate) async fn submit_send(
+        self: &Arc<Self>,
+        req: SendRequest,
+    ) -> Result<Submission, (StatusCode, String)> {
         let identity_owned = req.identity.as_deref().unwrap_or("global").to_string();
         let identity = identity_owned.as_str();
         if req.message.trim().is_empty() {
@@ -1382,18 +1477,14 @@ impl AppState {
 
         let expects_response = req.expects_response.unwrap_or(true);
         if req.broadcast.unwrap_or(false) {
-            let sessions = self
-            .discover_sessions(identity)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let from_id = req.from_agent_id.clone().unwrap_or_else(|| "oab-panel".into());
-            let targets: Vec<DiscoveredSession> = sessions
-                .into_iter()
-                .filter(|s| {
-                    matches!(s.bridge_state, BridgeState::Online | BridgeState::SurrogateOnline)
-                        && s.agent_id.as_deref().is_some_and(|aid| aid != from_id)
-                })
-                .collect();
+            let from_id = req
+                .from_agent_id
+                .clone()
+                .unwrap_or_else(|| "oab-panel".into());
+            let targets = self
+                .broadcast_targets(identity, &from_id)
+                .await
+                .map_err(internal_error)?;
             if targets.is_empty() {
                 return Err((
                     StatusCode::CONFLICT,
@@ -1402,7 +1493,7 @@ impl AppState {
             }
             let mut deliveries = Vec::new();
             let mut failed = 0;
-            for item in targets {
+            for (item, route) in targets {
                 let Some(to_agent_id) = item.agent_id else {
                     continue;
                 };
@@ -1428,7 +1519,10 @@ impl AppState {
                     identity: Some(identity.to_string()),
                 };
                 let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
-                if created && self.dispatch_with_receipt(&saved).await.map_err(internal_error)? == ChannelDeliveryState::Failed {
+                if created
+                    && self.dispatch_with_receipt(&saved, route).await.map_err(internal_error)?
+                        == ChannelDeliveryState::Failed
+                {
                     failed += 1;
                 }
                 deliveries.push(json!({ "targetAgentId": to_agent_id, "shortId": item.short_id, "message": saved }));
@@ -1459,7 +1553,7 @@ impl AppState {
                 .await;
         }
 
-        let (to_agent_id, target_native_sid) = self
+        let (to_agent_id, target_native_sid, route) = self
             .resolve_send_target(
                 req.target.as_deref(),
                 req.session_id.as_deref(),
@@ -1497,11 +1591,13 @@ impl AppState {
             .create_message(msg)
             .map_err(store_write_error)?;
         let state = if created {
-            self.dispatch_with_receipt(&saved).await.map_err(internal_error)?
+            self.dispatch_with_receipt(&saved, route)
+                .await
+                .map_err(internal_error)?
         } else {
             ChannelDeliveryState::Queued
         };
-        Ok(Submission::Direct { message: saved, peer: None, state })
+        Ok(Submission::direct(&saved, None, state))
     }
 
     /// Resolve a single send target by EXACT agentId or native session id among the
@@ -1514,7 +1610,7 @@ impl AppState {
         session_id: Option<&str>,
         auto_heal: bool,
         identity: &str,
-    ) -> Result<(String, Option<String>), (StatusCode, String)> {
+    ) -> Result<(String, Option<String>, Route), (StatusCode, String)> {
         let (query, session_only) = match (target, session_id) {
             (Some(_), Some(_)) => {
                 return Err((
@@ -1568,7 +1664,7 @@ impl AppState {
                             .as_ref()
                             .map(|s| s.id.clone())
                             .filter(|s| !s.is_empty());
-                        return Ok((aid, sid));
+                        return Ok((aid, sid, self.route_for(entry)));
                     }
                     Some(err) => err,
                 }
@@ -1582,7 +1678,7 @@ impl AppState {
                         .values()
                         .any(|c| c.identity == identity && c.sessions.contains(query))
                 {
-                    return Ok((query.to_string(), None));
+                    return Ok((query.to_string(), None, Route::NativeOnly));
                 }
                 format!(
                     "No live session in identity `{identity}` has agentId or native session id exactly `{query}`; the message was not stored. Prefixes, names, PIDs and projects are not resolved."
@@ -1622,7 +1718,7 @@ impl AppState {
         if let Some(err) = self.offline_target_error(Some(&aid), identity).await.map_err(internal_error)? {
             return Err((StatusCode::CONFLICT, err));
         }
-        Ok((aid, resolved.native_session_id))
+        Ok((aid, resolved.native_session_id, Route::NativeOnly))
     }
 
     /// `project` (+ `clientType`) addressing, kept only for clients that are not
@@ -1912,9 +2008,7 @@ impl AppState {
             target_id = remote_inner.to_string();
         }
 
-        if let Some(err) = self.offline_target_error(Some(&target_id), identity).await.map_err(internal_error)? {
-            return Err((StatusCode::CONFLICT, err));
-        }
+        let route = self.checked_route(Some(&target_id), identity).await?;
 
         let msg = ChannelMessage {
             conversation_id: final_conv.clone(),
@@ -1948,12 +2042,15 @@ impl AppState {
             .store
             .create_reply(msg, answered_ack)
             .map_err(store_write_error)?;
-        let state = self.dispatch_with_receipt(&saved).await.map_err(internal_error)?;
+        let state = self
+            .dispatch_with_receipt(&saved, route)
+            .await
+            .map_err(internal_error)?;
         if ack_created {
             self.publish_ack(&saved_ack).map_err(internal_error)?;
         }
 
-        Ok(Submission::Direct { message: saved, peer: None, state })
+        Ok(Submission::direct(&saved, None, state))
     }
 
     /// A reply answers a message that exists in this conversation and identity, was
@@ -2424,9 +2521,7 @@ impl AppState {
                     attempt_count: Some(1),
                 })
                 .map_err(internal_error)?;
-                Ok(Submission::Direct {
-                    message: saved, peer: Some(remote_peer_id.to_owned()), state: peer_resp.delivery_state,
-                })
+                Ok(Submission::direct(&saved, Some(remote_peer_id), peer_resp.delivery_state))
             }
         }
     }
@@ -2547,9 +2642,7 @@ impl AppState {
         })
         .map_err(internal_error)?;
 
-        Ok(Submission::Direct {
-            message: saved, peer: Some(remote_peer_id.to_owned()), state: peer_resp.delivery_state,
-        })
+        Ok(Submission::direct(&saved, Some(remote_peer_id), peer_resp.delivery_state))
     }
 
     async fn resend_to_remote_peer(
@@ -2736,6 +2829,7 @@ impl AppState {
                     reason.unwrap_or_else(|| "Target session is offline.".into()),
                 ));
             }
+            let route = self.registered_route(existing.to_agent_id.as_deref()).await;
             // Advance attempt_count across any skipped intermediate network attempts
             let mut bumped = existing;
             let mut c = cur_attempt;
@@ -2754,7 +2848,7 @@ impl AppState {
             }
             let mut ev_rx = self.event_tx.subscribe();
             let (st, det) = self
-                .dispatch_peer_inbound_and_await_ack(&bumped, &mut ev_rx)
+                .dispatch_peer_inbound_and_await_ack(&bumped, route, &mut ev_rx)
                 .await?;
             return Ok(PeerDeliverResponse {
                 accepted: st != ChannelDeliveryState::Failed,
@@ -2767,7 +2861,7 @@ impl AppState {
 
         let mut ev_rx = self.event_tx.subscribe();
         if !req.is_reply {
-            let (resolved_to, target_sid) = self
+            let (resolved_to, target_sid, route) = self
                 .resolve_send_target(
                     req.target.as_deref(),
                     req.session_id.as_deref(),
@@ -2797,7 +2891,7 @@ impl AppState {
             };
             let (saved, _) = self.store.create_message(msg).map_err(store_write_error)?;
             let (st, det) = self
-                .dispatch_peer_inbound_and_await_ack(&saved, &mut ev_rx)
+                .dispatch_peer_inbound_and_await_ack(&saved, route, &mut ev_rx)
                 .await?;
             Ok(PeerDeliverResponse {
                 accepted: st != ChannelDeliveryState::Failed,
@@ -2864,13 +2958,7 @@ impl AppState {
                 }
             }
             let local_recipient = orig_local_sender;
-            if let Some(err) = self
-                .offline_target_error(Some(&local_recipient), identity)
-                .await
-                .map_err(internal_error)?
-            {
-                return Err((StatusCode::CONFLICT, err));
-            }
+            let route = self.checked_route(Some(&local_recipient), identity).await?;
 
             let reply_msg = ChannelMessage {
                 conversation_id: req.conversation_id.clone(),
@@ -2910,7 +2998,8 @@ impl AppState {
                 self.publish_ack(&saved_ack).map_err(internal_error)?;
             }
 
-            let is_registered_session = self.agents.read().await.contains_key(&local_recipient)
+            let is_registered_session = route == Route::NativeOnly
+                || self.agents.read().await.contains_key(&local_recipient)
                 || self.surrogates.read().await.contains_key(&local_recipient)
                 || self
                     .dsh_conns
@@ -2920,7 +3009,7 @@ impl AppState {
                     .any(|c| c.identity == identity && c.sessions.contains(&local_recipient));
 
             let (st, det) = if is_registered_session {
-                self.dispatch_peer_inbound_and_await_ack(&saved, &mut ev_rx)
+                self.dispatch_peer_inbound_and_await_ack(&saved, route, &mut ev_rx)
                     .await?
             } else {
                 // Non-session caller (`oab-panel`, `oab-http-mcp`, CLI): stored & published to WS watchers
@@ -2954,6 +3043,7 @@ impl AppState {
     async fn dispatch_peer_inbound_and_await_ack(
         self: &Arc<Self>,
         msg: &ChannelMessage,
+        route: Route,
         ev_rx: &mut broadcast::Receiver<HubEvent>,
     ) -> Result<(ChannelDeliveryState, Option<String>), (StatusCode, String)> {
         let Some(to_id) = msg.to_agent_id.as_deref() else {
@@ -2991,7 +3081,7 @@ impl AppState {
         }
 
         // 2. WS / DSH delivery + bounded wait (up to 3s) for terminal ACK from child adapter
-        self.dispatch_message_to_targets(msg)
+        self.dispatch_with_receipt(msg, route)
             .await
             .map_err(internal_error)?;
 
@@ -3107,5 +3197,57 @@ pub fn sibling_oab_bin() -> anyhow::Result<PathBuf> {
         Ok(candidate)
     } else {
         anyhow::bail!("sibling oab CLI executable not found at {}", candidate.display())
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("hub.sqlite")).unwrap());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, tx, dir.path().to_owned());
+
+    // A custom native ID and a generic agent ID avoid inferring the route by prefix.
+    for (conn, id, entry_type) in [(1, "native", "client"), (2, "legacy", "agent")] {
+        let registration = serde_json::from_value(json!({
+            "agentId": id, "name": id, "entryType": entry_type,
+            "session": {"id": format!("sid-{id}"), "client": "codex"},
+            "sessionStatus": "bound"
+        }))
+        .unwrap();
+        state.register_agent(registration).await.unwrap();
+        state.agent_ws.write().await.insert(id.into(), conn);
+    }
+    let targets = state
+        .broadcast_targets("global", "oab-panel")
+        .await
+        .unwrap();
+    assert_eq!(targets.len(), 2);
+    for (item, route) in targets {
+        let id = item.agent_id.unwrap();
+        let (_, _, direct) = state
+            .resolve_send_target(Some(&id), None, false, "global")
+            .await
+            .unwrap();
+        assert_eq!(direct, route);
+        assert_eq!(state.registered_route(Some(&id)).await, route);
+        let conn = state.agent_ws.read().await[&id];
+        state.release_agent_connection(&id, conn).await;
+        let message: ChannelMessage = serde_json::from_value(json!({
+            "conversationId": "fixture", "messageId": id, "toAgentId": id,
+            "fromAgentId": "oab-panel", "createdAt": now_ms(), "content": "hello", "attemptCount": 1
+        }))
+        .unwrap();
+        let (saved, _) = state.store.create_message(message).unwrap();
+        let result = state.dispatch_with_receipt(&saved, route).await.unwrap();
+        let ack = state.stored_ack_for_attempt(&saved).unwrap();
+        if id == "native" {
+            assert_eq!(result, ChannelDeliveryState::Failed);
+            assert_eq!(ack.unwrap().state, ChannelDeliveryState::Failed);
+        } else {
+            assert_eq!(result, ChannelDeliveryState::Queued);
+            assert!(ack.is_none());
+        }
     }
 }
