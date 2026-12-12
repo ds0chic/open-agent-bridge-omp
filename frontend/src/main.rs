@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api_client;
+mod refresh;
 mod state;
 mod timeline;
 mod ui;
@@ -11,8 +12,8 @@ use eframe::egui;
 use egui_commonmark::CommonMarkCache;
 use egui_ltreeview::TreeViewState;
 use egui_notify::Toasts;
-use oab_protocol::api::PeerBridgeState;
-use state::{ActiveModal, BroadcastBatchSummary, PanelState, PrimaryView, UiAction, UiUpdate};
+use refresh::{fetch_snapshot, next_action, run_self_check};
+use state::{ActiveModal, BroadcastBatchSummary, PanelState, PrimaryView, RefreshRequest, UiAction, UiUpdate};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -74,7 +75,7 @@ fn parse_args() -> CliArgs {
         }
     }
     CliArgs {
-        backend_url,
+        backend_url: api_client::normalize_backend_url(&backend_url),
         identity,
         self_check,
         dark_mode,
@@ -114,97 +115,6 @@ fn write_color_image_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<
     std::fs::write(path, out)
 }
 
-async fn run_self_check(backend_url: &str, identity: &str) -> Result<()> {
-    let client = ApiClient::new(backend_url);
-    let (status, sessions) = client.fetch_local_status(identity).await?;
-    let harnesses = client.fetch_harnesses(identity).await?;
-    let conversations = client.fetch_conversations(false, true, identity, 0).await?;
-    let peers = client.fetch_peers(false).await.unwrap_or(None);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "ok": true,
-            "backendUrl": client.base_url(),
-            "httpMcpEndpoint": status.http_mcp_endpoint,
-            "harnessesCount": harnesses.len(),
-            "sessionsCount": sessions.len(),
-            "conversationsCount": conversations.len(),
-            "counts": status.counts,
-            "tailscaleEnabled": peers.as_ref().map(|p| p.enabled),
-            "readyPeers": status.ready_peers,
-        }))?
-    );
-    Ok(())
-}
-
-async fn fetch_snapshot(
-    client: &ApiClient,
-    identity: &str,
-    pending_only: bool,
-    include_suppressed: bool,
-    selected_conv_id: Option<&str>,
-    bound_agent_id: Option<&str>,
-    offset: u32,
-) -> Result<UiUpdate> {
-    let ((status, sessions), harnesses, conversations) = tokio::try_join!(
-        client.fetch_local_status(identity),
-        client.fetch_harnesses(identity),
-        client.fetch_conversations(pending_only, include_suppressed, identity, offset)
-    )?;
-    let agent_conversations = match bound_agent_id {
-        Some(aid) => client
-            .fetch_conversations_for_agent(identity, aid)
-            .await
-            .ok(),
-        None => None,
-    };
-    let detail = match selected_conv_id {
-        Some(cid) => {
-            client
-                .fetch_conversation_detail(cid, true, identity)
-                .await?
-        }
-        None => None,
-    };
-    Ok(UiUpdate::Snapshot {
-        backend: client.base_url().to_string(),
-        status,
-        harnesses,
-        sessions,
-        conversations,
-        agent_conversations,
-        detail,
-    })
-}
-
-async fn fetch_peers_and_remote_sessions(
-    client: &ApiClient,
-    identity: &str,
-    force: bool,
-    user_triggered: bool,
-) -> UiUpdate {
-    let mesh_status = client.fetch_peers(force).await.ok().flatten();
-    let has_ready_peer = mesh_status.as_ref().is_some_and(|m| {
-        m.peers
-            .iter()
-            .any(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady)
-    });
-    let remote_sessions = if has_ready_peer {
-        client
-            .fetch_remote_sessions(identity)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    UiUpdate::PeersLoaded {
-        backend: client.base_url().to_string(),
-        mesh_status,
-        remote_sessions,
-        user_triggered,
-    }
-}
-
 fn emit_update(
     update_tx: &mpsc::UnboundedSender<UiUpdate>,
     shared_ctx: &Arc<OnceLock<egui::Context>>,
@@ -228,26 +138,21 @@ fn spawn_worker(
     rt.spawn(async move {
         let mut client = ApiClient::new(initial_url);
 
-        // Initial local snapshot + non-blocking decoupled Tailscale peer discovery
-        let first = match fetch_snapshot(&client, &identity, false, false, None, None, 0).await {
-            Ok(snap) => snap,
-            Err(e) => UiUpdate::ConnectionError {
-                backend: client.base_url().to_string(),
-                error: format!("连接后端失败: {e}"),
-            },
-        };
-        emit_update(&update_tx, &shared_ctx, first);
-        {
-            let c = client.clone();
-            let id_clone = identity.clone();
+        let start_peers = |client: &ApiClient, identity: &str, force| {
+            let client = client.clone();
+            let id = identity.to_owned();
             let tx = update_tx.clone();
-            let ctx_ref = Arc::clone(&shared_ctx);
+            let ctx = Arc::clone(&shared_ctx);
             tokio::spawn(async move {
-                let upd = fetch_peers_and_remote_sessions(&c, &id_clone, false, false).await;
-                emit_update(&tx, &ctx_ref, upd);
-            });
-        }
+                let update = refresh::fetch_peers(&client, &id, force).await;
+                emit_update(&tx, &ctx, update);
+            })
+        };
 
+        let mut peer_task = start_peers(&client, &identity, false);
+        let first = fetch_snapshot(&client, RefreshRequest::initial(&identity)).await;
+        emit_update(&update_tx, &shared_ctx, first);
+        let mut deferred = None;
         let mut peer_tick = tokio::time::interval(Duration::from_secs(20));
         peer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         peer_tick.tick().await;
@@ -255,110 +160,48 @@ fn spawn_worker(
         loop {
             tokio::select! {
                 _ = peer_tick.tick() => {
-                    // Background peer sync runs completely decoupled from local WS snapshots
-                    let c = client.clone();
-                    let id_clone = identity.clone();
-                    let tx = update_tx.clone();
-                    let ctx_ref = Arc::clone(&shared_ctx);
-                    tokio::spawn(async move {
-                        let upd = fetch_peers_and_remote_sessions(&c, &id_clone, false, false).await;
-                        emit_update(&tx, &ctx_ref, upd);
-                    });
+                    if peer_task.is_finished() {
+                        peer_task = start_peers(&client, &identity, false);
+                    }
                 }
-                maybe_action = action_rx.recv() => {
+                maybe_action = next_action(&mut action_rx, &mut deferred) => {
                     let Some(action) = maybe_action else { break };
                     match action {
                         UiAction::SwitchBackend(url) => {
+                            peer_task.abort();
                             client = client.with_base_url(url.clone());
                             let _ = ws_url_tx.send(url);
-                            match fetch_snapshot(&client, &identity, false, false, None, None, 0).await {
-                                Ok(snap) => {
-                                    emit_update(&update_tx, &shared_ctx, snap);
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::Info {
-                                            message: format!("已连接后端 {}", client.base_url()),
-                                            trigger_refresh: false,
-                                        },
-                                    );
-                                    let c = client.clone();
-                                    let id_clone = identity.clone();
-                                    let tx = update_tx.clone();
-                                    let ctx_ref = Arc::clone(&shared_ctx);
-                                    tokio::spawn(async move {
-                                        let peers_upd =
-                                            fetch_peers_and_remote_sessions(&c, &id_clone, false, false)
-                                                .await;
-                                        emit_update(&tx, &ctx_ref, peers_upd);
-                                    });
-                                }
-                                Err(e) => {
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::ConnectionError {
-                                            backend: client.base_url().to_string(),
-                                            error: format!("{e}"),
-                                        },
-                                    );
-                                }
+                            peer_task = start_peers(&client, &identity, false);
+                            let snapshot = fetch_snapshot(&client, RefreshRequest::initial(&identity)).await;
+                            let connected = matches!(snapshot, UiUpdate::Snapshot { .. });
+                            emit_update(&update_tx, &shared_ctx, snapshot);
+                            if connected {
+                                emit_update(&update_tx, &shared_ctx, UiUpdate::Info {
+                                    message: format!("已连接后端 {}", client.base_url()),
+                                    trigger_refresh: false,
+                                });
                             }
                         }
-                        UiAction::RefreshAll {
-                            offset,
-                            identity: id,
-                            pending_only,
-                            include_suppressed,
-                            selected_conv_id,
-                            bound_agent_id,
-                        } => {
-                            match fetch_snapshot(
-                                &client,
-                                &id,
-                                pending_only,
-                                include_suppressed,
-                                selected_conv_id.as_deref(),
-                                bound_agent_id.as_deref(),
-                                offset,
-                            )
-                            .await
-                            {
-                                Ok(snap) => emit_update(&update_tx, &shared_ctx, snap),
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::ConnectionError {
-                                        backend: client.base_url().to_string(),
-                                        error: format!("刷新失败: {e}"),
-                                    },
-                                ),
-                            }
+                        UiAction::RefreshAll(request) => {
+                            let snapshot = fetch_snapshot(&client, request).await;
+                            emit_update(&update_tx, &shared_ctx, snapshot);
                         }
                         UiAction::RefreshPeers { identity: id, force } => {
-                            let c = client.clone();
-                            let tx = update_tx.clone();
-                            let ctx_ref = Arc::clone(&shared_ctx);
-                            tokio::spawn(async move {
-                                let upd = fetch_peers_and_remote_sessions(&c, &id, force, force).await;
-                                emit_update(&tx, &ctx_ref, upd);
-                            });
-                        }
-                        UiAction::BindAgentConversations {
-                            identity: id,
-                            agent_id,
-                        } => {
-                            if let Ok(list) = client.fetch_conversations_for_agent(&id, &agent_id).await {
-                                emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::AgentConversationsLoaded {
-                                        backend: client.base_url().to_string(),
-                                        agent_id,
-                                        list,
-                                    },
-                                );
+                            if force || peer_task.is_finished() {
+                                peer_task.abort();
+                                peer_task = start_peers(&client, &id, force);
                             }
+                        }
+                        UiAction::BindAgentConversations { identity: id, agent_id } => {
+                            let update = match client.fetch_conversations_for_agent(&id, &agent_id).await {
+                                Ok(list) => UiUpdate::AgentConversationsLoaded {
+                                    backend: client.base_url().to_string(),
+                                    agent_id,
+                                    list,
+                                },
+                                Err(e) => UiUpdate::Error(format!("读取会话的对话列表失败: {e}")),
+                            };
+                            emit_update(&update_tx, &shared_ctx, update);
                         }
                         UiAction::HealAll { identity: id } => {
                             match client.heal_sessions(None, true, false, &id).await {
@@ -878,14 +721,7 @@ impl OabPanelApp {
 
         // Ctrl+R -> Refresh local & remote peers
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
-            let _ = self.action_tx.send(UiAction::RefreshAll {
-                offset: self.state.conversation_offset,
-                identity: self.state.identity.clone(),
-                pending_only: self.state.pending_only,
-                include_suppressed: self.state.include_suppressed,
-                selected_conv_id: self.state.selected_conv_id.clone(),
-                bound_agent_id: self.state.bound_agent_for_conversations.clone(),
-            });
+            let _ = self.action_tx.send(self.state.refresh_action());
             let _ = self.action_tx.send(UiAction::RefreshPeers {
                 identity: self.state.identity.clone(),
                 force: true,
@@ -972,14 +808,7 @@ impl eframe::App for OabPanelApp {
         }
 
         if need_refresh {
-            let _ = self.action_tx.send(UiAction::RefreshAll {
-                offset: self.state.conversation_offset,
-                identity: self.state.identity.clone(),
-                pending_only: self.state.pending_only,
-                include_suppressed: self.state.include_suppressed,
-                selected_conv_id: self.state.selected_conv_id.clone(),
-                bound_agent_id: self.state.bound_agent_for_conversations.clone(),
-            });
+            let _ = self.action_tx.send(self.state.refresh_action());
         }
     }
 

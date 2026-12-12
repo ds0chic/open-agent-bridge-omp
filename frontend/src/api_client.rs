@@ -26,9 +26,13 @@ pub struct ApiClient {
     http: reqwest::Client,
 }
 
+pub fn normalize_backend_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
 impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let base_url = normalize_backend_url(&base_url.into());
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(8))
@@ -547,6 +551,34 @@ mod tests {
         let err = ApiClient::new(base).fetch_local_status("team").await.unwrap_err();
         assert!(err.to_string().contains("503"));
         assert_eq!(hub.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_refresh_surfaces_remote_query_errors_and_accepts_a_real_empty_mesh() {
+        use crate::state::{PeerRefresh, UiUpdate};
+        let mesh = json!({
+            "enabled": true, "backendState": "Running", "peers": [{
+                "peerId":"test", "displayName":"Test", "dnsName":"test", "os":"linux",
+                "online":true, "sameUser":true, "isSelf":false, "probeSkipped":false,
+                "bridgeState":"bridge_ready", "onlineSessions":1, "lastCheckedMs":1
+            }]
+        });
+        let (base, hub) = scripted_hub(vec![
+            ("200 OK", mesh.to_string()),
+            ("503 Unavailable", "test timeout".into()),
+            ("200 OK", json!({"enabled":true,"backendState":"Running","peers":[]}).to_string()),
+        ]).await;
+        let client = ApiClient::new(format!(" {base}/ "));
+        assert_eq!(client.base_url(), base);
+        assert!(matches!(crate::refresh::fetch_peers(&client, "team", true).await,
+            UiUpdate::PeersLoaded { result:PeerRefresh::Failed(msg), user_triggered:true, .. }
+                if msg.contains("test timeout")));
+        assert!(matches!(crate::refresh::fetch_peers(&client, "team", false).await,
+            UiUpdate::PeersLoaded { result: PeerRefresh::Ready { sessions, .. }, .. }
+                if sessions.is_empty()));
+        let seen = hub.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[1].contains("includePeers=true"));
     }
 
     #[tokio::test]

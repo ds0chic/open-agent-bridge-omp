@@ -182,11 +182,7 @@ pub fn render_app(
                                     && resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                             if do_switch {
-                                let next_url = state
-                                    .backend_url_draft
-                                    .trim()
-                                    .trim_end_matches('/')
-                                    .to_string();
+                                let next_url = crate::api_client::normalize_backend_url(&state.backend_url_draft);
                                 if !next_url.is_empty() {
                                     state.switch_backend(next_url.clone());
                                     let _ = action_tx.send(UiAction::SwitchBackend(next_url));
@@ -263,7 +259,9 @@ pub fn render_app(
                     .as_ref()
                     .map(|m| m.peers.iter().filter(|p| !p.is_self).count())
                     .unwrap_or(0);
-                let ts_text = if let Some(mesh) = &state.mesh_status {
+                let ts_text = if state.peer_notice.is_some() {
+                    "Tailnet 未更新".to_string()
+                } else if let Some(mesh) = &state.mesh_status {
                     if !mesh.enabled || mesh.backend_state == "Disabled" {
                         "Tailnet 已禁用".to_string()
                     } else if mesh.backend_state == "Running" {
@@ -274,7 +272,9 @@ pub fn render_app(
                 } else {
                     format!("Tailnet {ready_peers}")
                 };
-                let ts_col = if ready_peers > 0 { p.info } else { p.ink_muted };
+                let ts_col = if state.peer_notice.is_some() {
+                    p.warning
+                } else if ready_peers > 0 { p.info } else { p.ink_muted };
                 let ts_btn = ui.add(theme::ghost_pill(
                     theme::ic_chevron_job(Icon::Globe, &ts_text, 12.5, ts_col, ts_col, p.ink_dim),
                     false,
@@ -314,7 +314,10 @@ pub fn render_app(
                             );
                         });
                         theme::soft_separator(ui, &p);
-                        if let Some(mesh) = state.mesh_status.clone() {
+                        if let Some(note) = &state.peer_notice {
+                            ui.colored_label(p.warning, note);
+                        }
+                        if let Some(mesh) = &state.mesh_status {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "状态: {}  ·  本机: {}  ·  监听: {}",
@@ -371,7 +374,7 @@ pub fn render_app(
                                         }
                                     });
                             }
-                        } else {
+                        } else if state.peer_notice.is_none() {
                             ui.label(
                                 egui::RichText::new("正在获取 Tailscale 设备状态...")
                                     .small()
@@ -533,19 +536,12 @@ pub fn render_app(
                             .min_size(egui::vec2(28.0, 26.0)),
                         )
                         .on_hover_text(parity_tooltip(
-                            "刷新状态与设备 (Ctrl+R) · GET /api/v1/status + /sessions + /conversations",
+                            "刷新状态与设备 (Ctrl+R) · GET /api/v1/status?includeSessions=true + /conversations",
                             "hub_status() + find_sessions() + channel_inbox()",
                         ))
                         .clicked()
                     {
-                        let _ = action_tx.send(UiAction::RefreshAll {
-                            offset: state.conversation_offset,
-                            identity: state.identity.clone(),
-                            pending_only: state.pending_only,
-                            include_suppressed: state.include_suppressed,
-                            selected_conv_id: state.selected_conv_id.clone(),
-                            bound_agent_id: state.bound_agent_for_conversations.clone(),
-                        });
+                        let _ = action_tx.send(state.refresh_action());
                         let _ = action_tx.send(UiAction::RefreshPeers {
                             identity: state.identity.clone(),
                             force: false,
@@ -611,7 +607,7 @@ pub fn render_app(
 
     // 2. Persistent Disconnect Banner when Hub is offline
     let show_offline_banner =
-        !state.ws_connected && (state.status.is_none() || state.connection_error.is_some());
+        state.connection_error.is_some() || (!state.ws_connected && state.status.is_none());
     if show_offline_banner {
         let banner_resp = egui::Panel::top("oab_disconnect_banner")
             .frame(
@@ -633,7 +629,7 @@ pub fn render_app(
                         .unwrap_or("正在连接本机 Hub 服务...");
                     ui.label(theme::ic_job(
                         Icon::TriangleAlert,
-                        &format!("无法连接后端 {} — {detail}", state.backend_url),
+                        &format!("后端未同步 {} · {detail}", state.backend_url),
                         13.0,
                         p.danger,
                     ));

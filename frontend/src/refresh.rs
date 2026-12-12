@@ -1,0 +1,123 @@
+use crate::api_client::ApiClient;
+use crate::state::{PeerRefresh, RefreshRequest, UiAction, UiUpdate};
+use anyhow::Result;
+use oab_protocol::api::PeerBridgeState;
+use tokio::sync::mpsc;
+
+pub async fn run_self_check(backend_url: &str, identity: &str) -> Result<()> {
+    let client = ApiClient::new(backend_url);
+    let (status, sessions) = client.fetch_local_status(identity).await?;
+    let harnesses = client.fetch_harnesses(identity).await?;
+    let conversations = client.fetch_conversations(false, true, identity, 0).await?;
+    let peers = client.fetch_peers(false).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "backendUrl": client.base_url(),
+            "httpMcpEndpoint": status.http_mcp_endpoint,
+            "harnessesCount": harnesses.len(),
+            "sessionsCount": sessions.len(),
+            "conversationsCount": conversations.len(),
+            "counts": status.counts,
+            "tailscaleEnabled": peers.as_ref().map(|p| p.enabled),
+            "readyPeers": status.ready_peers,
+        }))?
+    );
+    Ok(())
+}
+
+/// Collapse queued refreshes to the newest selection, never across a command or hub switch.
+pub async fn next_action(
+    rx: &mut mpsc::UnboundedReceiver<UiAction>,
+    deferred: &mut Option<UiAction>,
+) -> Option<UiAction> {
+    let mut action = match deferred.take() {
+        Some(action) => action,
+        None => rx.recv().await?,
+    };
+    if matches!(action, UiAction::RefreshAll(_)) {
+        while let Ok(next) = rx.try_recv() {
+            if !matches!(next, UiAction::RefreshAll(_)) {
+                *deferred = Some(next);
+                break;
+            }
+            action = next;
+        }
+    }
+    Some(action)
+}
+
+pub async fn fetch_snapshot(client: &ApiClient, request: RefreshRequest) -> UiUpdate {
+    let id = &request.identity;
+    let agent = async {
+        match &request.bound_agent_id {
+            Some(aid) => client.fetch_conversations_for_agent(id, aid).await.map(Some),
+            None => Ok(None),
+        }
+    };
+    let detail = async {
+        match &request.selected_conv_id {
+            Some(cid) => client.fetch_conversation_detail(cid, true, id).await,
+            None => Ok(None),
+        }
+    };
+    let backend = client.base_url().to_owned();
+    match tokio::try_join!(
+        client.fetch_local_status(id),
+        client.fetch_harnesses(id),
+        client.fetch_conversations(request.pending_only, request.include_suppressed, id, request.offset),
+        agent,
+        detail,
+    ) {
+        Ok(((status, sessions), harnesses, conversations, agent_conversations, detail)) => UiUpdate::Snapshot {
+            backend, request, status, harnesses, sessions, conversations, agent_conversations, detail,
+        },
+        Err(e) => UiUpdate::ConnectionError { backend, error: format!("刷新失败: {e}") },
+    }
+}
+
+pub async fn fetch_peers(client: &ApiClient, identity: &str, force: bool) -> UiUpdate {
+    let result = match client.fetch_peers(force).await {
+        Err(e) => PeerRefresh::Failed(format!("设备探测失败: {e}")),
+        Ok(None) => PeerRefresh::Unsupported,
+        Ok(Some(mesh)) => {
+            let ready = mesh.peers.iter()
+                .any(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady);
+            let sessions = if ready {
+                client.fetch_remote_sessions(identity).await
+            } else {
+                Ok(Vec::new())
+            };
+            match sessions {
+                Ok(sessions) => PeerRefresh::Ready { mesh, sessions },
+                Err(e) => PeerRefresh::Failed(format!("远端会话刷新失败: {e}")),
+            }
+        }
+    };
+    UiUpdate::PeersLoaded { backend: client.base_url().to_owned(), result, user_triggered: force }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_bursts_collapse_without_reordering_commands() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut deferred = None;
+        for offset in 0..100 {
+            tx.send(UiAction::RefreshAll(RefreshRequest { offset, ..RefreshRequest::initial("a") })).unwrap();
+        }
+        tx.send(UiAction::SwitchBackend("second".into())).unwrap();
+        tx.send(UiAction::RefreshAll(RefreshRequest::initial("b"))).unwrap();
+        drop(tx);
+        assert!(matches!(next_action(&mut rx, &mut deferred).await,
+            Some(UiAction::RefreshAll(RefreshRequest { offset: 99, .. }))));
+        assert!(matches!(next_action(&mut rx, &mut deferred).await,
+            Some(UiAction::SwitchBackend(url)) if url == "second"));
+        assert!(matches!(next_action(&mut rx, &mut deferred).await,
+            Some(UiAction::RefreshAll(r)) if r.identity == "b"));
+        assert!(next_action(&mut rx, &mut deferred).await.is_none());
+    }
+}

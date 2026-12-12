@@ -104,17 +104,33 @@ pub struct ToastEvent {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RefreshRequest {
+    pub identity: String,
+    pub offset: u32,
+    pub pending_only: bool,
+    pub include_suppressed: bool,
+    pub selected_conv_id: Option<String>,
+    pub bound_agent_id: Option<String>,
+}
+
+impl RefreshRequest {
+    pub fn initial(identity: &str) -> Self {
+        Self { identity: identity.into(), ..Self::default() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PeerRefresh {
+    Ready { mesh: TailscaleMeshStatus, sessions: Vec<DiscoveredSession> },
+    Unsupported,
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     SwitchBackend(String),
-    RefreshAll {
-        identity: String,
-        offset: u32,
-        pending_only: bool,
-        include_suppressed: bool,
-        selected_conv_id: Option<String>,
-        bound_agent_id: Option<String>,
-    },
+    RefreshAll(RefreshRequest),
     RefreshPeers {
         identity: String,
         force: bool,
@@ -177,6 +193,7 @@ pub enum UiUpdate {
     /// hub it has since switched away from.
     Snapshot {
         backend: String,
+        request: RefreshRequest,
         status: ServerStatusResponse,
         harnesses: Vec<HarnessDescriptor>,
         sessions: Vec<DiscoveredSession>,
@@ -191,8 +208,7 @@ pub enum UiUpdate {
     },
     PeersLoaded {
         backend: String,
-        mesh_status: Option<TailscaleMeshStatus>,
-        remote_sessions: Vec<DiscoveredSession>,
+        result: PeerRefresh,
         user_triggered: bool,
     },
     AgentConversationsLoaded {
@@ -247,6 +263,7 @@ pub struct PanelState {
     pub sessions: Vec<DiscoveredSession>,
     pub remote_sessions: Vec<DiscoveredSession>,
     pub mesh_status: Option<TailscaleMeshStatus>,
+    pub peer_notice: Option<String>,
     pub conversations: Vec<ChannelConversationListEntry>,
     pub agent_conversations: Vec<ChannelConversationListEntry>,
     pub bound_agent_for_conversations: Option<String>,
@@ -320,6 +337,7 @@ impl PanelState {
             sessions: Vec::new(),
             remote_sessions: Vec::new(),
             mesh_status: None,
+            peer_notice: None,
             conversations: Vec::new(),
             agent_conversations: Vec::new(),
             bound_agent_for_conversations: None,
@@ -357,6 +375,17 @@ impl PanelState {
         }
     }
 
+    pub fn refresh_action(&self) -> UiAction {
+        UiAction::RefreshAll(RefreshRequest {
+            identity: self.identity.clone(),
+            offset: self.conversation_offset,
+            pending_only: self.pending_only,
+            include_suppressed: self.include_suppressed,
+            selected_conv_id: self.selected_conv_id.clone(),
+            bound_agent_id: self.bound_agent_for_conversations.clone(),
+        })
+    }
+
     pub fn push_toast(&mut self, is_err: bool, message: impl Into<String>) {
         self.toast_queue.push(ToastEvent {
             is_err,
@@ -374,6 +403,7 @@ impl PanelState {
         self.sessions.clear();
         self.remote_sessions.clear();
         self.mesh_status = None;
+        self.peer_notice = None;
         self.conversation_offset = 0;
         self.pending_only = false;
         self.include_suppressed = false;
@@ -787,6 +817,7 @@ impl PanelState {
         match upd {
             UiUpdate::Snapshot {
                 backend,
+                request,
                 status,
                 harnesses,
                 sessions,
@@ -794,23 +825,31 @@ impl PanelState {
                 agent_conversations,
                 detail,
             } => {
-                if backend != self.backend_url {
+                if backend != self.backend_url || request.identity != self.identity {
                     return false;
                 }
                 self.connection_error = None;
                 self.status = Some(status);
                 self.harnesses = harnesses;
                 self.sessions = sessions;
-                self.conversations = conversations;
-                if let Some(ac) = agent_conversations {
-                    self.agent_conversations = ac;
+                if request.offset == self.conversation_offset
+                    && request.pending_only == self.pending_only
+                    && request.include_suppressed == self.include_suppressed
+                {
+                    self.conversations = conversations;
+                }
+                if request.bound_agent_id == self.bound_agent_for_conversations {
+                    if let Some(ac) = agent_conversations {
+                        self.agent_conversations = ac;
+                    }
                 }
                 self.sync_archived_flags();
-                self.selected_conv_detail = detail.filter(|d| {
-                    self.selected_conv_id
-                        .as_deref()
-                        .is_none_or(|sel| sel == d.conversation_id.as_str())
-                }).map(|d| Rc::new(Timeline::from(d)));
+                // A missing detail is authoritative only for the selection that was requested.
+                if request.selected_conv_id == self.selected_conv_id {
+                    self.selected_conv_detail = detail
+                        .filter(|d| self.selected_conv_id.as_ref() == Some(&d.conversation_id))
+                        .map(|d| Rc::new(Timeline::from(d)));
+                }
 
                 self.reconcile_selected_session_target();
 
@@ -888,24 +927,34 @@ impl PanelState {
             }
             UiUpdate::PeersLoaded {
                 backend,
-                mesh_status,
-                remote_sessions,
+                result,
                 user_triggered,
             } => {
                 if backend != self.backend_url {
                     return false;
                 }
-                let ready_cnt = mesh_status
-                    .as_ref()
-                    .map(|m| {
-                        m.peers
-                            .iter()
-                            .filter(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady)
-                            .count()
-                    })
-                    .unwrap_or(0);
-                self.mesh_status = mesh_status;
-                self.remote_sessions = remote_sessions;
+                let (mesh, sessions) = match result {
+                    PeerRefresh::Ready { mesh, sessions } => (mesh, sessions),
+                    PeerRefresh::Failed(error) => {
+                        let note = if self.mesh_status.is_some() {
+                            format!("{error}。当前显示上次成功刷新的数据。")
+                        } else { error };
+                        if user_triggered {
+                            self.push_toast(true, &note);
+                        }
+                        self.peer_notice = Some(note);
+                        return false;
+                    }
+                    PeerRefresh::Unsupported => {
+                        self.mesh_status = None;
+                        self.remote_sessions.clear();
+                        self.peer_notice = Some("当前后端不支持跨设备发现。".into());
+                        return false;
+                    }
+                };
+                self.peer_notice = None;
+                self.mesh_status = Some(mesh);
+                self.remote_sessions = sessions;
                 self.reconcile_selected_session_target();
 
                 if self.workspace_target.is_none() {
@@ -932,7 +981,7 @@ impl PanelState {
                         false,
                         format!(
                             "Tailnet 设备已刷新: {} 台对端就绪，{} 个远端会话在线",
-                            ready_cnt,
+                            self.ready_peer_count(),
                             self.remote_sessions.len()
                         ),
                     );
@@ -1416,6 +1465,10 @@ mod tests {
         .unwrap();
         UiUpdate::Snapshot {
             backend: backend.into(),
+            request: RefreshRequest {
+                selected_conv_id: Some(conv.into()),
+                ..RefreshRequest::initial("global")
+            },
             status,
             harnesses: vec![],
             sessions: vec![sample_session("1111aaaa", "claude", BridgeState::Online, 1)],
@@ -1460,6 +1513,53 @@ mod tests {
     }
 
     #[test]
+    fn peer_errors_preserve_last_good_data_but_empty_results_replace_it() {
+        let mut st = PanelState::new("hub".into());
+        let update = |result, user_triggered| UiUpdate::PeersLoaded {
+            backend: "hub".into(), result, user_triggered,
+        };
+        let mut remote = sample_session("remote", "omp", BridgeState::Online, 1);
+        remote.peer_id = Some("other".into());
+        let ready = |sessions| PeerRefresh::Ready { mesh: TailscaleMeshStatus::default(), sessions };
+        st.apply_update(update(ready(vec![remote]), false));
+        st.apply_update(update(PeerRefresh::Failed("timeout".into()), false));
+        assert_eq!(st.remote_sessions.len(), 1);
+        assert!(st.peer_notice.as_deref().unwrap().contains("timeout"));
+        assert!(st.toast_queue.is_empty());
+        st.apply_update(update(PeerRefresh::Failed("offline".into()), true));
+        assert!(st.toast_queue.last().unwrap().is_err);
+        st.apply_update(update(ready(vec![]), true));
+        assert!(st.remote_sessions.is_empty() && st.peer_notice.is_none());
+        assert!(!st.toast_queue.last().unwrap().is_err);
+        st.apply_update(update(PeerRefresh::Unsupported, false));
+        assert!(st.mesh_status.is_none() && st.peer_notice.is_some());
+        st.switch_backend("another".into());
+        assert!(st.peer_notice.is_none());
+    }
+
+    #[test]
+    fn old_refresh_does_not_replace_the_new_page_binding_or_detail() {
+        let mut st = PanelState::new("hub".into());
+        st.select_conversation("current".into());
+        st.workspace_target = Some(WorkspaceTarget::Conversation { conversation_id: "current".into() });
+        st.apply_update(snapshot_from("hub", "current"));
+        st.conversation_offset = PAGE_SIZE;
+        st.bound_agent_for_conversations = Some("new-agent".into());
+        let row = make_conv_entry("current", "new-agent", Some("oab-panel"), 9, false);
+        st.conversations.push(row.clone());
+        st.agent_conversations.push(row);
+        let mut late = snapshot_from("hub", "old");
+        if let UiUpdate::Snapshot { request, agent_conversations, .. } = &mut late {
+            request.bound_agent_id = Some("old-agent".into());
+            *agent_conversations = Some(vec![]);
+        }
+        st.apply_update(late);
+        assert_eq!(st.conversations.len(), 1);
+        assert_eq!(st.agent_conversations.len(), 1);
+        assert_eq!(st.selected_conv_detail.as_ref().unwrap().conversation_id, "current");
+    }
+
+    #[test]
     fn snapshot_without_detail_clears_the_open_conversation() {
         let mut st = PanelState::new("http://127.0.0.1:4997".into());
         st.selected_conv_id = Some("c1".into());
@@ -1470,6 +1570,7 @@ mod tests {
         assert!(st.selected_conv_detail.is_some());
         let UiUpdate::Snapshot {
             backend,
+            request,
             status,
             harnesses,
             sessions,
@@ -1481,6 +1582,7 @@ mod tests {
         };
         st.apply_update(UiUpdate::Snapshot {
             backend,
+            request,
             status,
             harnesses,
             sessions,
@@ -1707,6 +1809,7 @@ mod tests {
         };
         st.apply_update(UiUpdate::Snapshot {
             backend: "http://127.0.0.1:4999".into(),
+            request: RefreshRequest::initial("global"),
             status,
             harnesses: vec![],
             sessions: vec![

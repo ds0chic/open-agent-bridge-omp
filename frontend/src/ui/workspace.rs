@@ -342,14 +342,7 @@ fn render_left_nav(
                 .changed();
                 if pend_changed || arch_changed {
                     state.conversation_offset = 0;
-                    let _ = action_tx.send(UiAction::RefreshAll {
-                        offset: 0,
-                        identity: state.identity.clone(),
-                        pending_only: state.pending_only,
-                        include_suppressed: state.include_suppressed,
-                        selected_conv_id: state.selected_conv_id.clone(),
-                        bound_agent_id: state.bound_agent_for_conversations.clone(),
-                    });
+                    let _ = action_tx.send(state.refresh_action());
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -383,14 +376,7 @@ fn render_left_nav(
                     {
                         state.conversation_offset =
                             state.conversation_offset.saturating_sub(PAGE_SIZE);
-                        let _ = action_tx.send(UiAction::RefreshAll {
-                            offset: state.conversation_offset,
-                            identity: state.identity.clone(),
-                            pending_only: state.pending_only,
-                            include_suppressed: state.include_suppressed,
-                            selected_conv_id: state.selected_conv_id.clone(),
-                            bound_agent_id: state.bound_agent_for_conversations.clone(),
-                        });
+                        let _ = action_tx.send(state.refresh_action());
                     }
                     if state.conversations.len() == PAGE_SIZE as usize
                         && ui
@@ -403,14 +389,7 @@ fn render_left_nav(
                     {
                         state.conversation_offset =
                             state.conversation_offset.saturating_add(PAGE_SIZE);
-                        let _ = action_tx.send(UiAction::RefreshAll {
-                            offset: state.conversation_offset,
-                            identity: state.identity.clone(),
-                            pending_only: state.pending_only,
-                            include_suppressed: state.include_suppressed,
-                            selected_conv_id: state.selected_conv_id.clone(),
-                            bound_agent_id: state.bound_agent_for_conversations.clone(),
-                        });
+                        let _ = action_tx.send(state.refresh_action());
                     }
                 });
             }
