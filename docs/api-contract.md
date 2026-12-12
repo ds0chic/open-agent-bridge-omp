@@ -38,6 +38,15 @@ All `oab-panel` UI buttons call `backend` HTTP `/api/v1/*` routes and map **1:1*
 | `⚡ 一键安装接入配置` | `POST /api/v1/harnesses/{id}/setup` | `manage_connectors(action="setup", harness, projectPath?, desktop?)` |
 | 架构与精确寻址说明 | — | `agent_bridge_guide(topic?)` |
 
+## Local refresh
+
+`GET /api/v1/status?identity=…&includeSessions=true` adds a `sessions` array to the
+normal status object, using the same local discovery as the counters. It is the
+unfiltered local list, including dropped sessions, not a peer scan. The default
+status response and `hub_status` are unchanged. The panel falls back to the
+separate sessions request only if an older hub omits the field; `[]` is a real
+empty result.
+
 ## Storage and runtime limits
 
 V2 keeps its SQLite database in `registry-v2.sqlite` under `AGENT_BRIDGE_STATE_DIR` (default `~/.open-agent-bridge`). Leave V1's `registry.sqlite` in place. To migrate older records, stop the source writer, make a consistent SQLite backup to a separate V2 file and pass that file with `--db`. Opening schema version 0 builds conversation and expiry indexes and backfills ACK deduplication keys in one transaction. Newer unknown `user_version` values are rejected.

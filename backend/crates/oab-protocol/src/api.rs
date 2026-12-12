@@ -150,6 +150,16 @@ pub struct ServerStatusResponse {
     pub ready_peers: Option<usize>,
 }
 
+/// Opt-in local discovery alongside the existing status fields. An empty list
+/// is authoritative; omission means that an older hub needs a separate read.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    #[serde(flatten)]
+    pub status: ServerStatusResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<DiscoveredSession>>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DshMode {

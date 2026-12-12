@@ -110,12 +110,20 @@ struct ConvQuery {
     identity: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusQuery {
+    identity: Option<String>,
+    #[serde(default)]
+    include_sessions: bool,
+}
+
 async fn handle_status(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<IdentityQuery>,
+    Query(q): Query<StatusQuery>,
 ) -> Response {
     let identity = q.identity.as_deref().unwrap_or("global");
-    match state.server_status(identity).await {
+    match state.status_snapshot(identity, q.include_sessions).await {
         Ok(status) => Json(status).into_response(),
         Err(e) => internal(e),
     }

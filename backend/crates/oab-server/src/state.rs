@@ -11,6 +11,7 @@ use oab_protocol::api::{
     ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor, HealOutcome,
     HealReport, MetadataUpdateRequest, PeerBridgeState, PeerDeliverRequest, PeerDeliverResponse,
     PeerMessageStatusResponse, ReplyRequest, SendRequest, ServerStatusResponse, StatusCounts,
+    StatusSnapshot,
 };
 use oab_protocol::compat::{
     is_resendable_failure, AgentRegistration, ChannelAck, ChannelConversationListEntry,
@@ -939,6 +940,14 @@ impl AppState {
     }
 
     pub async fn server_status(&self, identity: &str) -> anyhow::Result<ServerStatusResponse> {
+        Ok(self.status_snapshot(identity, false).await?.status)
+    }
+
+    pub(crate) async fn status_snapshot(
+        &self,
+        identity: &str,
+        include_sessions: bool,
+    ) -> anyhow::Result<StatusSnapshot> {
         let sessions = self.discover_sessions(identity).await?;
         let mut counts = StatusCounts::default();
         for s in &sessions {
@@ -965,7 +974,7 @@ impl AppState {
             (None, None)
         };
 
-        Ok(ServerStatusResponse {
+        let status = ServerStatusResponse {
             status: "ok".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             uptime_ms: (now_ms() - self.started_at_ms).max(0),
@@ -976,6 +985,10 @@ impl AppState {
             http_mcp_endpoint: self.http_mcp_endpoint().await,
             tailscale_listen_addr,
             ready_peers,
+        };
+        Ok(StatusSnapshot {
+            status,
+            sessions: include_sessions.then_some(sessions),
         })
     }
 

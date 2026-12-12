@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use oab_protocol::api::{
     ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor,
     HealReport, MetadataUpdateRequest, ReplyRequest, SendRequest, ServerStatusResponse,
-    TailscaleMeshStatus,
+    StatusSnapshot, TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
     ChannelConversationListEntry, ChannelConversationSnapshot, ClientSessionMetadata,
@@ -63,14 +63,23 @@ impl ApiClient {
         }
     }
 
-    pub async fn fetch_status(&self, identity: &str) -> Result<ServerStatusResponse> {
+    pub async fn fetch_local_status(
+        &self,
+        identity: &str,
+    ) -> Result<(ServerStatusResponse, Vec<DiscoveredSession>)> {
         let res = self
             .http
             .get(format!("{}/api/v1/status", self.base_url))
-            .query(&[("identity", identity)])
+            .query(&[("identity", identity), ("includeSessions", "true")])
             .send()
             .await?;
-        self.decode_error_or(res).await
+        let snapshot: StatusSnapshot = self.decode_error_or(res).await?;
+        let sessions = match snapshot.sessions {
+            Some(sessions) => sessions,
+            // Older hubs ignore includeSessions. Never treat a real error as a legacy hub.
+            None => self.fetch_sessions(identity).await?,
+        };
+        Ok((snapshot.status, sessions))
     }
 
     pub async fn fetch_harnesses(&self, identity: &str) -> Result<Vec<HarnessDescriptor>> {
@@ -100,7 +109,7 @@ impl ApiClient {
         self.decode_error_or(res).await
     }
 
-    pub async fn fetch_sessions(&self, identity: &str) -> Result<Vec<DiscoveredSession>> {
+    async fn fetch_sessions(&self, identity: &str) -> Result<Vec<DiscoveredSession>> {
         let res = self
             .http
             .get(format!("{}/api/v1/sessions", self.base_url))
@@ -514,6 +523,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_refresh_falls_back_only_when_sessions_are_omitted() {
+        let mut status = json!({
+            "status": "ok", "version": "2.0.1", "uptimeMs": 12, "identity": "team",
+            "counts": oab_protocol::api::StatusCounts::default(),
+            "dbPath": "db", "runtimeDir": "run", "httpMcpEndpoint": "/mcp"
+        });
+        let (base, hub) = scripted_hub(vec![
+            ("200 OK", status.to_string()),
+            ("200 OK", "[]".into()),
+        ]).await;
+        ApiClient::new(base).fetch_local_status("team").await.unwrap();
+        let requests = hub.await.unwrap();
+        assert!(requests[0].contains("/status?identity=team&includeSessions=true"));
+        assert!(requests[1].contains("/sessions?identity=team&includeDropped=true"));
+
+        status["sessions"] = json!([]);
+        let (base, hub) = scripted_hub(vec![("200 OK", status.to_string())]).await;
+        ApiClient::new(base).fetch_local_status("team").await.unwrap();
+        assert_eq!(hub.await.unwrap().len(), 1);
+
+        let (base, hub) = scripted_hub(vec![("503 Unavailable", "offline".into())]).await;
+        let err = ApiClient::new(base).fetch_local_status("team").await.unwrap_err();
+        assert!(err.to_string().contains("503"));
+        assert_eq!(hub.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn fetch_peers_degrades_gracefully_on_legacy_404() {
         let (base, hub) = scripted_hub(vec![(
             "404 Not Found",
@@ -580,6 +616,7 @@ mod tests {
                 let req_str = String::from_utf8_lossy(&buf[..n]);
                 let resp = if req_str.starts_with("GET /api/v1/status") {
                     let body = json!({
+                        "sessions": [],
                         "status": "ok",
                         "version": "2.0.0",
                         "uptimeMs": 42,
@@ -617,7 +654,8 @@ mod tests {
         });
 
         let client = ApiClient::new(format!("http://{addr}"));
-        let status = client.fetch_status("global").await.unwrap();
+        let (status, sessions) = client.fetch_local_status("global").await.unwrap();
+        assert!(sessions.is_empty());
         assert_eq!(status.counts.online, 1);
         assert_eq!(status.counts.recoverable, 1);
 

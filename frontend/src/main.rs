@@ -115,9 +115,8 @@ fn write_color_image_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<
 
 async fn run_self_check(backend_url: &str, identity: &str) -> Result<()> {
     let client = ApiClient::new(backend_url);
-    let status = client.fetch_status(identity).await?;
+    let (status, sessions) = client.fetch_local_status(identity).await?;
     let harnesses = client.fetch_harnesses(identity).await?;
-    let sessions = client.fetch_sessions(identity).await?;
     let conversations = client.fetch_conversations(false, true, identity, 0).await?;
     let peers = client.fetch_peers(false).await.unwrap_or(None);
     println!(
@@ -146,10 +145,9 @@ async fn fetch_snapshot(
     bound_agent_id: Option<&str>,
     offset: u32,
 ) -> Result<UiUpdate> {
-    let (status, harnesses, sessions, conversations) = tokio::try_join!(
-        client.fetch_status(identity),
+    let ((status, sessions), harnesses, conversations) = tokio::try_join!(
+        client.fetch_local_status(identity),
         client.fetch_harnesses(identity),
-        client.fetch_sessions(identity),
         client.fetch_conversations(pending_only, include_suppressed, identity, offset)
     )?;
     let agent_conversations = match bound_agent_id {

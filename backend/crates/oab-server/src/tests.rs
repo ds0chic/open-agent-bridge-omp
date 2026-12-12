@@ -330,6 +330,20 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .iter()
         .any(|s| s["name"] == "alpha-renamed" && s["remarks"] == "architect role"));
 
+    // Only an opt-in status response includes the local discovery used in its counts.
+    for (query, count) in [("", None), ("?includeSessions=true", Some(2)),
+        ("?includeSessions=true&identity=elsewhere", Some(0))] {
+        let status: Value = client.get(format!("{base}/api/v1/status{query}"))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(status.get("sessions").and_then(Value::as_array).map(Vec::len), count);
+        assert_eq!(status["counts"]["online"], count.unwrap_or(2));
+        if count == Some(2) {
+            assert_eq!(status["sessions"], json!(sess_list));
+        } else if count.is_none() {
+            assert!(status.get("sessions").is_none());
+        }
+    }
+
     // 5. Test broadcast send via HTTP MCP -> delivers to both sessions
     let bc = mcp_call(
         &client,
