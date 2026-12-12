@@ -1,3 +1,5 @@
+mod message_status;
+
 use crate::tailscale::{AuthorizedPeer, TailscaleConfig, TailscaleManager};
 use axum::http::StatusCode;
 use oab_connectors::prompt::build_injection_prompt;
@@ -10,16 +12,16 @@ use oab_protocol::api::{
     parse_peer_target, qualify_peer_target, BridgeState, ConnectorSetupRequest,
     ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor, HealOutcome,
     HealReport, MetadataUpdateRequest, PeerBridgeState, PeerDeliverRequest, PeerDeliverResponse,
-    PeerMessageStatusResponse, ReplyRequest, SendRequest, ServerStatusResponse, StatusCounts,
+    ReplyRequest, SendRequest, ServerStatusResponse, StatusCounts,
     StatusSnapshot,
 };
 use oab_protocol::compat::{
     is_resendable_failure, AgentRegistration, ChannelAck, ChannelConversationListEntry,
     ChannelConversationSnapshot, ChannelDeliveryState, ChannelMessage, ChannelMessageKind,
-    ClientSessionMetadata, MessageStatusView, RegistryEntry, RegistryEvent, SessionTransport,
+    ClientSessionMetadata, RegistryEntry, RegistryEvent, SessionTransport,
     DELIVERY_UNKNOWN, PRE_NATIVE_FAILURE,
 };
-use oab_store::{classify_message_status, now_ms, BridgeStore};
+use oab_store::{now_ms, BridgeStore};
 use oab_sys::proc_tree::{find_connectors_dir, session_runtime_dir, ProcessSnapshot};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -2239,128 +2241,6 @@ impl AppState {
         Ok(msg)
     }
 
-    pub async fn message_status_view(
-        &self,
-        conv_id: &str,
-        msg_id: &str,
-        scope: Option<&str>,
-    ) -> Result<Option<MessageStatusView>, (StatusCode, String)> {
-        let mut snap = match self
-            .conversation_in(conv_id, scope, true)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        {
-            Some(s) => s,
-            None => return Ok(None),
-        };
-        let Some(mut msg) = snap.messages.iter().find(|m| m.message_id == msg_id).cloned() else {
-            return Ok(None);
-        };
-
-        if let Some((peer_slug, _inner)) = msg.to_agent_id.as_deref().and_then(parse_peer_target) {
-            let self_pid = self.tailscale.self_peer_id().await;
-            if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
-                let prelim = classify_message_status(&snap, &msg, Some(true), None);
-                if prelim.state != "delivered" {
-                    let ident = message_identity(&msg).to_string();
-                    if let Some(remote) = self
-                        .tailscale
-                        .fetch_peer_message_status(peer_slug, conv_id, msg_id, &ident)
-                        .await
-                    {
-                        let mut floor_ts = snap
-                            .acknowledgements
-                            .iter()
-                            .filter(|a| a.message_id == msg_id)
-                            .map(|a| a.timestamp)
-                            .max()
-                            .unwrap_or(0);
-                        for mut ack in remote.acks.into_iter().take(32) {
-                            if ack.conversation_id != conv_id
-                                || ack.message_id != msg_id
-                                || ack.state == ChannelDeliveryState::Answered
-                            {
-                                continue;
-                            }
-                            match parse_peer_target(&ack.actor_id) {
-                                Some((p, _)) if p == peer_slug => {}
-                                Some(_) => continue,
-                                None => {
-                                    ack.actor_id = qualify_peer_target(peer_slug, &ack.actor_id);
-                                }
-                            }
-                            floor_ts = ack.timestamp.max(floor_ts + 1);
-                            ack.timestamp = floor_ts;
-                            let _ = self.record_and_broadcast_ack(ack);
-                        }
-                        if let Ok(Some(refreshed)) = self.conversation_in(conv_id, scope, true) {
-                            if let Some(m) = refreshed.messages.iter().find(|m| m.message_id == msg_id).cloned() {
-                                snap = refreshed;
-                                msg = m;
-                            }
-                        }
-                        return Ok(Some(classify_message_status(
-                            &snap,
-                            &msg,
-                            Some(remote.target_live),
-                            remote.target_reason.as_deref(),
-                        )));
-                    }
-                }
-            }
-        }
-
-        let (live, reason) = self.message_target_liveness(&msg).await;
-        Ok(Some(classify_message_status(
-            &snap,
-            &msg,
-            Some(live),
-            reason.as_deref(),
-        )))
-    }
-
-    pub async fn peer_scoped_message_status(
-        &self,
-        caller_peer_id: &str,
-        conv_id: &str,
-        msg_id: &str,
-        identity: &str,
-    ) -> Result<Option<PeerMessageStatusResponse>, (StatusCode, String)> {
-        let Some(snap) = self
-            .conversation_in(conv_id, Some(identity), true)
-            .map_err(internal_error)?
-        else {
-            return Ok(None);
-        };
-        let Some(msg) = snap.messages.iter().find(|m| m.message_id == msg_id) else {
-            return Ok(None);
-        };
-        let prefix = format!("{caller_peer_id}::");
-        let is_participant = msg.from_agent_id.starts_with(&prefix)
-            || msg
-                .to_agent_id
-                .as_deref()
-                .is_some_and(|t| t.starts_with(&prefix));
-        if !is_participant {
-            return Ok(None);
-        }
-        let (live, reason) = self.message_target_liveness(msg).await;
-        let classified = classify_message_status(&snap, msg, Some(live), reason.as_deref());
-        let acks: Vec<ChannelAck> = snap
-            .acknowledgements
-            .into_iter()
-            .filter(|a| a.message_id == msg_id)
-            .collect();
-        Ok(Some(PeerMessageStatusResponse {
-            message_id: msg.message_id.clone(),
-            conversation_id: conv_id.to_string(),
-            state: classified.state,
-            attempt_count: classified.attempt_count,
-            target_live: live,
-            target_reason: reason,
-            acks,
-        }))
-    }
-
     async fn send_to_remote_peer(
         self: &Arc<Self>,
         remote_peer_id: &str,
@@ -2779,27 +2659,13 @@ impl AppState {
                 ));
             }
             let cur_attempt = existing.attempt_count.unwrap_or(1);
-            let snap = self
-                .conversation_in(&req.conversation_id, Some(identity), true)
-                .map_err(internal_error)?;
-            let cur_acks: Vec<ChannelAck> = snap
-                .map(|s| {
-                    s.acknowledgements
-                        .into_iter()
-                        .filter(|a| {
-                            a.message_id == req.message_id
-                                && a.attempt_count.unwrap_or(1) == cur_attempt
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let last_failed_resendable = cur_acks.last().is_some_and(|a| {
+            let latest = self.stored_ack_for_attempt(&existing).map_err(internal_error)?;
+            let last_failed_resendable = latest.as_ref().is_some_and(|a| {
                 a.state == ChannelDeliveryState::Failed && is_resendable_failure(a.detail.as_deref())
             });
             if !last_failed_resendable || req.attempt_count <= cur_attempt {
-                let state = cur_acks
-                    .last()
-                    .map(|a| a.state.clone())
+                let state = latest
+                    .map(|a| a.state)
                     .unwrap_or(ChannelDeliveryState::DisplayedToClient);
                 let target_sid = existing
                     .meta
@@ -3117,17 +2983,8 @@ impl AppState {
     }
 
     fn latest_ack_for_attempt(&self, msg: &ChannelMessage) -> (ChannelDeliveryState, Option<String>) {
-        let ident = message_identity(msg);
-        let attempt = msg.attempt_count.unwrap_or(1);
-        if let Ok(Some(snap)) = self.conversation_in(&msg.conversation_id, Some(ident), true) {
-            if let Some(last) = snap
-                .acknowledgements
-                .into_iter()
-                .rev()
-                .find(|a| a.message_id == msg.message_id && a.attempt_count.unwrap_or(1) == attempt)
-            {
-                return (last.state, last.detail);
-            }
+        if let Ok(Some(last)) = self.stored_ack_for_attempt(msg) {
+            return (last.state, last.detail);
         }
         (
             ChannelDeliveryState::DeliveredToBridge,
