@@ -239,11 +239,13 @@ async fn handle_create_message(
         )
             .into_response();
     }
-    match state.offline_target_error(req.to_agent_id.as_deref(), req.identity.as_deref().unwrap_or("global")).await {
-        Ok(Some(err)) => return (StatusCode::CONFLICT, Json(json!({ "error": err }))).into_response(),
-        Ok(None) => {}
-        Err(e) => return internal(e),
-    }
+    let route = match state.checked_route(
+        req.to_agent_id.as_deref(),
+        req.identity.as_deref().unwrap_or("global"),
+    ).await {
+        Ok(route) => route,
+        Err((code, err)) => return (code, Json(json!({ "error": err }))).into_response(),
+    };
     let msg_id = req
         .message_id
         .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -287,7 +289,7 @@ async fn handle_create_message(
         }
     };
     if created {
-        if let Err(e) = state.dispatch_message_to_targets(&saved).await { return internal(e); }
+        if let Err(e) = state.dispatch_with_receipt(&saved, route).await { return internal(e); }
     }
     let code = if created {
         StatusCode::CREATED

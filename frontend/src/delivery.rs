@@ -1,0 +1,99 @@
+use crate::api_client::{ApiClient, HttpError};
+use crate::state::{BroadcastBatchSummary, UiUpdate, WorkspaceRequest};
+use oab_protocol::compat::ChannelDeliveryState;
+
+/// Submission and native delivery are distinct. A recorded failure still has a
+/// conversation to inspect, and must never cause the panel to auto-submit again.
+pub async fn submit(
+    client: &ApiClient,
+    identity: &str,
+    request: WorkspaceRequest,
+    revive_conv_id: Option<String>,
+    draft_key: String,
+) -> UiUpdate {
+    let backend = client.base_url().to_owned();
+    let fail = |error| UiUpdate::SendFailed {
+        backend: backend.clone(),
+        error,
+    };
+    let (owner, submitted_from) = match &request {
+        WorkspaceRequest::Send(req) => (req.identity.as_deref(), req.conversation_id.clone()),
+        WorkspaceRequest::Reply(req) => (req.identity.as_deref(), req.conversation_id.clone()),
+    };
+    let owner = owner.unwrap_or(identity);
+    if let Some(cid) = revive_conv_id {
+        if let Err(e) = client.revive_conversation(&cid, owner).await {
+            return fail(format!("恢复归档失败，未提交消息：{e}"));
+        }
+    }
+    let broadcast = matches!(&request, WorkspaceRequest::Send(r) if r.broadcast == Some(true));
+    let result = match &request {
+        WorkspaceRequest::Send(req) => client.send_message(req).await,
+        WorkspaceRequest::Reply(req) => client.reply_message(req).await,
+    };
+    let receipt = match result {
+        Ok(r) if r.ok => r,
+        Ok(_) => return fail("Hub 未接受提交，草稿已保留。".into()),
+        // The hub answers 4xx before storing a direct message or reply. A broadcast may be
+        // refused after some recipients were stored, so it stays unconfirmed.
+        Err(e)
+            if !broadcast
+                && e.downcast_ref::<HttpError>()
+                    .is_some_and(|h| h.status.is_client_error()) =>
+        {
+            return fail(format!("未发送，Hub 已拒绝：{e}。草稿已保留。"))
+        }
+        Err(e) => return fail(format!("提交未获确认：{e}。草稿已保留，请先核对记录。")),
+    };
+
+    if let WorkspaceRequest::Send(req) = &request {
+        if req.broadcast == Some(true) {
+            let Some(sent) = receipt.sent_count else {
+                return fail("广播结果不完整，请先核对记录。".into());
+            };
+            let failed = receipt.failed_count;
+            return UiUpdate::SendRecorded {
+                backend,
+                submitted_from,
+                draft_key,
+                conversation_id: None,
+                failed: failed > 0,
+                broadcast_summary: Some(BroadcastBatchSummary {
+                    timestamp_str: chrono::Local::now().format("%H:%M:%S").to_string(),
+                    message_preview: req.message.chars().take(120).collect(),
+                    sent_count: sent,
+                    failed_count: failed,
+                }),
+                message: if failed > 0 {
+                    format!(
+                        "已提交 {sent} 条广播，其中 {failed} 条投递失败。请核对回执，勿重复广播。"
+                    )
+                } else {
+                    format!("已提交 {sent} 条广播，送达以回执为准。")
+                },
+            };
+        }
+    }
+
+    let Some(message) = receipt.message else {
+        return fail("缺少对话编号，草稿已保留，请先核对记录。".into());
+    };
+    let failed = receipt.delivery_state == Some(ChannelDeliveryState::Failed);
+    let kind = match request {
+        WorkspaceRequest::Send(_) => "消息",
+        WorkspaceRequest::Reply(_) => "回复",
+    };
+    UiUpdate::SendRecorded {
+        backend,
+        submitted_from,
+        conversation_id: Some(message.conversation_id),
+        broadcast_summary: None,
+        failed,
+        draft_key,
+        message: if failed {
+            format!("{kind}已记录，但投递回执异常。草稿已保留，请先查询状态，勿重复提交。")
+        } else {
+            format!("{kind}已提交，送达以回执为准。")
+        },
+    }
+}

@@ -1,11 +1,9 @@
-use crate::state::{
-    build_ack_stepper_model, parity_tooltip, PanelState, UiAction, DEFAULT_VISIBLE_MESSAGES,
-};
+use crate::state::{parity_tooltip, PanelState, UiAction, DEFAULT_VISIBLE_MESSAGES};
+use crate::timeline::Timeline;
 use crate::ui::theme;
 use eframe::egui;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use lucide_icons::Icon;
-use oab_protocol::compat::ChannelConversationSnapshot;
 use tokio::sync::mpsc::UnboundedSender;
 
 fn format_wall_time(ts_ms: i64) -> String {
@@ -17,7 +15,7 @@ fn format_wall_time(ts_ms: i64) -> String {
 pub fn render_timeline(
     ui: &mut egui::Ui,
     state: &mut PanelState,
-    detail: Option<&ChannelConversationSnapshot>,
+    detail: Option<&Timeline>,
     empty_title: &str,
     empty_hint: &str,
     md_cache: &mut CommonMarkCache,
@@ -90,7 +88,7 @@ pub fn render_timeline(
                 ui.add_space(10.0);
             }
 
-            for m in &detail.messages[start_idx..] {
+            for (m, stepper) in &detail.messages[start_idx..] {
                 let is_from_panel = m.from_agent_id == "oab-panel";
                 let resolved_from = state.friendly_agent_label(&m.from_agent_id);
                 let from_label = if is_from_panel || resolved_from != m.from_agent_id {
@@ -171,27 +169,15 @@ pub fn render_timeline(
                         });
 
                         ui.add_space(6.0);
-                        let stepper = build_ack_stepper_model(
-                            &detail.acknowledgements,
-                            &m.message_id,
-                            m.attempt_count,
-                            m.expects_response,
-                        );
-                        let is_answered = detail.acknowledgements.iter().any(|a| {
-                            a.message_id == m.message_id
-                                && a.state
-                                    == oab_protocol::compat::ChannelDeliveryState::Answered
-                        });
-
                         ui.horizontal_wrapped(|ui| {
-                            theme::ack_stepper(ui, &stepper, state.dark_mode);
+                            theme::ack_stepper(ui, stepper, state.dark_mode);
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if !is_from_panel
                                         && m.expects_response != Some(false)
-                                        && !is_answered
+                                        && !stepper.answered
                                         && ui
                                             .add(theme::ghost_pill(
                                                 theme::ic_job(Icon::Reply, "回复提问", 11.5, p.accent),

@@ -1,7 +1,7 @@
 use crate::state::{
     filter_workspace_tree_sessions, group_sessions_by_device, is_live_bridge_state,
     is_panel_1to1_entry, parity_tooltip, session_exact_id, session_friendly_title, ActiveModal,
-    PanelState, PrimaryView, SessionQuickFilter, UiAction, WorkspaceTarget, PAGE_SIZE,
+    PanelState, PrimaryView, SessionQuickFilter, UiAction, WorkspaceRequest, WorkspaceTarget, PAGE_SIZE,
 };
 use crate::ui::{conversations, theme};
 use eframe::egui;
@@ -342,14 +342,7 @@ fn render_left_nav(
                 .changed();
                 if pend_changed || arch_changed {
                     state.conversation_offset = 0;
-                    let _ = action_tx.send(UiAction::RefreshAll {
-                        offset: 0,
-                        identity: state.identity.clone(),
-                        pending_only: state.pending_only,
-                        include_suppressed: state.include_suppressed,
-                        selected_conv_id: state.selected_conv_id.clone(),
-                        bound_agent_id: state.bound_agent_for_conversations.clone(),
-                    });
+                    let _ = action_tx.send(state.refresh_action());
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -383,14 +376,7 @@ fn render_left_nav(
                     {
                         state.conversation_offset =
                             state.conversation_offset.saturating_sub(PAGE_SIZE);
-                        let _ = action_tx.send(UiAction::RefreshAll {
-                            offset: state.conversation_offset,
-                            identity: state.identity.clone(),
-                            pending_only: state.pending_only,
-                            include_suppressed: state.include_suppressed,
-                            selected_conv_id: state.selected_conv_id.clone(),
-                            bound_agent_id: state.bound_agent_for_conversations.clone(),
-                        });
+                        let _ = action_tx.send(state.refresh_action());
                     }
                     if state.conversations.len() == PAGE_SIZE as usize
                         && ui
@@ -403,14 +389,7 @@ fn render_left_nav(
                     {
                         state.conversation_offset =
                             state.conversation_offset.saturating_add(PAGE_SIZE);
-                        let _ = action_tx.send(UiAction::RefreshAll {
-                            offset: state.conversation_offset,
-                            identity: state.identity.clone(),
-                            pending_only: state.pending_only,
-                            include_suppressed: state.include_suppressed,
-                            selected_conv_id: state.selected_conv_id.clone(),
-                            bound_agent_id: state.bound_agent_for_conversations.clone(),
-                        });
+                        let _ = action_tx.send(state.refresh_action());
                     }
                 });
             }
@@ -586,7 +565,7 @@ fn render_left_nav(
                                 .as_deref()
                                 .map(|id| state.friendly_agent_label(id))
                                 .unwrap_or_else(|| "*".into());
-                            let archived = entry.suppressed.unwrap_or(false);
+                            let archived = state.archived_conv_ids.contains(&entry.conversation_id);
                             let pend = entry.pending_reply;
                             let lbl = format!("{from} ↔ {to}");
                             let warn_c = p.warning;
@@ -1067,7 +1046,7 @@ fn render_broadcast_workspace(
         });
     theme::paint_rect_bottom_hairline(ui, broadcast_hdr.response.rect, p);
 
-    let draft_key = WorkspaceTarget::Broadcast.draft_key();
+    let draft_key = state.draft_key(&WorkspaceTarget::Broadcast);
     egui::Panel::bottom("workspace_broadcast_composer")
         .frame(
             egui::Frame::new()
@@ -1133,14 +1112,14 @@ fn render_broadcast_workspace(
                                     state.drafts.get(&draft_key).cloned().unwrap_or_default();
                                 if !msg.trim().is_empty() {
                                     state.sending_in_flight = true;
-                                    let _ = action_tx.send(UiAction::SendInWorkspace {
-                                        req: SendRequest {
+                                    let _ = action_tx.send(UiAction::Submit {
+                                        request: WorkspaceRequest::Send(SendRequest {
                                             broadcast: Some(true),
                                             message: msg,
                                             identity: Some(state.identity.clone()),
                                             expects_response: Some(true),
                                             ..Default::default()
-                                        },
+                                        }),
                                         revive_conv_id: None,
                                         draft_key: draft_key.clone(),
                                     });
@@ -1200,7 +1179,7 @@ fn render_broadcast_workspace(
                                     ui.horizontal(|ui| {
                                         ui.label(theme::ic_job(
                                             Icon::Megaphone,
-                                            &format!("已广播送达 {} 个本机在线会话", item.sent_count),
+                                            &format!("已提交 {} 条广播 · 即时失败 {}", item.sent_count, item.failed_count),
                                             13.0,
                                             p.ink,
                                         ));
@@ -1240,19 +1219,9 @@ fn render_conversation_observer_workspace(
         .clone()
         .filter(|d| d.conversation_id == conv_id);
 
-    let mut participants: Vec<String> = Vec::new();
-    if let Some(d) = &detail_opt {
-        for m in &d.messages {
-            if m.from_agent_id != "oab-panel" && !participants.contains(&m.from_agent_id) {
-                participants.push(m.from_agent_id.clone());
-            }
-            if let Some(to) = &m.to_agent_id {
-                if to != "oab-panel" && !participants.contains(to) {
-                    participants.push(to.clone());
-                }
-            }
-        }
-    }
+    let participants = detail_opt.as_ref()
+        .map(|d| d.participants.as_slice())
+        .unwrap_or_default();
 
     let obs_hdr = egui::Panel::top("workspace_conv_obs_header")
         .frame(
@@ -1274,7 +1243,7 @@ fn render_conversation_observer_workspace(
                 };
                 ui.strong(egui::RichText::new(title).size(15.0));
 
-                for pid in &participants {
+                for pid in participants {
                     if let Some(s) = state
                         .sessions
                         .iter()
@@ -1339,17 +1308,16 @@ fn render_conversation_observer_workspace(
     theme::paint_rect_bottom_hairline(ui, obs_hdr.response.rect, p);
 
     let single_1to1_partner = if participants.len() == 1
-        && detail_opt.as_ref().is_some_and(|d| {
-            d.messages
-                .iter()
-                .any(|m| m.from_agent_id == "oab-panel" || m.to_agent_id.as_deref() == Some("oab-panel"))
-        }) {
+        && detail_opt.as_ref().is_some_and(|d| d.includes_panel)
+    {
         Some(participants[0].clone())
     } else {
         None
     };
 
-    let draft_key = format!("conv:{conv_id}");
+    let draft_key = state.draft_key(&WorkspaceTarget::Conversation {
+        conversation_id: conv_id.to_owned(),
+    });
     egui::Panel::bottom("workspace_conv_obs_composer")
         .frame(
             egui::Frame::new()
@@ -1417,8 +1385,8 @@ fn render_conversation_observer_workspace(
                                             .then(|| conv_id.to_string());
                                             if let Some(rep_to) = state.selected_reply_to.clone() {
                                                 let _ =
-                                                    action_tx.send(UiAction::ReplyInWorkspace {
-                                                        req: ReplyRequest {
+                                                    action_tx.send(UiAction::Submit {
+                                                        request: WorkspaceRequest::Reply(ReplyRequest {
                                                             message: msg,
                                                             conversation_id: Some(
                                                                 conv_id.to_string(),
@@ -1426,7 +1394,7 @@ fn render_conversation_observer_workspace(
                                                             reply_to: Some(rep_to),
                                                             identity: Some(state.identity.clone()),
                                                             ..Default::default()
-                                                        },
+                                                        }),
                                                         revive_conv_id: revive,
                                                         draft_key: draft_key.clone(),
                                                     });
@@ -1435,8 +1403,8 @@ fn render_conversation_observer_workspace(
                                                     oab_protocol::api::parse_peer_target(partner)
                                                         .is_none();
                                                 let _ =
-                                                    action_tx.send(UiAction::SendInWorkspace {
-                                                        req: SendRequest {
+                                                    action_tx.send(UiAction::Submit {
+                                                        request: WorkspaceRequest::Send(SendRequest {
                                                             target: Some(partner.clone()),
                                                             conversation_id: Some(
                                                                 conv_id.to_string(),
@@ -1449,7 +1417,7 @@ fn render_conversation_observer_workspace(
                                                                     && is_local_partner,
                                                             ),
                                                             ..Default::default()
-                                                        },
+                                                        }),
                                                         revive_conv_id: revive,
                                                         draft_key: draft_key.clone(),
                                                     });
@@ -1483,7 +1451,7 @@ fn render_conversation_observer_workspace(
             conversations::render_timeline(
                 ui,
                 state,
-                detail_opt.as_ref(),
+                detail_opt.as_deref(),
                 "正在加载对话",
                 "对话详情加载完成后将自动显示在此处。",
                 md_cache,
@@ -1624,6 +1592,9 @@ fn render_session_1to1_workspace(
 
             // Thread Switcher Row
             if let Some(eid) = &exact_id {
+                if let Some(notice) = &state.agent_notice {
+                    ui.colored_label(p.warning, notice);
+                }
                 let threads: Vec<_> = state
                     .threads_for_agent(eid)
                     .into_iter()
@@ -1789,12 +1760,11 @@ fn render_session_1to1_workspace(
     theme::paint_rect_bottom_hairline(ui, session_hdr.response.rect, p);
 
     // 2. Floating Unified Rounded Chat Composer Card
-    let draft_key = WorkspaceTarget::Session {
+    let draft_key = state.draft_key(&WorkspaceTarget::Session {
         exact_id: exact_id.clone(),
         short_id,
         peer_id: peer_id.clone(),
-    }
-    .draft_key();
+    });
     let can_send = exact_id.is_some()
         && !state.sending_in_flight
         && (is_live || (healable_local && state.auto_heal_on_send));
@@ -1908,20 +1878,20 @@ fn render_session_1to1_workspace(
                                             state.selected_reply_to.clone(),
                                             state.selected_conv_id.clone(),
                                         ) {
-                                            let _ = action_tx.send(UiAction::ReplyInWorkspace {
-                                                req: ReplyRequest {
+                                            let _ = action_tx.send(UiAction::Submit {
+                                                request: WorkspaceRequest::Reply(ReplyRequest {
                                                     message: msg,
                                                     conversation_id: Some(cid),
                                                     reply_to: Some(rep_to),
                                                     identity: Some(state.identity.clone()),
                                                     ..Default::default()
-                                                },
+                                                }),
                                                 revive_conv_id: revive,
                                                 draft_key: draft_key.clone(),
                                             });
                                         } else {
-                                            let _ = action_tx.send(UiAction::SendInWorkspace {
-                                                req: SendRequest {
+                                            let _ = action_tx.send(UiAction::Submit {
+                                                request: WorkspaceRequest::Send(SendRequest {
                                                     target: Some(eid),
                                                     conversation_id: state.selected_conv_id.clone(),
                                                     message: msg,
@@ -1931,7 +1901,7 @@ fn render_session_1to1_workspace(
                                                         state.auto_heal_on_send && !is_remote,
                                                     ),
                                                     ..Default::default()
-                                                },
+                                                }),
                                                 revive_conv_id: revive,
                                                 draft_key: draft_key.clone(),
                                             });
@@ -1959,7 +1929,7 @@ fn render_session_1to1_workspace(
             conversations::render_timeline(
                 ui,
                 state,
-                detail_opt.as_ref(),
+                detail_opt.as_deref(),
                 &empty_title,
                 empty_hint,
                 md_cache,

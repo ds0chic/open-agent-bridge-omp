@@ -1,11 +1,12 @@
+use crate::timeline::Timeline;
+use std::rc::Rc;
 use oab_protocol::api::{
     BridgeState, ConnectorSetupRequest, DiscoveredSession, HarnessDescriptor, HealReport,
     MetadataUpdateRequest, PeerBridgeState, ReplyRequest, SendRequest, ServerStatusResponse,
     TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
-    is_resendable_failure, ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot,
-    ChannelDeliveryState, MessageStatusView,
+    ChannelConversationListEntry, ChannelConversationSnapshot, MessageStatusView,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -51,7 +52,7 @@ pub enum WorkspaceTarget {
 }
 
 impl WorkspaceTarget {
-    pub fn draft_key(&self) -> String {
+    fn draft_suffix(&self) -> String {
         match self {
             WorkspaceTarget::Session {
                 exact_id,
@@ -95,6 +96,7 @@ pub struct BroadcastBatchSummary {
     pub timestamp_str: String,
     pub message_preview: String,
     pub sent_count: u64,
+    pub failed_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -103,17 +105,39 @@ pub struct ToastEvent {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RefreshRequest {
+    pub identity: String,
+    pub offset: u32,
+    pub pending_only: bool,
+    pub include_suppressed: bool,
+    pub selected_conv_id: Option<String>,
+    pub bound_agent_id: Option<String>,
+}
+
+impl RefreshRequest {
+    pub fn initial(identity: &str) -> Self {
+        Self { identity: identity.into(), ..Self::default() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PeerRefresh {
+    Ready { mesh: TailscaleMeshStatus, sessions: Vec<DiscoveredSession> },
+    Unsupported,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkspaceRequest {
+    Send(SendRequest),
+    Reply(ReplyRequest),
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     SwitchBackend(String),
-    RefreshAll {
-        identity: String,
-        offset: u32,
-        pending_only: bool,
-        include_suppressed: bool,
-        selected_conv_id: Option<String>,
-        bound_agent_id: Option<String>,
-    },
+    RefreshAll(RefreshRequest),
     RefreshPeers {
         identity: String,
         force: bool,
@@ -137,13 +161,8 @@ pub enum UiAction {
         target: String,
         identity: String,
     },
-    SendInWorkspace {
-        req: SendRequest,
-        revive_conv_id: Option<String>,
-        draft_key: String,
-    },
-    ReplyInWorkspace {
-        req: ReplyRequest,
+    Submit {
+        request: WorkspaceRequest,
         revive_conv_id: Option<String>,
         draft_key: String,
     },
@@ -176,11 +195,12 @@ pub enum UiUpdate {
     /// hub it has since switched away from.
     Snapshot {
         backend: String,
+        request: RefreshRequest,
         status: ServerStatusResponse,
         harnesses: Vec<HarnessDescriptor>,
         sessions: Vec<DiscoveredSession>,
         conversations: Vec<ChannelConversationListEntry>,
-        agent_conversations: Option<Vec<ChannelConversationListEntry>>,
+        agent_conversations: Option<Result<Vec<ChannelConversationListEntry>, String>>,
         detail: Option<ChannelConversationSnapshot>,
     },
     ConversationArchiveChanged {
@@ -190,8 +210,7 @@ pub enum UiUpdate {
     },
     PeersLoaded {
         backend: String,
-        mesh_status: Option<TailscaleMeshStatus>,
-        remote_sessions: Vec<DiscoveredSession>,
+        result: PeerRefresh,
         user_triggered: bool,
     },
     AgentConversationsLoaded {
@@ -208,8 +227,10 @@ pub enum UiUpdate {
         conv_id: String,
         view: MessageStatusView,
     },
-    SendSucceeded {
+    SendRecorded {
         backend: String,
+        submitted_from: Option<String>,
+        failed: bool,
         conversation_id: Option<String>,
         broadcast_summary: Option<BroadcastBatchSummary>,
         draft_key: String,
@@ -246,14 +267,16 @@ pub struct PanelState {
     pub sessions: Vec<DiscoveredSession>,
     pub remote_sessions: Vec<DiscoveredSession>,
     pub mesh_status: Option<TailscaleMeshStatus>,
+    pub peer_notice: Option<String>,
     pub conversations: Vec<ChannelConversationListEntry>,
     pub agent_conversations: Vec<ChannelConversationListEntry>,
+    pub agent_notice: Option<String>,
     pub bound_agent_for_conversations: Option<String>,
 
     pub workspace_target: Option<WorkspaceTarget>,
     pub forced_new_conv_id: Option<String>,
     pub selected_conv_id: Option<String>,
-    pub selected_conv_detail: Option<ChannelConversationSnapshot>,
+    pub selected_conv_detail: Option<Rc<Timeline>>,
     pub selected_reply_to: Option<String>,
     pub inspected_msg_status: Option<MessageStatusView>,
 
@@ -305,6 +328,7 @@ fn detect_local_hostname() -> String {
 
 impl PanelState {
     pub fn new(backend_url: String) -> Self {
+        let backend_url = crate::api_client::normalize_backend_url(&backend_url);
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into());
@@ -319,8 +343,10 @@ impl PanelState {
             sessions: Vec::new(),
             remote_sessions: Vec::new(),
             mesh_status: None,
+            peer_notice: None,
             conversations: Vec::new(),
             agent_conversations: Vec::new(),
+            agent_notice: None,
             bound_agent_for_conversations: None,
             workspace_target: None,
             forced_new_conv_id: None,
@@ -356,6 +382,22 @@ impl PanelState {
         }
     }
 
+    pub fn draft_key(&self, target: &WorkspaceTarget) -> String {
+        // URL and identity are independent scopes, even for a local broadcast.
+        format!("{}\0{}\0{}", self.backend_url, self.identity, target.draft_suffix())
+    }
+
+    pub fn refresh_action(&self) -> UiAction {
+        UiAction::RefreshAll(RefreshRequest {
+            identity: self.identity.clone(),
+            offset: self.conversation_offset,
+            pending_only: self.pending_only,
+            include_suppressed: self.include_suppressed,
+            selected_conv_id: self.selected_conv_id.clone(),
+            bound_agent_id: self.bound_agent_for_conversations.clone(),
+        })
+    }
+
     pub fn push_toast(&mut self, is_err: bool, message: impl Into<String>) {
         self.toast_queue.push(ToastEvent {
             is_err,
@@ -365,6 +407,7 @@ impl PanelState {
 
     /// Points the panel at another hub and forgets everything read from the old one.
     pub fn switch_backend(&mut self, url: String) {
+        let url = crate::api_client::normalize_backend_url(&url);
         self.backend_url = url.clone();
         self.backend_url_draft = url;
         self.ws_connected = false;
@@ -373,11 +416,13 @@ impl PanelState {
         self.sessions.clear();
         self.remote_sessions.clear();
         self.mesh_status = None;
+        self.peer_notice = None;
         self.conversation_offset = 0;
         self.pending_only = false;
         self.include_suppressed = false;
         self.conversations.clear();
         self.agent_conversations.clear();
+        self.agent_notice = None;
         self.bound_agent_for_conversations = None;
         self.workspace_target = None;
         self.forced_new_conv_id = None;
@@ -395,18 +440,26 @@ impl PanelState {
         self.visible_msg_limit = DEFAULT_VISIBLE_MESSAGES;
     }
 
-    fn sync_archived_flags(&mut self) {
-        for c in self.agent_conversations.iter().chain(self.conversations.iter()) {
+    // Update archive state only from the rows just fetched. The other page can
+    // still hold a stale copy of the same thread after a successful revival.
+    fn remember_archive_flags(&mut self, rows: &[ChannelConversationListEntry]) {
+        for c in rows {
             match c.suppressed {
                 Some(true) => {
                     self.archived_conv_ids.insert(c.conversation_id.clone());
                 }
-                Some(false) => {
+                // Active entries omit suppressed on V2 hubs.
+                Some(false) | None => {
                     self.archived_conv_ids.remove(&c.conversation_id);
                 }
-                None => {}
             }
         }
+    }
+
+    fn set_agent_conversations(&mut self, list: Vec<ChannelConversationListEntry>) {
+        self.remember_archive_flags(&list);
+        self.agent_conversations = list;
+        self.agent_notice = None;
     }
 
     /// Combined local + remote sessions currently known to the panel.
@@ -485,12 +538,11 @@ impl PanelState {
         else {
             return;
         };
-        let old_key = WorkspaceTarget::Session {
+        let old_key = self.draft_key(&WorkspaceTarget::Session {
             exact_id: old_eid.clone(),
             short_id: old_short.clone(),
             peer_id: old_peer.clone(),
-        }
-        .draft_key();
+        });
 
         let Some(found) = self.resolve_selected_session() else {
             return;
@@ -507,7 +559,7 @@ impl PanelState {
                 short_id: new_short,
                 peer_id: new_peer,
             };
-            let new_key = new_target.draft_key();
+            let new_key = self.draft_key(&new_target);
             if old_key != new_key {
                 if let Some(draft) = self.drafts.remove(&old_key) {
                     self.drafts.entry(new_key).or_insert(draft);
@@ -516,6 +568,8 @@ impl PanelState {
             self.workspace_target = Some(new_target);
             if let Some(ref eid) = new_eid {
                 if old_eid.as_ref() != Some(eid) {
+                    self.agent_notice = None;
+                    self.agent_conversations.clear();
                     self.bound_agent_for_conversations = Some(eid.clone());
                     self.pending_actions.push(UiAction::BindAgentConversations {
                         identity: self.identity.clone(),
@@ -616,6 +670,7 @@ impl PanelState {
         if let Some(eid) = exact_id {
             if self.bound_agent_for_conversations.as_deref() != Some(eid.as_str()) {
                 self.agent_conversations.clear();
+                self.agent_notice = None;
                 self.bound_agent_for_conversations = Some(eid.clone());
             }
             if let Some(best_cid) = self.find_best_1to1_conversation_id(&eid) {
@@ -663,10 +718,8 @@ impl PanelState {
             return None;
         }
         candidates.sort_by(|a, b| {
-            let a_arch = self.archived_conv_ids.contains(&a.conversation_id)
-                || a.suppressed.unwrap_or(false);
-            let b_arch = self.archived_conv_ids.contains(&b.conversation_id)
-                || b.suppressed.unwrap_or(false);
+            let a_arch = self.archived_conv_ids.contains(&a.conversation_id);
+            let b_arch = self.archived_conv_ids.contains(&b.conversation_id);
             (!b_arch)
                 .cmp(&(!a_arch))
                 .then_with(|| b.last_message.created_at.cmp(&a.last_message.created_at))
@@ -687,9 +740,7 @@ impl PanelState {
                 || c.last_message.to_agent_id.as_deref() == Some(exact_id);
             if involves && seen.insert(c.conversation_id.clone()) {
                 let mut copy = c.clone();
-                if self.archived_conv_ids.contains(&copy.conversation_id) {
-                    copy.suppressed = Some(true);
-                }
+                copy.suppressed = Some(self.archived_conv_ids.contains(&copy.conversation_id));
                 out.push(copy);
             }
         }
@@ -712,7 +763,7 @@ impl PanelState {
             .iter()
             .chain(self.agent_conversations.iter())
             .find(|c| c.conversation_id == cid)
-            .map(|c| c.suppressed.unwrap_or(false))
+            .map(|_| false)
     }
 
     // --- Modal Staging State Machine (Testable Headlessly) ---
@@ -786,6 +837,7 @@ impl PanelState {
         match upd {
             UiUpdate::Snapshot {
                 backend,
+                request,
                 status,
                 harnesses,
                 sessions,
@@ -793,23 +845,33 @@ impl PanelState {
                 agent_conversations,
                 detail,
             } => {
-                if backend != self.backend_url {
+                if backend != self.backend_url || request.identity != self.identity {
                     return false;
                 }
                 self.connection_error = None;
                 self.status = Some(status);
                 self.harnesses = harnesses;
                 self.sessions = sessions;
-                self.conversations = conversations;
-                if let Some(ac) = agent_conversations {
-                    self.agent_conversations = ac;
+                if request.offset == self.conversation_offset
+                    && request.pending_only == self.pending_only
+                    && request.include_suppressed == self.include_suppressed
+                {
+                    self.remember_archive_flags(&conversations);
+                    self.conversations = conversations;
                 }
-                self.sync_archived_flags();
-                self.selected_conv_detail = detail.filter(|d| {
-                    self.selected_conv_id
-                        .as_deref()
-                        .is_none_or(|sel| sel == d.conversation_id.as_str())
-                });
+                if request.bound_agent_id == self.bound_agent_for_conversations {
+                    match agent_conversations {
+                        Some(Ok(list)) => self.set_agent_conversations(list),
+                        Some(Err(error)) => self.agent_notice = Some(error),
+                        None => {}
+                    }
+                }
+                // A missing detail is authoritative only for the selection that was requested.
+                if request.selected_conv_id == self.selected_conv_id {
+                    self.selected_conv_detail = detail
+                        .filter(|d| self.selected_conv_id.as_ref() == Some(&d.conversation_id))
+                        .map(|d| Rc::new(Timeline::from(d)));
+                }
 
                 self.reconcile_selected_session_target();
 
@@ -856,15 +918,6 @@ impl PanelState {
                         } else {
                             self.archived_conv_ids.remove(&cid);
                         }
-                        for c in self
-                            .conversations
-                            .iter_mut()
-                            .chain(self.agent_conversations.iter_mut())
-                        {
-                            if c.conversation_id == cid {
-                                c.suppressed = Some(archived);
-                            }
-                        }
                     }
                     None if archived => {
                         if let Some(cur) = &self.selected_conv_id {
@@ -874,10 +927,9 @@ impl PanelState {
                         }
                         for c in self
                             .conversations
-                            .iter_mut()
-                            .chain(self.agent_conversations.iter_mut())
+                            .iter()
+                            .chain(self.agent_conversations.iter())
                         {
-                            c.suppressed = Some(true);
                             self.archived_conv_ids.insert(c.conversation_id.clone());
                         }
                     }
@@ -887,24 +939,34 @@ impl PanelState {
             }
             UiUpdate::PeersLoaded {
                 backend,
-                mesh_status,
-                remote_sessions,
+                result,
                 user_triggered,
             } => {
                 if backend != self.backend_url {
                     return false;
                 }
-                let ready_cnt = mesh_status
-                    .as_ref()
-                    .map(|m| {
-                        m.peers
-                            .iter()
-                            .filter(|p| !p.is_self && p.bridge_state == PeerBridgeState::BridgeReady)
-                            .count()
-                    })
-                    .unwrap_or(0);
-                self.mesh_status = mesh_status;
-                self.remote_sessions = remote_sessions;
+                let (mesh, sessions) = match result {
+                    PeerRefresh::Ready { mesh, sessions } => (mesh, sessions),
+                    PeerRefresh::Failed(error) => {
+                        let note = if self.mesh_status.is_some() {
+                            format!("{error}。当前显示上次成功刷新的数据。")
+                        } else { error };
+                        if user_triggered {
+                            self.push_toast(true, &note);
+                        }
+                        self.peer_notice = Some(note);
+                        return false;
+                    }
+                    PeerRefresh::Unsupported => {
+                        self.mesh_status = None;
+                        self.remote_sessions.clear();
+                        self.peer_notice = Some("当前后端不支持跨设备发现。".into());
+                        return false;
+                    }
+                };
+                self.peer_notice = None;
+                self.mesh_status = Some(mesh);
+                self.remote_sessions = sessions;
                 self.reconcile_selected_session_target();
 
                 if self.workspace_target.is_none() {
@@ -931,7 +993,7 @@ impl PanelState {
                         false,
                         format!(
                             "Tailnet 设备已刷新: {} 台对端就绪，{} 个远端会话在线",
-                            ready_cnt,
+                            self.ready_peer_count(),
                             self.remote_sessions.len()
                         ),
                     );
@@ -947,8 +1009,7 @@ impl PanelState {
                     return false;
                 }
                 if self.bound_agent_for_conversations.as_deref() == Some(agent_id.as_str()) {
-                    self.agent_conversations = list;
-                    self.sync_archived_flags();
+                    self.set_agent_conversations(list);
                     if let Some(WorkspaceTarget::Session {
                         exact_id: Some(cur_eid),
                         ..
@@ -974,7 +1035,7 @@ impl PanelState {
                 if backend == self.backend_url
                     && self.selected_conv_id.as_deref() == Some(detail.conversation_id.as_str())
                 {
-                    self.selected_conv_detail = Some(detail);
+                    self.selected_conv_detail = Some(Rc::new(Timeline::from(detail)));
                 }
                 false
             }
@@ -991,8 +1052,10 @@ impl PanelState {
                 }
                 false
             }
-            UiUpdate::SendSucceeded {
+            UiUpdate::SendRecorded {
                 backend,
+                submitted_from,
+                failed,
                 conversation_id,
                 broadcast_summary,
                 draft_key,
@@ -1003,7 +1066,9 @@ impl PanelState {
                     return false;
                 }
                 self.sending_in_flight = false;
-                self.drafts.remove(&draft_key);
+                if !failed {
+                    self.drafts.remove(&draft_key);
+                }
                 if let Some(summary) = broadcast_summary {
                     self.broadcast_history.insert(0, summary);
                     self.broadcast_history.truncate(30);
@@ -1014,17 +1079,21 @@ impl PanelState {
                 let still_on_same_target = self
                     .workspace_target
                     .as_ref()
-                    .map(WorkspaceTarget::draft_key)
+                    .map(|target| self.draft_key(target))
                     .as_deref()
                     == Some(draft_key.as_str());
-                if still_on_same_target {
-                    self.selected_reply_to = None;
+                if still_on_same_target && self.selected_conv_id == submitted_from {
+                    // A kept draft still answers the same question; dropping the target would
+                    // turn it into a new message or hide the observer composer.
+                    if !failed {
+                        self.selected_reply_to = None;
+                    }
                     self.forced_new_conv_id = None;
                     if let Some(cid) = conversation_id {
                         self.select_conversation(cid);
                     }
                 }
-                self.push_toast(false, message);
+                self.push_toast(failed, message);
                 true
             }
             UiUpdate::SendFailed { backend, error } => {
@@ -1034,7 +1103,8 @@ impl PanelState {
                 // Keep drafts[draft_key] intact so the user never loses a multi-line prompt!
                 self.sending_in_flight = false;
                 self.push_toast(true, error);
-                false
+                // Reconcile a possible archive change or an uncertain submission; never auto-retry.
+                true
             }
             UiUpdate::HealCompleted { backend, report } => {
                 if backend != self.backend_url {
@@ -1257,119 +1327,6 @@ pub fn group_sessions_by_device<'a>(
     groups
 }
 
-// --- ACK Stepper Pure Model ---
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AckStepStatus {
-    Pending,
-    Reached,
-    Current,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AckStepperModel {
-    pub steps: Vec<(&'static str, AckStepStatus)>,
-    pub attempt_count: u32,
-    pub failure_detail: Option<String>,
-    pub is_resendable: bool,
-}
-
-pub fn build_ack_stepper_model(
-    all_acks: &[ChannelAck],
-    message_id: &str,
-    attempt_count: Option<u32>,
-    expects_response: Option<bool>,
-) -> AckStepperModel {
-    let cur_attempt = attempt_count.unwrap_or(1);
-    let msg_acks: Vec<&ChannelAck> = all_acks
-        .iter()
-        .filter(|a| a.message_id == message_id)
-        .collect();
-    let delivered_any_attempt = msg_acks.iter().any(|a| {
-        matches!(
-            a.state,
-            ChannelDeliveryState::DisplayedToClient | ChannelDeliveryState::Answered
-        )
-    });
-    let cur_acks: Vec<&ChannelAck> = msg_acks
-        .into_iter()
-        .filter(|a| a.attempt_count.unwrap_or(1) == cur_attempt)
-        .collect();
-
-    let labels: &[&'static str] = if expects_response == Some(false) {
-        &["排队", "到桥", "已送达"]
-    } else {
-        &["排队", "到桥", "已送达", "已回复"]
-    };
-    let max_idx = labels.len() - 1;
-
-    let mut highest_ok: usize = 0; // A persisted message is always at least Queued (step 0)
-    let mut failed_detail: Option<String> = None;
-    let mut last_was_failed = false;
-
-    for a in &cur_acks {
-        match a.state {
-            ChannelDeliveryState::Queued => {
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::DeliveredToBridge => {
-                highest_ok = highest_ok.max(1);
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::DisplayedToClient => {
-                highest_ok = highest_ok.max(2);
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::Answered => {
-                highest_ok = highest_ok.max(max_idx);
-                last_was_failed = false;
-            }
-            ChannelDeliveryState::Failed => {
-                last_was_failed = true;
-                failed_detail = Some(a.detail.clone().unwrap_or_default());
-            }
-        }
-    }
-
-    let mut steps = Vec::with_capacity(labels.len());
-    if last_was_failed {
-        let fail_idx = (highest_ok + 1).min(max_idx);
-        for (idx, &lbl) in labels.iter().enumerate() {
-            let st = if idx < fail_idx {
-                AckStepStatus::Reached
-            } else if idx == fail_idx {
-                AckStepStatus::Failed
-            } else {
-                AckStepStatus::Pending
-            };
-            steps.push((lbl, st));
-        }
-    } else {
-        for (idx, &lbl) in labels.iter().enumerate() {
-            let st = if idx < highest_ok || highest_ok == max_idx && idx == max_idx {
-                AckStepStatus::Reached
-            } else if idx == highest_ok {
-                AckStepStatus::Current
-            } else {
-                AckStepStatus::Pending
-            };
-            steps.push((lbl, st));
-        }
-    }
-
-    let is_resendable = last_was_failed
-        && !delivered_any_attempt
-        && is_resendable_failure(failed_detail.as_deref());
-
-    AckStepperModel {
-        steps,
-        attempt_count: cur_attempt,
-        failure_detail: if last_was_failed { failed_detail } else { None },
-        is_resendable,
-    }
-}
-
 pub fn filter_sessions<'a>(
     sessions: &'a [DiscoveredSession],
     query: &str,
@@ -1444,7 +1401,7 @@ pub fn parity_tooltip(rest_endpoint: &str, mcp_tool: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oab_protocol::compat::{ChannelMessage, ChannelMessageKind, PRE_NATIVE_FAILURE};
+    use oab_protocol::compat::{ChannelMessage, ChannelMessageKind};
 
     fn sample_session(
         short_id: &str,
@@ -1528,6 +1485,10 @@ mod tests {
         .unwrap();
         UiUpdate::Snapshot {
             backend: backend.into(),
+            request: RefreshRequest {
+                selected_conv_id: Some(conv.into()),
+                ..RefreshRequest::initial("global")
+            },
             status,
             harnesses: vec![],
             sessions: vec![sample_session("1111aaaa", "claude", BridgeState::Online, 1)],
@@ -1572,6 +1533,71 @@ mod tests {
     }
 
     #[test]
+    fn peer_errors_preserve_last_good_data_but_empty_results_replace_it() {
+        let mut st = PanelState::new("hub".into());
+        let update = |result, user_triggered| UiUpdate::PeersLoaded {
+            backend: "hub".into(), result, user_triggered,
+        };
+        let mut remote = sample_session("remote", "omp", BridgeState::Online, 1);
+        remote.peer_id = Some("other".into());
+        let ready = |sessions| PeerRefresh::Ready { mesh: TailscaleMeshStatus::default(), sessions };
+        st.apply_update(update(ready(vec![remote]), false));
+        st.apply_update(update(PeerRefresh::Failed("timeout".into()), false));
+        assert_eq!(st.remote_sessions.len(), 1);
+        assert!(st.peer_notice.as_deref().unwrap().contains("timeout"));
+        assert!(st.toast_queue.is_empty());
+        st.apply_update(update(PeerRefresh::Failed("offline".into()), true));
+        assert!(st.toast_queue.last().unwrap().is_err);
+        st.apply_update(update(ready(vec![]), true));
+        assert!(st.remote_sessions.is_empty() && st.peer_notice.is_none());
+        assert!(!st.toast_queue.last().unwrap().is_err);
+        st.apply_update(update(PeerRefresh::Unsupported, false));
+        assert!(st.mesh_status.is_none() && st.peer_notice.is_some());
+        st.switch_backend("another".into());
+        assert!(st.peer_notice.is_none());
+    }
+
+    #[test]
+    fn revived_thread_does_not_reuse_an_old_archive_flag() {
+        let mut st = PanelState::new("hub".into());
+        st.bound_agent_for_conversations = Some("agent".into());
+        st.select_conversation("c".into());
+        let mut row = make_conv_entry("c", "agent", Some("oab-panel"), 1, true);
+        st.conversations.push(row.clone());
+        st.archived_conv_ids.insert("c".into());
+        row.suppressed = None;
+        st.apply_update(UiUpdate::AgentConversationsLoaded {
+            backend: "hub".into(),
+            agent_id: "agent".into(),
+            list: vec![row],
+        });
+        assert_eq!(st.selected_conversation_is_archived(), Some(false));
+        assert_eq!(st.threads_for_agent("agent")[0].suppressed, Some(false));
+    }
+
+    #[test]
+    fn old_refresh_does_not_replace_the_new_page_binding_or_detail() {
+        let mut st = PanelState::new("hub".into());
+        st.select_conversation("current".into());
+        st.workspace_target = Some(WorkspaceTarget::Conversation { conversation_id: "current".into() });
+        st.apply_update(snapshot_from("hub", "current"));
+        st.conversation_offset = PAGE_SIZE;
+        st.bound_agent_for_conversations = Some("new-agent".into());
+        let row = make_conv_entry("current", "new-agent", Some("oab-panel"), 9, false);
+        st.conversations.push(row.clone());
+        st.agent_conversations.push(row);
+        let mut late = snapshot_from("hub", "old");
+        if let UiUpdate::Snapshot { request, agent_conversations, .. } = &mut late {
+            request.bound_agent_id = Some("old-agent".into());
+            *agent_conversations = Some(Ok(vec![]));
+        }
+        st.apply_update(late);
+        assert_eq!(st.conversations.len(), 1);
+        assert_eq!(st.agent_conversations.len(), 1);
+        assert_eq!(st.selected_conv_detail.as_ref().unwrap().conversation_id, "current");
+    }
+
+    #[test]
     fn snapshot_without_detail_clears_the_open_conversation() {
         let mut st = PanelState::new("http://127.0.0.1:4997".into());
         st.selected_conv_id = Some("c1".into());
@@ -1582,6 +1608,7 @@ mod tests {
         assert!(st.selected_conv_detail.is_some());
         let UiUpdate::Snapshot {
             backend,
+            request,
             status,
             harnesses,
             sessions,
@@ -1593,6 +1620,7 @@ mod tests {
         };
         st.apply_update(UiUpdate::Snapshot {
             backend,
+            request,
             status,
             harnesses,
             sessions,
@@ -1698,7 +1726,7 @@ mod tests {
             .any(|a| matches!(a, UiAction::BindAgentConversations { .. })));
 
         // Draft survives SendFailed!
-        let dkey = st.workspace_target.as_ref().unwrap().draft_key();
+        let dkey = st.draft_key(st.workspace_target.as_ref().unwrap());
         st.drafts
             .insert(dkey.clone(), "multi-line\nimportant prompt".into());
         st.sending_in_flight = true;
@@ -1712,9 +1740,11 @@ mod tests {
             Some("multi-line\nimportant prompt")
         );
 
-        // SendSucceeded clears draft and locks the returned 1:1 conversationId!
+        // SendRecorded clears draft and locks the returned 1:1 conversationId!
         st.sending_in_flight = true;
-        let need_refresh = st.apply_update(UiUpdate::SendSucceeded {
+        let need_refresh = st.apply_update(UiUpdate::SendRecorded {
+            submitted_from: None,
+            failed: false,
             backend: "http://127.0.0.1:4999".into(),
             conversation_id: Some("conv-panel-1to1".into()),
             broadcast_summary: None,
@@ -1762,73 +1792,6 @@ mod tests {
     }
 
     #[test]
-    fn ack_stepper_filters_by_current_attempt_and_respects_expects_response() {
-        let acks = vec![
-            // Attempt 1 failed pre-native
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::DeliveredToBridge,
-                actor_id: "hub".into(),
-                actor_type: "hub".into(),
-                timestamp: 10,
-                detail: None,
-                attempt_count: Some(1),
-            },
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::Failed,
-                actor_id: "hub".into(),
-                actor_type: "hub".into(),
-                timestamp: 11,
-                detail: Some(format!("{PRE_NATIVE_FAILURE} pipe timeout")),
-                attempt_count: Some(1),
-            },
-            // Attempt 2 succeeded (`DisplayedToClient`)
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::DeliveredToBridge,
-                actor_id: "hub".into(),
-                actor_type: "hub".into(),
-                timestamp: 20,
-                detail: None,
-                attempt_count: Some(2),
-            },
-            ChannelAck {
-                conversation_id: "c1".into(),
-                message_id: "m1".into(),
-                state: ChannelDeliveryState::DisplayedToClient,
-                actor_id: "client".into(),
-                actor_type: "client".into(),
-                timestamp: 21,
-                detail: None,
-                attempt_count: Some(2),
-            },
-        ];
-
-        // Viewing Attempt 1 while `attempt_count = Some(1)` -> failed & resendable
-        let m_att1 = build_ack_stepper_model(&acks[..2], "m1", Some(1), Some(true));
-        assert_eq!(m_att1.steps.len(), 4);
-        assert!(m_att1.is_resendable);
-        assert!(m_att1.steps.iter().any(|(_, s)| *s == AckStepStatus::Failed));
-
-        // Viewing Attempt 2 (`attempt_count = Some(2)`) -> NOT stained red by Attempt 1's failure!
-        let m_att2 = build_ack_stepper_model(&acks, "m1", Some(2), Some(true));
-        assert_eq!(m_att2.steps.len(), 4);
-        assert!(!m_att2.is_resendable);
-        assert!(m_att2.failure_detail.is_none());
-        assert!(!m_att2.steps.iter().any(|(_, s)| *s == AckStepStatus::Failed));
-        assert_eq!(m_att2.steps[2], ("已送达", AckStepStatus::Current));
-
-        // Reply message (`expects_response = Some(false)`) -> 3-step terminal bar (`已送达` is Reached)
-        let m_no_resp = build_ack_stepper_model(&acks, "m1", Some(2), Some(false));
-        assert_eq!(m_no_resp.steps.len(), 3);
-        assert_eq!(m_no_resp.steps[2], ("已送达", AckStepStatus::Reached));
-    }
-
-    #[test]
     fn device_tree_groups_local_first_then_peers() {
         let mut s_mac = sample_session("mac1", "claude", BridgeState::Online, 200);
         s_mac.peer_id = Some("zetamacbook-pro".into());
@@ -1872,7 +1835,7 @@ mod tests {
         st.sessions = vec![dropped.clone()];
 
         st.select_session_node(Some("sid-drop".into()), "drop1111".into(), None);
-        let old_dkey = st.workspace_target.as_ref().unwrap().draft_key();
+        let old_dkey = st.draft_key(st.workspace_target.as_ref().unwrap());
         st.drafts.insert(old_dkey, "draft while dropped".into());
 
         // 2. After healing, Snapshot arrives with `agent_id: Some("client-claude-healed99")`, `short_id: "healed99"`
@@ -1886,6 +1849,7 @@ mod tests {
         };
         st.apply_update(UiUpdate::Snapshot {
             backend: "http://127.0.0.1:4999".into(),
+            request: RefreshRequest::initial("global"),
             status,
             harnesses: vec![],
             sessions: vec![
@@ -1907,7 +1871,7 @@ mod tests {
                 peer_id: None,
             })
         );
-        let new_dkey = st.workspace_target.as_ref().unwrap().draft_key();
+        let new_dkey = st.draft_key(st.workspace_target.as_ref().unwrap());
         assert_eq!(
             st.drafts.get(&new_dkey).map(String::as_str),
             Some("draft while dropped"),
@@ -1915,10 +1879,12 @@ mod tests {
         );
 
         // 3. User switches to `other222` while a send to `client-claude-healed99` is in flight:
-        //    `SendSucceeded` for `new_dkey` must NOT overwrite `other222`'s `selected_conv_id`!
+        //    `SendRecorded` for `new_dkey` must NOT overwrite `other222`'s `selected_conv_id`!
         st.select_session_node(Some("client-codex-other222".into()), "other222".into(), None);
         assert!(st.selected_conv_id.is_none());
-        st.apply_update(UiUpdate::SendSucceeded {
+        st.apply_update(UiUpdate::SendRecorded {
+            submitted_from: None,
+            failed: false,
             backend: "http://127.0.0.1:4999".into(),
             conversation_id: Some("conv-healed-1to1".into()),
             broadcast_summary: None,
@@ -1928,7 +1894,7 @@ mod tests {
         assert!(!st.drafts.contains_key(&new_dkey));
         assert!(
             st.selected_conv_id.is_none(),
-            "SendSucceeded from Session A must not hijack Session B's selected_conv_id"
+            "SendRecorded from Session A must not hijack Session B's selected_conv_id"
         );
 
         // 4. Archiving an open conversation remains known as archived even when omitted from active page

@@ -1,10 +1,12 @@
 mod dsh_inbox;
+mod message_status;
+
+pub use message_status::{classify_message_status, MessageReceipts};
 
 use anyhow::{Context, Result};
 use oab_protocol::compat::{
-    is_resendable_failure, is_unknown_failure, ChannelAck, ChannelConversationListEntry,
-    ChannelConversationSnapshot, ChannelDeliveryState, ChannelMessage, ClientSessionMetadata,
-    MessageAckSummary, MessageStatusView,
+    ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState,
+    ChannelMessage, ClientSessionMetadata,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::fmt;
@@ -574,108 +576,6 @@ fn insert_ack(conn: &Connection, ack: &ChannelAck) -> Result<(ChannelAck, bool)>
     Ok((ack.clone(), true))
 }
 
-pub fn classify_message_status(
-    snapshot: &ChannelConversationSnapshot,
-    message: &ChannelMessage,
-    target_live: Option<bool>,
-    target_reason: Option<&str>,
-) -> MessageStatusView {
-    let acks: Vec<&ChannelAck> = snapshot
-        .acknowledgements
-        .iter()
-        .filter(|a| a.message_id == message.message_id)
-        .collect();
-    let attempt = message.attempt_count.unwrap_or(1);
-    let last = acks
-        .iter()
-        .copied()
-        .rfind(|a| a.attempt_count.unwrap_or(1) == attempt);
-    let delivered_earlier = acks.iter().any(|a| {
-        matches!(
-            a.state,
-            ChannelDeliveryState::Answered | ChannelDeliveryState::DisplayedToClient
-        )
-    });
-
-    let state = match last.map(|a| &a.state) {
-        Some(ChannelDeliveryState::Failed) => {
-            if is_unknown_failure(last.and_then(|a| a.detail.as_deref())) {
-                "unknown"
-            } else {
-                "failed"
-            }
-        }
-        Some(ChannelDeliveryState::DisplayedToClient) | Some(ChannelDeliveryState::Answered) => "delivered",
-        _ if delivered_earlier => "delivered",
-        _ => "unknown",
-    };
-
-    let pre_native_failure = state == "failed" && is_resendable_failure(last.and_then(|a| a.detail.as_deref()));
-    let resend_block_reason = if delivered_earlier {
-        Some("Message was already delivered; re-injection is forbidden.".to_string())
-    } else if state == "unknown" {
-        Some("Delivery outcome is UNKNOWN; query again instead of resending.".to_string())
-    } else if state == "failed" && !pre_native_failure {
-        Some("Failure happened after the native session accepted the turn; not resendable.".to_string())
-    } else if message.to_agent_id.is_none() {
-        Some("Broadcast message has no single target.".to_string())
-    } else if target_live == Some(false) {
-        Some(target_reason.unwrap_or("Original target is not live.").to_string())
-    } else {
-        None
-    };
-
-    let resendable = state == "failed"
-        && !delivered_earlier
-        && pre_native_failure
-        && message.to_agent_id.is_some()
-        && target_live != Some(false);
-
-    let target_session_id = message
-        .meta
-        .as_ref()
-        .and_then(|m| m.get("targetSessionId"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let ack_summaries = acks
-        .iter()
-        .rev()
-        .take(5)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|a| MessageAckSummary {
-            state: a.state.clone(),
-            actor_id: a.actor_id.clone(),
-            detail: a.detail.clone(),
-            timestamp: a.timestamp,
-            attempt_count: a.attempt_count,
-        })
-        .collect();
-
-    MessageStatusView {
-        conversation_id: message.conversation_id.clone(),
-        message_id: message.message_id.clone(),
-        state: state.to_string(),
-        last_ack_state: last.map(|a| a.state.clone()),
-        last_ack_detail: last.and_then(|a| a.detail.clone()),
-        last_ack_at: last.map(|a| a.timestamp),
-        from_agent_id: message.from_agent_id.clone(),
-        to_agent_id: message.to_agent_id.clone(),
-        target_session_id,
-        attempt_count: attempt,
-        created_at: message.created_at,
-        expires_at: message.expires_at,
-        content_preview: message.content.chars().take(200).collect(),
-        delivered_earlier,
-        target_live,
-        resendable,
-        resend_block_reason,
-        acks: ack_summaries,
-    }
-}
-
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -844,6 +744,43 @@ mod tests {
     }
 
     #[test]
+    fn scoped_message_receipts_match_the_full_thread_across_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("receipts.sqlite")).unwrap();
+        let mut msg = rc7_message("target");
+        msg.attempt_count = Some(2);
+        store.create_message(msg.clone()).unwrap();
+        store.create_message(rc7_message("unrelated")).unwrap();
+        for (id, attempt, state) in [
+            ("target", 1, ChannelDeliveryState::DisplayedToClient),
+            ("unrelated", 1, ChannelDeliveryState::Answered),
+            ("target", 2, ChannelDeliveryState::DeliveredToBridge),
+            ("target", 2, ChannelDeliveryState::Failed),
+        ] {
+            store.add_ack(ChannelAck {
+                conversation_id: msg.conversation_id.clone(), message_id: id.into(), state,
+                actor_id: "receiver".into(), actor_type: "bridge".into(),
+                timestamp: 1001, // ties must preserve insertion order
+                detail: Some(format!("{PRE_NATIVE_FAILURE} offline")), attempt_count: Some(attempt),
+            }).unwrap();
+        }
+        let cid = &msg.conversation_id;
+        store.suppress_conversation(cid).unwrap();
+        let full = store.get_conversation_ex(cid, true).unwrap().unwrap();
+        let reference = classify_message_status(&full, &msg, Some(true), None);
+        for scope in [None, Some("global")] {
+            let receipts = store.message_receipts(cid, "target", scope).unwrap().unwrap();
+            assert_eq!(receipts.acknowledgements.len(), 3);
+            let status = receipts.status(true, None);
+            assert!(status.delivered_earlier && !status.resendable);
+            assert_eq!(serde_json::to_value(status).unwrap(), serde_json::to_value(&reference).unwrap());
+        }
+        assert!(store.message_receipts(cid, "target", Some("other")).unwrap().is_none());
+        assert!(store.message_receipts("other", "target", None).unwrap().is_none());
+        assert!(store.message_receipts(cid, "missing", None).unwrap().is_none());
+    }
+
+    #[test]
     fn create_message_rejects_message_id_reuse_across_identity_or_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let store = BridgeStore::open(dir.path().join("ownership.sqlite")).unwrap();
@@ -899,6 +836,8 @@ mod tests {
             [],
         )
         .unwrap();
+        let err = store.message_receipts("rc7-c", "rc7-good", None).unwrap_err();
+        assert!(format!("{err:#}").contains("rc7-bad-ack"), "{err:#}");
         let err = store.get_conversation("rc7-c").expect_err("bad ack row was skipped");
         assert!(format!("{err:#}").contains("rc7-bad-ack"), "{err:#}");
     }
