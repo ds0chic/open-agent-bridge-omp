@@ -1,5 +1,6 @@
 use crate::state::{
-    filter_workspace_tree_sessions, group_sessions_by_device, is_live_bridge_state,
+    dormant_state, filter_workspace_tree_sessions, group_sessions_by_device, session_is_sendable,
+    session_wake_target,
     is_panel_1to1_entry, parity_tooltip, session_exact_id, session_friendly_title, ActiveModal,
     PanelState, PrimaryView, SessionQuickFilter, UiAction, WorkspaceRequest, WorkspaceTarget, PAGE_SIZE,
 };
@@ -243,6 +244,8 @@ fn render_left_nav(
         let chips = [
             (SessionQuickFilter::All, "全部".to_string()),
             (SessionQuickFilter::LiveOnly, "在线".to_string()),
+            (SessionQuickFilter::Sleeping, "休眠".to_string()),
+            (SessionQuickFilter::DeepSleep, "深睡".to_string()),
             (
                 SessionQuickFilter::PendingReply,
                 if pending_cnt > 0 {
@@ -295,7 +298,7 @@ fn render_left_nav(
         .sessions
         .iter()
         .filter(|s| {
-            is_live_bridge_state(&s.bridge_state)
+            session_is_sendable(s)
                 && s.agent_id.as_deref().is_some_and(|aid| aid != "oab-panel")
         })
         .count();
@@ -667,7 +670,8 @@ fn add_session_tree_leaf(
             peer_id: s.peer_id.clone(),
         },
     );
-    let (glyph, _st_lbl, col) = theme::bridge_glyph_and_color(&s.bridge_state, dark_mode);
+    let (glyph, st_lbl, col) = theme::session_glyph_and_color(s, dark_mode);
+    let dormant = dormant_state(s).is_some();
     let title = session_friendly_title(s);
     let rem_opt = s
         .remarks
@@ -676,7 +680,7 @@ fn add_session_tree_leaf(
         .filter(|r| !r.is_empty())
         .map(str::to_string);
     let has_pending = eid.as_deref().is_some_and(|id| pending_agents.contains(id));
-    let txt_col = if is_live_bridge_state(&s.bridge_state) {
+    let txt_col = if session_is_sendable(s) {
         p.ink
     } else {
         p.ink_muted
@@ -692,7 +696,9 @@ fn add_session_tree_leaf(
                     .selectable(false)
                     .truncate(),
             );
-            if has_pending {
+            if dormant {
+                ui.colored_label(col, egui::RichText::new(st_lbl).small());
+            } else if has_pending {
                 ui.colored_label(warn_c, egui::RichText::new("待回").small().strong());
             } else if let Some(rem) = &rem_opt {
                 let short_r: String = rem.chars().take(10).collect();
@@ -1017,7 +1023,7 @@ fn render_broadcast_workspace(
         .sessions
         .iter()
         .filter(|s| {
-            is_live_bridge_state(&s.bridge_state)
+            session_is_sendable(s)
                 && s.agent_id.as_deref().is_some_and(|aid| aid != "oab-panel")
         })
         .count();
@@ -1056,7 +1062,7 @@ fn render_broadcast_workspace(
         .show_separator_line(false)
         .show(ui, |ui| {
             let can_send = live_count > 0 && !state.sending_in_flight;
-            let composer_id = egui::Id::unique("workspace_composer");
+            let composer_id = PanelState::composer_id(&draft_key);
             let focused = ui.memory(|m| m.has_focus(composer_id));
             egui::Frame::new()
                 .fill(p.elevated)
@@ -1327,8 +1333,17 @@ fn render_conversation_observer_workspace(
         .show_separator_line(false)
         .show(ui, |ui| {
             if state.selected_reply_to.is_some() || single_1to1_partner.is_some() {
-                let can_send = !state.sending_in_flight;
-                let composer_id = egui::Id::unique("workspace_composer");
+                let reply_target = state.selected_reply_to.as_deref().and_then(|id| {
+                    detail_opt.as_ref()?.panel_reply_target(id)
+                });
+                let send_target = if state.selected_reply_to.is_some() {
+                    reply_target
+                } else {
+                    single_1to1_partner.as_deref()
+                };
+                let dormant = send_target.is_some_and(|id| state.target_is_dormant(id));
+                let can_send = !state.sending_in_flight && !dormant && send_target.is_some();
+                let composer_id = PanelState::composer_id(&draft_key);
                 let focused = ui.memory(|m| m.has_focus(composer_id));
                 egui::Frame::new()
                     .fill(p.elevated)
@@ -1340,8 +1355,14 @@ fn render_conversation_observer_workspace(
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         render_reply_chip(ui, state, p);
-                        let hint = if state.selected_reply_to.is_some() {
-                            "输入对此提问的回复..."
+                        let hint = if dormant {
+                            "目标会话已休眠，请先在该会话页面显式唤醒。"
+                        } else if state.selected_reply_to.is_some() {
+                            if reply_target.is_some() {
+                                "输入对此提问的回复..."
+                            } else {
+                                "此消息已不可回复，请取消指定回复。"
+                            }
                         } else {
                             "输入后续追问..."
                         };
@@ -1392,6 +1413,7 @@ fn render_conversation_observer_workspace(
                                                                 conv_id.to_string(),
                                                             ),
                                                             reply_to: Some(rep_to),
+                                                            from_agent_id: Some("oab-panel".into()),
                                                             identity: Some(state.identity.clone()),
                                                             ..Default::default()
                                                         }),
@@ -1476,8 +1498,13 @@ fn render_session_1to1_workspace(
     let is_remote = peer_id.is_some();
     let is_live = resolved_opt
         .as_ref()
-        .is_some_and(|s| is_live_bridge_state(&s.bridge_state));
+        .is_some_and(|s| session_is_sendable(s));
+    let dormant = resolved_opt.as_ref().and_then(dormant_state).is_some();
+    let wake_target = resolved_opt.as_ref()
+        .and_then(|s| session_wake_target(s, &state.backend_url))
+        .filter(|id| exact_id.as_deref() == Some(*id));
     let healable_local = !is_remote
+        && !dormant
         && exact_id.is_some()
         && resolved_opt.as_ref().is_some_and(|s| s.healable);
 
@@ -1497,7 +1524,7 @@ fn render_session_1to1_workspace(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if let Some(s) = &resolved_opt {
-                    theme::status_pill(ui, &s.bridge_state, state.dark_mode, false);
+                    theme::status_pill(ui, s, state.dark_mode, false);
                     ui.strong(egui::RichText::new(&friendly_title).size(15.0));
                     theme::device_tag(
                         ui,
@@ -1668,7 +1695,38 @@ fn render_session_1to1_workspace(
             // Soft Tinted Diagnostic Banner (zero ugly dark borders!)
             if !is_live {
                 ui.add_space(6.0);
-                if healable_local {
+                if dormant {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(target) = wake_target {
+                            ui.label(egui::RichText::new("会话仍已打开，唤醒后才可派发消息。").color(p.ink_muted));
+                            let waking = state.is_waking(target);
+                            if ui
+                                .add_enabled(!waking, theme::subtle_button(
+                                    theme::ic_job(
+                                        Icon::Zap,
+                                        if waking { "唤醒中" } else { "唤醒会话" },
+                                        12.5,
+                                        p.ink,
+                                    ),
+                                    p,
+                                ))
+                                .on_hover_text("只恢复该会话的 OAB 收信，不启动客户端，也不重发旧消息。")
+                                .clicked()
+                            {
+                                if let Some(action) = state.begin_wake(target) {
+                                    let _ = action_tx.send(action);
+                                }
+                            }
+                        } else {
+                            let reason = if is_remote || !crate::api_client::is_loopback_backend(&state.backend_url) {
+                                "无法在此唤醒。请在会话所在设备的本地 Hub 操作。"
+                            } else {
+                                "暂未确认该会话仍可收信。刷新状态后再试。"
+                            };
+                            ui.label(egui::RichText::new(reason).color(p.ink_muted));
+                        }
+                    });
+                } else if healable_local {
                     let eid = exact_id.clone().unwrap_or_default();
                     let reason = resolved_opt
                         .as_ref()
@@ -1765,8 +1823,15 @@ fn render_session_1to1_workspace(
         short_id,
         peer_id: peer_id.clone(),
     });
+    let reply_status = state.selected_reply_to.as_deref().map(|id| {
+        state.selected_conv_detail.as_ref()?.panel_reply_target(id)
+    });
+    let reply_is_dormant = reply_status.flatten().is_some_and(|id| state.target_is_dormant(id));
+    let reply_is_unavailable = reply_status == Some(None);
     let can_send = exact_id.is_some()
         && !state.sending_in_flight
+        && !reply_is_dormant
+        && !reply_is_unavailable
         && (is_live || (healable_local && state.auto_heal_on_send));
 
     egui::Panel::bottom("workspace_session_composer")
@@ -1777,7 +1842,7 @@ fn render_session_1to1_workspace(
         )
         .show_separator_line(false)
         .show(ui, |ui| {
-            let composer_id = egui::Id::unique("workspace_composer");
+            let composer_id = PanelState::composer_id(&draft_key);
             let focused = ui.memory(|m| m.has_focus(composer_id));
             egui::Frame::new()
                 .fill(p.elevated)
@@ -1794,7 +1859,11 @@ fn render_session_1to1_workspace(
                 .show(ui, |ui| {
                     render_reply_chip(ui, state, p);
 
-                    let hint = if !can_send && healable_local {
+                    let hint = if reply_is_unavailable {
+                        "此消息已不可回复，请取消指定回复。"
+                    } else if dormant || reply_is_dormant {
+                        "请先显式唤醒目标会话，再发送或回复。"
+                    } else if !can_send && healable_local {
                         "请先点击上方「立即恢复桥接」，或勾选下方自动恢复后再发送..."
                     } else if !can_send {
                         "当前会话未接入或已离线，暂不可直接发送消息"
@@ -1810,7 +1879,7 @@ fn render_session_1to1_workspace(
 
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if !is_remote {
+                        if !is_remote && !dormant {
                             theme::checkbox(
                                 ui,
                                 &mut state.auto_heal_on_send,
@@ -1883,6 +1952,7 @@ fn render_session_1to1_workspace(
                                                     message: msg,
                                                     conversation_id: Some(cid),
                                                     reply_to: Some(rep_to),
+                                                    from_agent_id: Some("oab-panel".into()),
                                                     identity: Some(state.identity.clone()),
                                                     ..Default::default()
                                                 }),
@@ -2037,7 +2107,7 @@ fn render_ime_safe_multiline_editor(
     enabled: bool,
     hint: &str,
 ) -> bool {
-    let composer_id = egui::Id::unique("workspace_composer");
+    let composer_id = PanelState::composer_id(draft_key);
     let mut enter_send = false;
     if enabled
         && state.active_modal == ActiveModal::None

@@ -32,7 +32,7 @@ pub use oab_sys::pipe_io::PipeOutcomeKind;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeliveryEndpoint {
     ClaudePipe {
@@ -421,6 +421,7 @@ impl ConnectorRegistry {
             let ws_connected = entry.ws_connected.unwrap_or(false);
             let is_surrogate = reg.url == "surrogate://hub";
             results.push(DiscoveredSession {
+                lifecycle: None,
                 short_id: short_id_of(&reg.agent_id),
                 agent_id: Some(reg.agent_id.clone()),
                 harness,

@@ -47,6 +47,7 @@ mod tests {
         for required in [
             "hub_status",
             "find_sessions",
+            "wake_session",
             "send",
             "reply",
             "heal_session",

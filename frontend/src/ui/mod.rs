@@ -204,6 +204,16 @@ pub fn render_app(
                                 .small()
                                 .color(p.ink_muted),
                             );
+                            if st.counts.sleeping != 0 || st.counts.deep_sleep != 0 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "本机休眠 {}  ·  深睡 {}",
+                                        st.counts.sleeping, st.counts.deep_sleep
+                                    ))
+                                    .small()
+                                    .color(p.ink_muted),
+                                );
+                            }
                             ui.label(
                                 egui::RichText::new(format!(
                                     "未桥接 {}  ·  待回 {}  ·  已归档 {}  ·  WS {}",

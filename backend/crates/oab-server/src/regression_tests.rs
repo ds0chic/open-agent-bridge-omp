@@ -2,6 +2,8 @@
 //! Every test runs against an isolated in-process server with a temporary SQLite store and
 //! never calls discovery, heal or gc on the host machine.
 
+mod lifecycle;
+
 use crate::router;
 use crate::state::AppState;
 use futures_util::{SinkExt, StreamExt};
@@ -25,7 +27,7 @@ async fn server() -> (String, Arc<AppState>, tempfile::TempDir) {
     let base = format!("http://{}", l.local_addr().unwrap());
     state.set_backend_base_url(base.clone()).await;
     let app = router(Arc::clone(&state));
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     (base, state, dir)
 }
 
@@ -238,6 +240,7 @@ mod rc3 {
             .mount_surrogate(
                 aid,
                 SurrogateTarget {
+                    mount_id: uuid::Uuid::new_v4(),
                     harness: "claude".into(),
                     endpoint: DeliveryEndpoint::ClaudePipe { owner: oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap(), pipe: pipe.into(), token: None },
                     pid: std::process::id(),
@@ -1529,6 +1532,10 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
     let owner = oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap();
     let aid = "surrogate-omp-r4";
     let sid = "omp-sess-r4";
+    // The isolated Hub uses an injected read-only host snapshot. The actual
+    // user-turn path below still exercises the disposable Windows named pipe.
+    state.test_inbox.lock().unwrap().insert(pipe.clone(),
+        serde_json::from_value(json!({"sessionId":sid})).unwrap());
     let endpoint = oab_connectors::DeliveryEndpoint::HostInboxPipe {
         owner,
         pipe: pipe.clone(),
@@ -1538,6 +1545,7 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
         .mount_surrogate(
             aid,
             crate::state::SurrogateTarget {
+                mount_id: uuid::Uuid::new_v4(),
                 harness: "omp".into(),
                 endpoint,
                 pid,

@@ -588,61 +588,97 @@ impl BridgeRuntime {
         });
     }
 
-    async fn resolve_caller_identity(&self, tool_name: &str, args: &Value) -> (Option<String>, Option<String>) {
-        // Explicit sender disambiguation for shared multi-session hosts (Antigravity / OpenCode):
-        // accepts either an exact owned `agentId` or an owned native `sessionId` (`cascadeId`),
-        // verified strictly against sessions owned by THIS BridgeRuntime.
-        let explicit = args
-            .get("fromAgentId")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                if tool_name == "session_info" || tool_name == "channel_inbox" {
-                    args.get("agentId").and_then(|v| v.as_str())
-                } else {
-                    None
-                }
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
+    async fn resolve_caller_identity(
+        &self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<(Option<String>, Option<String>), &'static str> {
+        let explicit = args.get("fromAgentId").or_else(|| {
+            if matches!(tool_name, "session_info" | "channel_inbox") {
+                args.get("agentId")
+            } else {
+                None
+            }
+        });
         let fallback_proj = self.resolved_project_path.read().await.clone();
         let name_for = |bound: Option<&BoundSession>| -> Option<String> {
-            bound
-                .and_then(|b| b.name.clone())
-                .or_else(|| {
-                    let p = bound
-                        .and_then(|b| b.project_path.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&fallback_proj);
-                    Some(
-                        Path::new(p)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("oab")
-                            .to_string(),
-                    )
-                })
+            bound.and_then(|b| b.name.clone()).or_else(|| {
+                let p = bound
+                    .and_then(|b| b.project_path.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fallback_proj);
+                Some(Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or("oab").to_string())
+            })
         };
 
-        if let Some(hint) = explicit {
-            let map = self.sessions.read().await;
-            if let Some(bound) = map.get(hint) {
-                return (Some(hint.to_string()), name_for(Some(bound)));
+        let sessions = self.sessions.read().await;
+        if let Some(value) = explicit {
+            let hint = value.as_str().filter(|s| !s.is_empty() && s.trim() == *s)
+                .ok_or("fromAgentId must be one exact non-empty agentId or native sessionId.")?;
+            if let Some(bound) = sessions.get(hint) {
+                return Ok((Some(hint.to_string()), name_for(Some(bound))));
             }
-            if let Some((aid, bound)) = map.iter().find(|(_, b)| b.session_id == hint) {
-                return (Some(aid.clone()), name_for(Some(bound)));
+            let mut by_native_id = sessions.iter().filter(|(_, bound)| bound.session_id == hint);
+            let Some((aid, bound)) = by_native_id.next() else {
+                return Err("The named MCP caller is not currently bound to this bridge. No action was taken.");
+            };
+            if by_native_id.next().is_some() {
+                return Err("The native caller ID is ambiguous. Pass the exact agentId as fromAgentId.");
             }
+            return Ok((Some(aid.clone()), name_for(Some(bound))));
         }
 
+        if self.multi_session.load(Ordering::SeqCst) || sessions.len() > 1 {
+            // The connector's primary is only polling order, not the tab making this call.
+            if sessions.len() == 1 {
+                let (aid, bound) = sessions.iter().next().expect("one binding");
+                return Ok((Some(aid.clone()), name_for(Some(bound))));
+            }
+            let requires_caller = matches!(tool_name,
+                "send" | "ask" | "reply" | "message_client_session" | "wake_session" | "session_info"
+            ) || (tool_name == "manage_session" && args.get("target").and_then(Value::as_str).is_none());
+            return if !requires_caller {
+                Ok((None, None))
+            } else if sessions.is_empty() {
+                Err("This shared MCP host has no bound caller. Open its session before calling this tool.")
+            } else {
+                Err("More than one session is open on this MCP host. Pass the exact fromAgentId of the calling session.")
+            };
+        }
+
+        // Use a single binding snapshot when available; legacy standalone clients
+        // without a native session retain their older anonymous/PID identity.
+        if let Some((aid, bound)) = sessions.iter().next() {
+            return Ok((Some(aid.clone()), name_for(Some(bound))));
+        }
+        drop(sessions);
         let caller_id = self.client_agent_id.read().await.clone();
         let bound = self.native_session.read().await.clone();
-        (caller_id, name_for(bound.as_ref()))
+        Ok((caller_id, name_for(bound.as_ref())))
     }
 
     async fn delegate_to_backend_mcp(&self, name: &str, args: Value) -> Value {
-        let url = format!("{}/mcp", self.opts.backend_url.trim_end_matches('/'));
-        let (caller_id, caller_name) = self.resolve_caller_identity(name, &args).await;
+        let caller = match self.resolve_caller_identity(name, &args).await {
+            Ok(caller) => caller,
+            Err(reason) => return mcp_caller_error(reason),
+        };
+        self.forward_to_backend_mcp(name, args, caller).await
+    }
 
+    async fn forward_to_backend_mcp(
+        &self,
+        name: &str,
+        mut args: Value,
+        (caller_id, caller_name): (Option<String>, Option<String>),
+    ) -> Value {
+        let url = format!("{}/mcp", self.opts.backend_url.trim_end_matches('/'));
+        if name == "wake_session" && caller_id.is_none() {
+            return mcp_caller_error("Wake from MCP stdio requires a bound caller.");
+        }
+        // Send the validated stable ID in the header, not an alternate payload identity.
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("fromAgentId");
+        }
         let mut req = self.http.post(url).json(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -653,9 +689,13 @@ impl BridgeRuntime {
             }
         }));
         if let Some(cid) = caller_id {
-            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&cid) {
-                req = req.header(oab_protocol::mcp::HEADER_AGENT_ID, hv);
-            }
+            let header = reqwest::header::HeaderValue::from_str(&cid)
+                .ok()
+                .filter(|value| value.to_str().is_ok() && !cid.is_empty());
+            let Some(header) = header else {
+                return mcp_caller_error("The bound MCP caller cannot be represented in a request header.");
+            };
+            req = req.header(oab_protocol::mcp::HEADER_AGENT_ID, header);
         }
         if let Some(cname) = caller_name {
             let encoded = oab_protocol::mcp::encode_header_utf8(&cname);
@@ -671,7 +711,7 @@ impl BridgeRuntime {
                 let status = res.status();
                 let val: Value = res.json().await.unwrap_or_default();
                 if status.is_success() {
-                    val.get("result").cloned().unwrap_or(val)
+                    decode_backend_tool_result(val)
                 } else {
                     json!({
                         "content": [{ "type": "text", "text": format!("Backend /mcp HTTP {status}: {val}") }],
@@ -756,6 +796,10 @@ where
                 }
                 if !initialized {
                     initialized = true;
+                    // Publish client capabilities before any follow-up tool call, rather
+                    // than depending on background registration having started.
+                    *runtime.client_name.write().await = cname.clone();
+                    *runtime.client_version.write().await = cver.clone();
                     let rt = Arc::clone(&runtime);
                     tokio::spawn(async move { rt.activate_and_spawn_loops(cname, cver).await; });
                 }
@@ -785,7 +829,7 @@ where
                         json!({
                             "jsonrpc": "2.0",
                             "id": id_val,
-                            "result": { "tools": mcp_tool_definitions() }
+                            "result": { "tools": stdio_mcp_tool_definitions() }
                         })
                         .to_string(),
                     ).await;
@@ -799,6 +843,10 @@ where
                     let _permit = permit;
                     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    // Do not convert a stdio wake notification into an HTTP request with a reply id.
+                    if tool_name == "wake_session" && id.as_ref().is_none_or(Value::is_null) {
+                        return;
+                    }
                     if let Err(e) = rt.rebind_if_changed().await {
                         eprintln!("[oab-mcp] rebind: {e:#}");
                     }
@@ -809,12 +857,17 @@ where
                     }
                     if tool_name == "session_info" || tool_name == "manage_session" {
                         // Ensure local stdio client updates its own registration immediately if metadata changed
-                        let res = rt.delegate_to_backend_mcp(tool_name, args.clone()).await;
+                        let (res, target_aid) = match rt.resolve_caller_identity(tool_name, &args).await {
+                            Ok(caller) => {
+                                let target = caller.0.clone();
+                                (rt.forward_to_backend_mcp(tool_name, args.clone(), caller).await, target)
+                            }
+                            Err(reason) => (mcp_caller_error(reason), None),
+                        };
                         if tool_name == "session_info"
                             && res.get("isError").is_none()
                             && (args.get("name").is_some() || args.get("remarks").is_some())
                         {
-                            let (target_aid, _) = rt.resolve_caller_identity(tool_name, &args).await;
                             let primary_aid = rt.client_agent_id.read().await.clone();
                             if let Some(ref tid) = target_aid {
                                 if let Some(bound) = rt.sessions.write().await.get_mut(tid) {
@@ -892,22 +945,55 @@ where
 }
 
 fn decode_file_uri(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let mut decoded = rest.replace("%20", " ").replace("%3A", ":").replace("%3a", ":");
-    #[cfg(windows)]
-    {
-        if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
-            decoded = decoded[1..].to_string();
-        }
-        decoded = decoded.replace('/', "\\");
+    let url = reqwest::Url::parse(uri).ok()?;
+    if url.scheme() != "file" || url.query().is_some() || url.fragment().is_some() {
+        return None;
     }
-    Some(decoded)
+    url.to_file_path().ok()?.into_os_string().into_string().ok()
 }
 
+fn decode_backend_tool_result(envelope: Value) -> Value {
+    if envelope.get("error").is_some_and(|error| !error.is_null()) {
+        return mcp_caller_error("Backend /mcp returned a JSON-RPC error.");
+    }
+    match envelope.get("result") {
+        Some(result @ Value::Object(_)) => result.clone(),
+        _ => mcp_caller_error("Backend /mcp returned no valid tool result."),
+    }
+}
+
+
+fn mcp_caller_error(reason: &str) -> Value {
+    json!({ "isError": true, "content": [{ "type": "text", "text": reason }] })
+}
+
+fn stdio_mcp_tool_definitions() -> Vec<Value> {
+    let mut definitions = mcp_tool_definitions();
+    for tool in &mut definitions {
+        if matches!(tool["name"].as_str(), Some(
+            "send" | "ask" | "reply" | "message_client_session" | "wake_session" | "session_info" | "manage_session"
+        )) {
+            tool["inputSchema"]["properties"]["fromAgentId"] = json!({
+                "type": "string",
+                "description": "Exact agentId or native sessionId of the calling session, not the destination. Required when the stdio host has multiple bound sessions and the tool acts as the caller."
+            });
+        }
+    }
+    definitions
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_tool_envelope_must_carry_a_result() {
+        assert_eq!(decode_backend_tool_result(json!({"error":{"code":-32603}}))["isError"], true);
+        assert_eq!(decode_backend_tool_result(Value::Null)["isError"], true);
+        assert_eq!(decode_backend_tool_result(json!({"result":null}))["isError"], true);
+        let result = json!({"content": [], "isError": false});
+        assert_eq!(decode_backend_tool_result(json!({"result":result.clone()})), result);
+    }
 
     #[test]
     fn decode_file_uri_handles_windows_drive() {
@@ -934,13 +1020,31 @@ mod tests {
                 let mut buf = vec![0u8; 16384];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut response = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
                 if req.starts_with("POST /channel/ack") {
                     let body = req.split("\r\n\r\n").nth(1).unwrap();
                     sink.lock().unwrap().push(serde_json::from_str::<Value>(body).unwrap());
+                } else if req.starts_with("POST /mcp ") {
+                    let (headers, body) = req.split_once("\r\n\r\n").unwrap();
+                    let call: Value = serde_json::from_str(body).unwrap();
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": call["id"].clone(),
+                        "result": {"content": [], "isError": false},
+                    }).to_string();
+                    response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len(),
+                    );
+                    sink.lock().unwrap().push(json!({
+                        "mcp": call,
+                        "callerHeader": headers.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case(oab_protocol::mcp::HEADER_AGENT_ID).then(|| value.trim())
+                        }),
+                    }));
                 }
-                sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                    .await
-                    .unwrap();
+                sock.write_all(response.as_bytes()).await.unwrap();
             }
         });
         (base, seen)
@@ -995,18 +1099,29 @@ mod tests {
             host_pid: Some(std::process::id()),
             auto_start_backend: false,
         };
-        run_mcp_streams(opts, reqs.as_bytes(), writer).await.unwrap();
+        // Real MCP clients drain stdout concurrently. tools/list can exceed the
+        // duplex buffer; awaiting the writer before reading would deadlock.
         let mut text = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut text)
-            .await
-            .unwrap();
+        let (sent, read) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run_mcp_streams(opts, reqs.as_bytes(), writer),
+                tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut text),
+            )
+        })
+        .await
+        .expect("stdio initialize and tools/list timed out");
+        sent.unwrap();
+        read.unwrap();
         let lines: Vec<Value> = text
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "open-agent-bridge");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
+        let tools = lines[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools, &stdio_mcp_tool_definitions());
+        let wake = tools.iter().find(|tool| tool["name"] == "wake_session").unwrap();
+        assert_eq!(wake["inputSchema"]["properties"]["fromAgentId"]["type"], "string");
     }
 
     #[tokio::test]
@@ -1054,7 +1169,9 @@ mod tests {
         let reqs = concat!(
             "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"2.0\"}}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_info\",\"arguments\":{}}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"manage_session\",\"arguments\":{\"action\":\"inspect\"}}}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"manage_session\",\"arguments\":{\"action\":\"inspect\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"wake_session\",\"arguments\":{\"target\":\"client-notification-target\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/call\",\"params\":{\"name\":\"wake_session\",\"arguments\":{\"target\":\"client-null-id-target\"}}}\n"
         );
         let (writer, mut reader) = tokio::io::duplex(8192);
         let opts = McpOptions {
@@ -1192,25 +1309,42 @@ mod tests {
         *rt.client_agent_id.write().await = Some(aid_b.into());
         *rt.native_session.write().await = Some(make_bound("cas-b", "Conv B"));
 
-        // 1. Resolve explicit `fromAgentId` by raw cascadeId (`cas-a`) and exact owned `agentId`
-        let (resolved_by_cid, name_by_cid) = rt
-            .resolve_caller_identity("send", &json!({ "fromAgentId": "cas-a", "message": "hi" }))
-            .await;
-        assert_eq!(resolved_by_cid.as_deref(), Some(aid_a));
-        assert_eq!(name_by_cid.as_deref(), Some("Conv A"));
+        let (resolved, name) = rt
+            .resolve_caller_identity("send", &json!({ "fromAgentId": "cas-a" })).await.unwrap();
+        assert_eq!(resolved.as_deref(), Some(aid_a));
+        assert_eq!(name.as_deref(), Some("Conv A"));
+        assert_eq!(
+            rt.resolve_caller_identity("reply", &json!({ "fromAgentId": aid_a })).await.unwrap().0.as_deref(),
+            Some(aid_a)
+        );
 
-        let (resolved_by_aid, _) = rt
-            .resolve_caller_identity("reply", &json!({ "fromAgentId": aid_a, "message": "hi" }))
-            .await;
-        assert_eq!(resolved_by_aid.as_deref(), Some(aid_a));
+        rt.multi_session.store(true, Ordering::SeqCst);
+        for tool in ["send", "ask", "reply", "wake_session"] {
+            let ambiguous = rt.delegate_to_backend_mcp(tool, json!({
+                "target": aid_b, "message": "no caller"
+            })).await;
+            assert_eq!(ambiguous["isError"], true, "{tool}: {ambiguous}");
+        }
+        assert_eq!(rt.resolve_caller_identity("find_sessions", &json!({})).await.unwrap(), (None, None));
+        let aid_alias = "client-antigravity-a-other-scope";
+        rt.sessions.write().await.insert(aid_alias.into(), make_bound("cas-a", "Alias"));
+        assert!(rt.resolve_caller_identity("wake_session", &json!({"fromAgentId": "cas-a"})).await.is_err());
+        assert_eq!(
+            rt.resolve_caller_identity("wake_session", &json!({"fromAgentId": aid_a})).await.unwrap().0.as_deref(),
+            Some(aid_a)
+        );
+        rt.sessions.write().await.remove(aid_alias);
+        let response = rt.delegate_to_backend_mcp("wake_session", json!({
+            "fromAgentId": "cas-a", "target": aid_b
+        })).await;
+        assert_ne!(response["isError"], true);
+        {
+            let requests = seen.lock().unwrap();
+            let wake = requests.iter().find(|v| v["mcp"]["params"]["name"] == "wake_session").unwrap();
+            assert_eq!(wake["callerHeader"], aid_a);
+            assert_eq!(wake["mcp"]["params"]["arguments"], json!({"target": aid_b}));
+        }
 
-        // 2. Unowned `fromAgentId` falls back to primary owned session (cannot spoof other agents)
-        let (resolved_spoof, _) = rt
-            .resolve_caller_identity("send", &json!({ "fromAgentId": "cas-foreign", "message": "hi" }))
-            .await;
-        assert_eq!(resolved_spoof.as_deref(), Some(aid_b));
-
-        // 3. Deliver incoming to non-primary `aid_a` -> accepted by `aid_a` (never rejected as rebound)
         rt.deliver_incoming(message_to(aid_a), false).await.unwrap();
         let acks = seen.lock().unwrap().clone();
         assert!(
@@ -1218,6 +1352,24 @@ mod tests {
                 .any(|a| a["actorId"] == aid_a && a["state"] == "delivered_to_bridge"),
             "{acks:?}"
         );
+
+        // With A gone, legacy no-hint calls use lone B, but stale explicit A never does.
+        rt.sessions.write().await.remove(aid_a);
+        assert_eq!(rt.resolve_caller_identity("send", &json!({})).await.unwrap().0.as_deref(), Some(aid_b));
+        for tool in ["send", "ask", "reply", "wake_session"] {
+            for stale in [json!(aid_a), json!("cas-a"), json!(""), json!(null)] {
+                let response = rt.delegate_to_backend_mcp(tool, json!({
+                    "fromAgentId": stale, "target": aid_b, "message": "must not be sent"
+                })).await;
+                assert_eq!(response["isError"], true, "{tool}: {response}");
+            }
+        }
+        rt.sessions.write().await.clear();
+        let no_caller = rt.delegate_to_backend_mcp("wake_session", json!({"target": aid_b})).await;
+        assert_eq!(no_caller["isError"], true);
+        // Only the explicit valid wake reached the fake Hub; rejected calls cannot refresh activity.
+        assert_eq!(seen.lock().unwrap().iter().filter(|v| v.get("mcp").is_some()).count(), 1);
+
     }
 
     #[tokio::test]

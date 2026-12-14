@@ -7,7 +7,7 @@ All `oab-panel` UI buttons call `backend` HTTP `/api/v1/*` routes and map **1:1*
 | Plane | Protocol | Endpoint | Purpose |
 | :--- | :--- | :--- | :--- |
 | Backend REST API | HTTP JSON | `http://127.0.0.1:4999/api/v1/*` | Decoupled panel, CLI, automation |
-| Streamable HTTP MCP | JSON-RPC 2.0 | `http://127.0.0.1:4999/mcp` | Pure backend-only MCP access (all 15 tools) |
+| Streamable HTTP MCP | JSON-RPC 2.0 | `http://127.0.0.1:4999/mcp` | Pure backend-only MCP access (see `tools/list`) |
 | Realtime Event Stream | WebSocket | `ws://127.0.0.1:4999/api/v1/ws` & `/ws` | Panel updates, OAB `identify`, DSH `hello/catalog/deliver` |
 | Tailscale Peer Mesh | HTTP JSON | `http://<tailscale-ip>:4999/api/v1/peer/*` | Zero-trust peer discovery, cross-device delivery, reply & status |
 | V1 / Herdr Compat | HTTP JSON | `/health`, `/agents*`, `/channel/*`, `/client-session-metadata` | Legacy Herdr & V1 client compatibility |
@@ -18,7 +18,8 @@ All `oab-panel` UI buttons call `backend` HTTP `/api/v1/*` routes and map **1:1*
 | :--- | :--- | :--- |
 | 状态计数器 (`在线/替身/可恢复/待Attach/归档/HTTP MCP`) | `GET /api/v1/status` | `hub_status(identity?)` |
 | Tailscale 跨机设备列表与探测 | `GET /api/v1/peers?refresh=` | `list_peers(refresh?)` |
-| `🔄 刷新` / 会话矩阵过滤（含跨机） | `GET /api/v1/sessions?includePeers=` | `find_sessions(query?, harness?, includeDropped?, includePeers?, peer?)` |
+| `🔄 刷新` / 会话矩阵过滤（含跨机） | `GET /api/v1/sessions?state=&includePeers=` | `find_sessions(query?, harness?, state?, view?, includeDropped?, includePeers?, peer?)` |
+| 本机唤醒一条已打开的休眠路由 | `POST /api/v1/sessions/wake` | `wake_session(target, identity?)` (exact agentId, no process launch) |
 | V1 Agent 注册列表 | `GET /agents` | `list_agents(skill?, project?, healthyOnly?, includeClients?)` |
 | `✉ 发送` | `POST /api/v1/send` | `send(target \| sessionId, message, autoHeal?, expectsResponse?)`：只接受完整 agentId 或完整原生 session id；`autoHeal` 默认 false，离线目标明确失败 |
 | `📢 广播给全部在线会话` | `POST /api/v1/send { broadcast: true }` | `send(broadcast=true, message)` |
@@ -37,6 +38,14 @@ All `oab-panel` UI buttons call `backend` HTTP `/api/v1/*` routes and map **1:1*
 | Harness 接入矩阵诊断 | `GET /api/v1/harnesses` | `manage_connectors(action="list" \| "doctor")` |
 | `⚡ 一键安装接入配置` | `POST /api/v1/harnesses/{id}/setup` | `manage_connectors(action="setup", harness, projectPath?, desktop?)` |
 | 架构与精确寻址说明 | — | `agent_bridge_guide(topic?)` |
+
+## Logical routing
+
+For an already-open session, `lifecycle.state` is `active`, `sleeping` or `deep_sleep`.
+A connection can remain healthy and idle while its inbound route is suspended.
+Use `state` to request a single tier and `view="pick"` on MCP for compact results.
+See [lifecycle and smoke tests](session-lifecycle.md). [Fresh CLI launch](launch-cli.md)
+is terminal-only, never an agent tool.
 
 ## Local refresh
 

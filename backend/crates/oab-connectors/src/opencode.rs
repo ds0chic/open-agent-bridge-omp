@@ -184,7 +184,7 @@ impl HarnessConnector for OpenCodeConnector {
             connector_mode: ConnectorMode::HostPluginPipe,
             plain_mcp_supported: false,
             plain_mcp_limitation: "OpenCode 不通过普通 MCP 接收新任务；必须由进程内插件订阅 session 事件并通过 ctx.session.prompt（v2）/ promptAsync（v1）把消息喂入目标会话。".into(),
-            wake_mechanism: "宿主插件按目录哈希监听 Named Pipe，自动注册本地 MCP，支持 OpenCode 2.x 多目录隔离、启动会话预发现与同目录多会话共存。".into(),
+            wake_mechanism: "宿主插件按目录哈希监听 Named Pipe，自动注册本地 MCP，支持 OpenCode 2.x 多目录隔离、按真实交互登记会话与同目录多会话共存。".into(),
             setup_command: "oab setup opencode".into(),
             installed,
             status_detail: if installed {
@@ -313,6 +313,7 @@ impl HarnessConnector for OpenCodeConnector {
                     if let Some(live_entry) = live {
                         let reg = &live_entry.registration;
                         out.push(DiscoveredSession {
+                            lifecycle: None,
                             short_id: short_id_of(&reg.agent_id),
                             agent_id: Some(reg.agent_id.clone()),
                             harness: "opencode".into(),
@@ -356,6 +357,7 @@ impl HarnessConnector for OpenCodeConnector {
                         });
                     } else {
                         out.push(DiscoveredSession {
+                            lifecycle: None,
                             short_id: short_id_of(&sid),
                             agent_id: None,
                             harness: "opencode".into(),

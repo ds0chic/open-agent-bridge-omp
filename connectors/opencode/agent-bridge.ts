@@ -1,7 +1,7 @@
 /**
  * open-agent-bridge V2 thin plugin for OpenCode (2.x native `setup(ctx)` and 1.x `server(input)` fallback).
  * Supports `user`, `ping`, and `rebind` frames on the per-directory host inbox socket,
- * directory-scoped event isolation, startup session discovery, and multi-session coexistence.
+ * directory-scoped live activity tracking, and multi-session coexistence.
  */
 
 import { createHash } from "node:crypto";
@@ -20,8 +20,16 @@ const MCP_ENTRY = {
 
 const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
 const MAX_TRACKED_SESSIONS = 24;
-const STARTUP_SEED_MAX = 4;
-const STARTUP_RECENT_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+interface SessionMetadata {
+  id?: string;
+  title?: string;
+  directory?: string;
+  location?: { directory?: string };
+  parentID?: string | null;
+  archived?: boolean;
+  time?: { archived?: number | null };
+}
 
 interface TrackedSession {
   id: string;
@@ -41,10 +49,12 @@ function resolveDirectory(ctx: any): string {
   return typeof raw === "string" && raw.trim().length > 0 ? raw : process.cwd();
 }
 
-function createSessionTracker(directory: string) {
+function createSessionTracker(directory: string, readSession: (id: string) => Promise<SessionMetadata | undefined>) {
   const dirKey = normDir(directory);
   const sessions = new Map<string, TrackedSession>();
+  const pending = new Map<string, symbol>();
   let activeId: string | undefined;
+  let disposed = false;
 
   const prune = () => {
     if (sessions.size <= MAX_TRACKED_SESSIONS) return;
@@ -54,18 +64,18 @@ function createSessionTracker(directory: string) {
     }
   };
 
-  const touch = (id: string | undefined, title?: string, makeActive = true, updatedAt?: number) => {
+  const touch = (id: string | undefined, title?: string) => {
     if (!id || typeof id !== "string") return;
     const prev = sessions.get(id);
     const cleanTitle = typeof title === "string" && title.trim() ? title.trim() : prev?.title;
-    const ts = typeof updatedAt === "number" && Number.isFinite(updatedAt) ? updatedAt : Date.now();
-    sessions.set(id, { id, title: cleanTitle, updatedAt: Math.max(ts, prev?.updatedAt ?? 0) });
-    if (makeActive || !activeId) activeId = id;
+    sessions.set(id, { id, title: cleanTitle, updatedAt: Date.now() });
+    activeId = id;
     prune();
   };
 
   const remove = (id: string | undefined) => {
     if (!id) return;
+    pending.delete(id);
     sessions.delete(id);
     if (activeId === id) {
       const next = [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt)[0];
@@ -89,71 +99,69 @@ function createSessionTracker(directory: string) {
 
   const has = (id: string): boolean => sessions.has(id);
 
-  // biome-ignore lint/suspicious/noExplicitAny: OpenCode event shapes differ between versions
-  const ingestEvent = (event: any) => {
-    if (!event || typeof event !== "object") return;
-    const evDir = event?.location?.directory ?? event?.properties?.directory ?? event?.data?.directory;
+  const dispose = () => {
+    disposed = true;
+    pending.clear();
+    sessions.clear();
+    activeId = undefined;
+  };
+
+  const observeLiveActivity = async (id: unknown) => {
+    if (disposed || typeof id !== "string" || !id || pending.has(id)) return;
+    // The host hook/status event proves activity. Metadata is used ONLY to
+    // confirm scope, archive state and top-level lineage, never as presence.
+    const marker = Symbol();
+    pending.set(id, marker);
+    try {
+      const info = await readSession(id);
+      if (pending.get(id) !== marker) return; // closed while the read was in flight
+      const sessionDirectory = info?.location?.directory ?? info?.directory;
+      if (info?.id === id && !info.parentID && !info.time?.archived && !info.archived
+          && typeof sessionDirectory === "string" && normDir(sessionDirectory) === dirKey) {
+        touch(id, info.title);
+      }
+    } catch {
+      // Fail closed if the workspace or lineage can't be proven.
+    } finally {
+      if (pending.get(id) === marker) pending.delete(id);
+    }
+  };
+
+  // The v1 Bus wraps event fields in properties; the v2 SDK uses data.
+  // biome-ignore lint/suspicious/noExplicitAny: version-specific native event shapes
+  const ingestEvent = async (event: any) => {
+    if (disposed || !event || typeof event !== "object") return;
+    const p = event.properties ?? event.data ?? event;
+    const info = p.info ?? p.session;
+    const evDir = event.location?.directory ?? p.location?.directory ?? p.directory
+      ?? info?.location?.directory ?? info?.directory;
     if (typeof evDir === "string" && evDir && normDir(evDir) !== dirKey) return;
 
-    const evType = String(event?.type ?? "");
-    const p = event?.properties ?? event?.data ?? event;
-    const info = p?.info ?? p?.session;
-    // Skip subagent child sessions so background subagents never hijack top-level sessions
-    if (info?.parentID || p?.parentID) return;
-
-    const sid: string | undefined =
-      p?.sessionID ??
-      p?.part?.sessionID ??
-      p?.message?.sessionID ??
-      (evType.startsWith("session.") ? info?.id ?? p?.id : undefined);
-
+    const sid = p.sessionID ?? info?.id;
     if (typeof sid !== "string" || !sid) return;
-
-    if (evType === "session.deleted" || evType === "session.removed" || info?.time?.archived || p?.archived === true) {
+    if (["session.closed", "session.deleted", "session.removed", "session.archived"].includes(event.type)
+        || info?.time?.archived || info?.archived || p.archived === true) {
       remove(sid);
       return;
     }
-
-    const title = info?.title ?? p?.title;
-    touch(sid, title, true);
-  };
-
-  // biome-ignore lint/suspicious/noExplicitAny: OpenCode v2 session.list returns { data: Session[] } or Session[]
-  const seedFromList = (listed: any) => {
-    const items = Array.isArray(listed) ? listed : Array.isArray(listed?.data) ? listed.data : [];
-    const now = Date.now();
-    const normTs = (s: any): number => {
-      const raw = Number(s?.time?.updated ?? s?.time?.created ?? 0);
-      if (!Number.isFinite(raw) || raw <= 0) return 0;
-      return raw < 1e12 ? raw * 1000 : raw;
-    };
-    const sorted = [...items]
-      .filter((s) => s && typeof s.id === "string" && !s.parentID && !s.time?.archived && !s.archived)
-      .filter((s) => {
-        const sDir = s?.location?.directory ?? s?.directory;
-        return !sDir || normDir(sDir) === dirKey;
-      })
-      .map((s) => ({ s, ts: normTs(s) }))
-      .sort((a, b) => b.ts - a.ts);
-
-    const selected = sorted.filter(
-      (entry, idx) => idx === 0 || (idx < STARTUP_SEED_MAX && entry.ts > 0 && now - entry.ts <= STARTUP_RECENT_WINDOW_MS),
-    );
-
-    for (let i = selected.length - 1; i >= 0; i--) {
-      const { s, ts } = selected[i];
-      touch(s.id, s.title, i === 0, ts || now);
+    if (info?.parentID || p.parentID) return;
+    if (event.type === "session.status" && p.status?.type === "busy") {
+      // This is an ephemeral execution event, not a replayable history entry.
+      await observeLiveActivity(sid);
+    } else if ((event.type === "session.updated" || event.type === "session.renamed") && has(sid)) {
+      const title = info?.title ?? p.title;
+      if (typeof title === "string") sessions.get(sid)!.title = title.trim() || undefined;
     }
   };
 
-  return { dirKey, touch, remove, listSnapshot, getActive, has, ingestEvent, seedFromList };
+  return { listSnapshot, getActive, has, ingestEvent, observeLiveActivity, dispose };
 }
 
 function listenHostInbox(
   directory: string,
   onMessage: (content: string, sessionId: string) => unknown,
   getSnapshot: () => { sessionId?: string; name?: string; sessions: Array<{ sessionId: string; name?: string }> },
-  verifySession: (sessionId: string) => Promise<boolean>,
+  verifySession: (sessionId: string) => boolean,
 ): Promise<() => void> {
   const scope = createHash("sha256").update(directory || process.cwd()).digest("hex").slice(0, 12);
   const path =
@@ -251,9 +259,9 @@ function listenHostInbox(
       pendingFrames++;
       void (async () => {
         try {
-          const valid = await verifySession(targetSid);
+          const valid = verifySession(targetSid);
           if (!valid) {
-            reply({ type: "rejected", ...(id ? { id } : {}), reason: "OpenCode session changed or not in directory" });
+            reply({ type: "rejected", ...(id ? { id } : {}), reason: "OpenCode session is not currently bound in this directory" });
             return;
           }
           const reason = await deliver(id, content, targetSid);
@@ -291,6 +299,7 @@ function listenHostInbox(
     server.listen(path, () => {
       if (!isPipe) chmodSync(path, 0o600);
       const close = () => {
+        process.removeListener("exit", close);
         server.close();
         if (!isPipe) rmSync(path, { force: true });
       };
@@ -310,44 +319,36 @@ async function setup(ctx: any): Promise<() => Promise<void>> {
 
   // OpenCode 2.x exposes workspace path at `ctx.location.directory` (`ctx.directory` is undefined).
   const directory = resolveDirectory(ctx);
-  const tracker = createSessionTracker(directory);
-
-  // Immediately discover existing sessions in this directory on startup (no need to wait for first turn).
-  try {
-    const listed = await ctx.session?.list?.({ directory, limit: MAX_TRACKED_SESSIONS });
-    tracker.seedFromList(listed);
-  } catch {
-    // Older/minimal hosts may not expose session.list at setup time
-  }
+  const tracker = createSessionTracker(directory, (id) => ctx.session?.get?.({ sessionID: id }));
 
   const controller = new AbortController();
+  let promptReg: { dispose?: () => Promise<void> | void } | undefined;
+  try {
+    promptReg = await ctx.session?.hook?.("prompt", (event: { sessionID: string }) =>
+      tracker.observeLiveActivity(event.sessionID),
+    );
+  } catch {
+    // Older hosts can still report ephemeral busy events.
+  }
+  const disposeBindings = async () => {
+    tracker.dispose();
+    controller.abort();
+    await Promise.allSettled([promptReg, mcpReg].map(async (registration) => registration?.dispose?.()));
+  };
   void (async () => {
     try {
       const stream = ctx.event?.subscribe?.({ signal: controller.signal });
       if (stream) {
-        for await (const event of stream) tracker.ingestEvent(event);
+        for await (const event of stream) {
+          // Keep observing close/archive while a positive activity lookup is
+          // still pending. A late lookup cannot re-admit a closed session.
+          void tracker.ingestEvent(event);
+        }
       }
     } catch {
       // stream closed on unload
     }
   })();
-
-  const verifySession = async (sessionId: string): Promise<boolean> => {
-    if (tracker.has(sessionId)) return true;
-    if (typeof ctx.session?.get === "function") {
-      try {
-        const info = await ctx.session.get({ sessionID: sessionId });
-        if (!info || info.time?.archived || info.archived) return false;
-        const sDir = info?.location?.directory ?? info?.directory;
-        if (sDir && normDir(sDir) !== tracker.dirKey) return false;
-        tracker.touch(sessionId, info.title, false);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    return tracker.getActive().sessionId === sessionId;
-  };
 
   const closeInbox = await listenHostInbox(
     directory,
@@ -364,17 +365,16 @@ async function setup(ctx: any): Promise<() => Promise<void>> {
       const active = tracker.getActive();
       return { sessionId: active.sessionId, name: active.name, sessions: tracker.listSnapshot() };
     },
-    verifySession,
-  );
+    (sessionId) => tracker.has(sessionId),
+  ).catch(async (error) => {
+    await disposeBindings();
+    throw error;
+  });
 
   return async () => {
-    controller.abort();
+    const disposal = disposeBindings();
     closeInbox();
-    try {
-      await mcpReg?.dispose?.();
-    } catch {
-      // ignore dispose errors on shutdown
-    }
+    await disposal;
   };
 }
 
@@ -384,7 +384,10 @@ export default {
   // biome-ignore lint/suspicious/noExplicitAny: OpenCode 1.x fallback
   async server(input: { directory?: string; location?: { directory?: string }; client: any }) {
     const directory = resolveDirectory(input);
-    const tracker = createSessionTracker(directory);
+    const tracker = createSessionTracker(directory, async (id) => {
+      const result = await input.client.session.get?.({ path: { id }, query: { directory } });
+      return result?.data ?? result;
+    });
     const closeInbox = await listenHostInbox(
       directory,
       async (text, id) => {
@@ -394,17 +397,21 @@ export default {
         const active = tracker.getActive();
         return { sessionId: active.sessionId, name: active.name, sessions: tracker.listSnapshot() };
       },
-      async (sessionId) => tracker.has(sessionId) || tracker.getActive().sessionId === sessionId,
+      (sessionId) => tracker.has(sessionId),
     );
     return {
       event: async ({ event }: { event: unknown }) => {
-        tracker.ingestEvent(event);
+        await tracker.ingestEvent(event);
       },
+      "chat.message": ({ sessionID }: { sessionID: string }) => tracker.observeLiveActivity(sessionID),
       config: async (cfg: { mcp?: Record<string, unknown> }) => {
         cfg.mcp ??= {};
         cfg.mcp["open-agent-bridge"] ??= MCP_ENTRY;
       },
-      dispose: closeInbox,
+      dispose: () => {
+        tracker.dispose();
+        closeInbox();
+      },
     };
   },
 };

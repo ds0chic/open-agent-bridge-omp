@@ -79,7 +79,19 @@ async fn local_callers_only(req: Request, next: Next) -> Response {
         .into_response()
 }
 
+/// Wake is intentionally stricter than read-only discovery: require observed
+/// loopback transport, not a Host, identity, agentId or forwarded address claim.
+type CallerAddress = Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>;
+
+fn local_wake_allowed(addr: CallerAddress, headers: &axum::http::HeaderMap) -> bool {
+    addr.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| peer.ip().is_loopback())
+        && !headers.contains_key(ORIGIN)
+        && !headers.contains_key("forwarded")
+        && !headers.contains_key("x-forwarded-for")
+}
+
 pub async fn sweep_expired_once(state: &AppState) -> Result<()> {
+    state.lifecycle_invalidations().await;
     for ack in state.store.expire_due(now_ms())? {
         state.publish_ack(&ack)?;
     }
@@ -107,7 +119,7 @@ pub async fn serve(state: Arc<AppState>, mut shutdown_rx: mpsc::UnboundedReceive
     state.tailscale.spawn_background_loop(Arc::clone(&state));
     let shutdown_state = Arc::clone(&state);
     let app = router(state);
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = shutdown_rx.recv() => {},

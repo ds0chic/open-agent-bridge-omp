@@ -1,29 +1,20 @@
 use crate::state::{
-    filter_sessions, parity_tooltip, session_exact_id, session_friendly_title, MatrixSortCol,
-    PanelState, UiAction,
+    dormant_state, filter_sessions, matches_session_filter, parity_tooltip, session_exact_id,
+    session_friendly_title, session_status_rank, session_wake_target, MatrixSortCol, PanelState,
+    SessionQuickFilter, UiAction,
 };
 use crate::ui::theme;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use lucide_icons::Icon;
-use oab_protocol::api::{BridgeState, DiscoveredSession};
+use oab_protocol::api::DiscoveredSession;
 use tokio::sync::mpsc::UnboundedSender;
-
-fn state_sort_rank(st: &BridgeState) -> u8 {
-    match st {
-        BridgeState::Online => 0,
-        BridgeState::SurrogateOnline => 1,
-        BridgeState::DroppedRecoverable => 2,
-        BridgeState::NeedsAttach => 3,
-        BridgeState::Unbridged => 4,
-    }
-}
 
 fn sort_sessions(list: &mut [DiscoveredSession], col: MatrixSortCol, asc: bool) {
     list.sort_by(|a, b| {
         let ord = match col {
-            MatrixSortCol::State => state_sort_rank(&a.bridge_state)
-                .cmp(&state_sort_rank(&b.bridge_state))
+            MatrixSortCol::State => session_status_rank(a)
+                .cmp(&session_status_rank(b))
                 .then_with(|| a.project_name.cmp(&b.project_name)),
             MatrixSortCol::Device => {
                 let key_a = (
@@ -159,6 +150,21 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
                     });
 
                 ui.add_space(6.0);
+                egui::ComboBox::from_id_salt("matrix_session_state_filter")
+                    .selected_text(state.tree_filter_chip.label())
+                    .show_ui(ui, |ui| {
+                        for filter in [
+                            SessionQuickFilter::All,
+                            SessionQuickFilter::LiveOnly,
+                            SessionQuickFilter::Sleeping,
+                            SessionQuickFilter::DeepSleep,
+                            SessionQuickFilter::PendingReply,
+                            SessionQuickFilter::Recoverable,
+                        ] {
+                            ui.selectable_value(&mut state.tree_filter_chip, filter, filter.label());
+                        }
+                    });
+                ui.add_space(6.0);
                 theme::checkbox(ui, &mut state.include_dropped, "显示掉线 / 未桥接进程", &p)
                     .on_hover_text(parity_tooltip(
                         "GET /api/v1/sessions?includeDropped=true",
@@ -169,6 +175,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
             theme::soft_separator(ui, &p);
 
             let all = state.all_sessions();
+            let pending = state.pending_agent_ids();
             let mut visible: Vec<DiscoveredSession> = filter_sessions(
                 &all,
                 &state.search_query,
@@ -176,6 +183,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
                 state.include_dropped,
             )
             .into_iter()
+            .filter(|s| matches_session_filter(s, state.tree_filter_chip, &pending))
             .cloned()
             .collect();
 
@@ -286,7 +294,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
                                 let is_remote = s.peer_id.is_some();
 
                                 row.col(|ui| {
-                                    theme::status_pill(ui, &s.bridge_state, dark_mode, false);
+                                    theme::status_pill(ui, s, dark_mode, false);
                                 });
                                 row.col(|ui| {
                                     theme::device_tag(
@@ -376,7 +384,29 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
 
                                     if !is_remote {
                                         if let Some(eid) = &exact_id {
-                                            if s.healable
+                                            if let Some(target) =
+                                                session_wake_target(s, &state.backend_url)
+                                            {
+                                                let waking = state.is_waking(target);
+                                                if ui
+                                                    .add_enabled(!waking, theme::ghost_pill(
+                                                        theme::ic_job(
+                                                            Icon::Zap,
+                                                            if waking { "唤醒中" } else { "唤醒" },
+                                                            11.5,
+                                                            p.accent,
+                                                        ),
+                                                        false, &p,
+                                                    ))
+                                                    .on_hover_text("仅恢复已打开会话的 OAB 收信，不启动客户端")
+                                                    .clicked()
+                                                {
+                                                    if let Some(action) = state.begin_wake(target) {
+                                                        let _ = action_tx.send(action);
+                                                    }
+                                                }
+                                            }
+                                            if s.healable && dormant_state(s).is_none()
                                                 && ui
                                                     .add(theme::ghost_pill(
                                                         theme::ic_job(

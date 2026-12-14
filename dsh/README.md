@@ -119,3 +119,11 @@ resume), and a spawned MCP adapter driven over stdio.
   unless every peer is trusted.
 - Same-pair rate limiting is left to the host (`dsh-agent-message` enforces
   10/min per pair in-process); the bridge does not add a second window.
+
+
+In V2, `bridge_list_agents` distinguishes transport (`bridgeState`) from logical
+`lifecycle` and includes `sendable`. Use `includeOffline: false` to show only
+sendable sessions; the default also shows sleeping, deep-sleep, and unavailable
+entries.
+A sleeping session can still have an online transport, but listing and sending
+do not wake it.

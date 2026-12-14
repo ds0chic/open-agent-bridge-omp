@@ -17,7 +17,30 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+/// A Codex app-server connection must complete both halves of its handshake
+/// before sending thread RPCs. Do not treat unrelated notifications as replies.
+pub async fn initialize_codex_ws<S>(ws: &mut WebSocketStream<S>) -> Result<()>
+where S: AsyncRead + AsyncWrite + Unpin {
+    let init = json!({
+        "id": 1,
+        "method": "initialize",
+        "params": { "clientInfo": { "name": "open-agent-bridge", "version": env!("CARGO_PKG_VERSION") } }
+    });
+    ws.send(Message::Text(init.to_string().into())).await?;
+    while let Some(frame) = ws.next().await {
+        let Message::Text(raw) = frame? else { continue };
+        let Ok(message) = serde_json::from_str::<Value>(&raw) else { continue };
+        if message["id"].as_u64() != Some(1) { continue; }
+        if let Some(error) = message.get("error") { anyhow::bail!("Codex initialize failed: {error}"); }
+        anyhow::ensure!(message.get("result").is_some_and(Value::is_object), "Codex initialize returned no result");
+        ws.send(Message::Text(json!({"method":"initialized"}).to_string().into())).await?;
+        return Ok(());
+    }
+    anyhow::bail!("Codex WS closed before initialize completed")
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +54,8 @@ struct CodexBindingRecord {
     remarks: Option<String>,
     project_path: Option<String>,
     endpoint: Option<String>,
+    #[serde(default)]
+    strict_host_binding: bool,
 }
 
 pub struct CodexConnector;
@@ -53,7 +78,23 @@ fn read_codex_binding(path: &Path) -> Option<CodexBindingRecord> {
     Some(rec)
 }
 
-async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<bool, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedThreadStatus {
+    Idle,
+    Active,
+}
+
+fn loaded_thread_status(status: &Value) -> Result<LoadedThreadStatus, String> {
+    match status["type"].as_str() {
+        Some("idle") => Ok(LoadedThreadStatus::Idle),
+        Some("active") => Ok(LoadedThreadStatus::Active),
+        Some("notLoaded") => Err("thread is not loaded".into()),
+        Some("systemError") => Err("thread reports a system error".into()),
+        _ => Err("thread status is missing or unrecognized".into()),
+    }
+}
+
+async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<LoadedThreadStatus, String> {
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_millis(700),
         tokio_tungstenite::connect_async(ws_url),
@@ -62,13 +103,8 @@ async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<bool, Strin
     .map_err(|_| "codex WS connect timeout".to_string())?
     .map_err(|e| format!("codex WS connect error: {e}"))?;
 
-    let init = json!({
-        "id": 1,
-        "method": "initialize",
-        "params": { "clientInfo": { "name": "open-agent-bridge", "version": "2.0.0" } }
-    });
-    ws.send(Message::Text(init.to_string().into()))
-        .await
+    tokio::time::timeout(Duration::from_millis(800), initialize_codex_ws(&mut ws))
+        .await.map_err(|_| "codex initialize timeout".to_string())?
         .map_err(|e| e.to_string())?;
     let read_req = json!({
         "id": 2,
@@ -88,14 +124,7 @@ async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<bool, Strin
                     return Err(err.to_string());
                 }
                 if v["result"]["thread"]["id"].as_str() != Some(thread_id) { return Err("Codex returned a different thread".into()); }
-                let busy = v
-                    .get("result")
-                    .and_then(|r| r.get("thread"))
-                    .and_then(|t| t.get("status"))
-                    .and_then(|s| s.get("type"))
-                    .and_then(|t| t.as_str())
-                    == Some("active");
-                return Ok(!busy);
+                return loaded_thread_status(&v["result"]["thread"]["status"]);
             }
         }
         Err("codex WS closed before thread/read".into())
@@ -104,6 +133,25 @@ async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<bool, Strin
     tokio::time::timeout(Duration::from_millis(800), fut)
         .await
         .map_err(|_| "codex thread/read timeout".to_string())?
+}
+
+/// Only known, owner-bound loopback app-server endpoints are eligible. Read
+/// one exact thread without turns; never resume it or enumerate other threads.
+pub async fn mounted_thread_loaded(
+    owner: &ProcessOwner,
+    path: &Path,
+    ws_url: &str,
+    thread_id: &str,
+) -> bool {
+    let Some(port) = ws_url.strip_prefix("ws://127.0.0.1:").and_then(|p| p.parse::<u16>().ok()) else {
+        return false;
+    };
+    let still_bound = || read_codex_binding(path).is_some_and(|rec| {
+        rec.owner == *owner && rec.session_id == thread_id && rec.endpoint.as_deref() == Some(ws_url)
+    });
+    if port == 0 || !still_bound() { return false; }
+    matches!(tokio::time::timeout(Duration::from_millis(600), codex_probe_thread(ws_url, thread_id)).await,
+        Ok(Ok(LoadedThreadStatus::Idle | LoadedThreadStatus::Active))) && still_bound()
 }
 
 async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> DeliveryOutcome {
@@ -130,23 +178,18 @@ async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> D
         }
     };
 
-    let mut next_id = 1u64;
-    let init = json!({
-        "id": next_id,
-        "method": "initialize",
-        "params": { "clientInfo": { "name": "open-agent-bridge", "version": "2.0.0" } }
-    });
-    next_id += 1;
-    if let Err(e) = ws.send(Message::Text(init.to_string().into())).await {
-        return DeliveryOutcome {
+    match tokio::time::timeout(Duration::from_secs(5), initialize_codex_ws(&mut ws)).await {
+        Ok(Ok(())) => {}
+        result => return DeliveryOutcome {
             ok: false,
             kind: PipeOutcomeKind::PreNative,
-            detail: format!("Codex initialize write failed: {e}"),
-        };
+            detail: match result {
+                Ok(Err(e)) => format!("Codex initialize failed: {e}"),
+                _ => "Codex initialize timeout".into(),
+            },
+        },
     }
-
-    let read_id = next_id;
-    next_id += 1;
+    let read_id = 2u64;
     let read_req = json!({
         "id": read_id,
         "method": "thread/read",
@@ -161,6 +204,7 @@ async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> D
     }
 
     let mut turn_id: Option<u64> = None;
+    let mut waiting_for_idle = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -178,49 +222,20 @@ async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> D
         match tokio::time::timeout(remaining, ws.next()).await {
             Ok(Some(Ok(Message::Text(txt)))) => {
                 let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
-                if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
-                    if id == read_id {
-                        if let Some(err) = v.get("error") {
-                            return DeliveryOutcome {
-                                ok: false,
-                                kind: PipeOutcomeKind::PreNative,
-                                detail: format!("Codex thread {thread_id} not loaded: {err}"),
-                            };
-                        }
-                        if v["result"]["thread"]["id"].as_str() != Some(thread_id) { return DeliveryOutcome::owner_changed(); }
-                        let status_type = v
-                            .get("result")
-                            .and_then(|r| r.get("thread"))
-                            .and_then(|t| t.get("status"))
-                            .and_then(|s| s.get("type"))
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("idle");
-                        if status_type != "active" && turn_id.is_none() {
-                            let tid = next_id;
-                            next_id += 1;
-                            turn_id = Some(tid);
-                            let req = json!({
-                                "id": tid,
-                                "method": "turn/start",
-                                "params": {
-                                    "threadId": thread_id,
-                                    "input": [{ "type": "text", "text": content }]
-                                }
-                            });
-                            if let Err(e) = ws.send(Message::Text(req.to_string().into())).await {
-                                return DeliveryOutcome {
-                                    ok: false,
-                                    kind: PipeOutcomeKind::Unknown,
-                                    detail: format!("Codex turn/start send error: {e}"),
-                                };
-                            }
-                        }
-                    } else if Some(id) == turn_id {
+                if let Some(id) = v["id"].as_u64() {
+                    if Some(id) == turn_id {
                         if let Some(err) = v.get("error") {
                             return DeliveryOutcome {
                                 ok: false,
                                 kind: PipeOutcomeKind::PreNative,
                                 detail: format!("turn/start on {thread_id} rejected: {err}"),
+                            };
+                        }
+                        if !v.get("result").is_some_and(Value::is_object) {
+                            return DeliveryOutcome {
+                                ok: false,
+                                kind: PipeOutcomeKind::Unknown,
+                                detail: format!("Codex turn/start on {thread_id} did not confirm acceptance"),
                             };
                         }
                         return DeliveryOutcome {
@@ -229,34 +244,54 @@ async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> D
                             detail: format!("turn started on Codex thread {thread_id}"),
                         };
                     }
-                } else if v.get("params").and_then(|p| p.get("threadId")).and_then(|t| t.as_str())
-                    == Some(thread_id)
-                {
-                    let new_status = v
-                        .get("params")
-                        .and_then(|p| p.get("status"))
-                        .and_then(|s| s.get("type"))
-                        .and_then(|t| t.as_str());
-                    if new_status == Some("idle") && turn_id.is_none() {
-                        let tid = next_id;
-                        next_id += 1;
-                        turn_id = Some(tid);
-                        let req = json!({
-                            "id": tid,
-                            "method": "turn/start",
-                            "params": {
-                                "threadId": thread_id,
-                                "input": [{ "type": "text", "text": content }]
-                            }
-                        });
-                        if let Err(e) = ws.send(Message::Text(req.to_string().into())).await {
-                            return DeliveryOutcome {
-                                ok: false,
-                                kind: PipeOutcomeKind::Unknown,
-                                detail: format!("Codex turn/start send error: {e}"),
-                            };
-                        }
+                }
+                if turn_id.is_some() { continue; }
+                let status = if v["id"].as_u64() == Some(read_id) && !waiting_for_idle {
+                    if let Some(err) = v.get("error") {
+                        return DeliveryOutcome {
+                            ok: false,
+                            kind: PipeOutcomeKind::PreNative,
+                            detail: format!("Codex thread {thread_id} unavailable: {err}"),
+                        };
                     }
+                    if v["result"]["thread"]["id"].as_str() != Some(thread_id) {
+                        return DeliveryOutcome::owner_changed();
+                    }
+                    &v["result"]["thread"]["status"]
+                } else if waiting_for_idle && v.get("id").is_none()
+                    && v["method"] == "thread/status/changed"
+                    && v["params"]["threadId"].as_str() == Some(thread_id)
+                {
+                    &v["params"]["status"]
+                } else { continue; };
+                match loaded_thread_status(status) {
+                    Ok(LoadedThreadStatus::Active) => {
+                        waiting_for_idle = true;
+                        continue;
+                    }
+                    Ok(LoadedThreadStatus::Idle) => {}
+                    Err(detail) => return DeliveryOutcome {
+                        ok: false,
+                        kind: PipeOutcomeKind::PreNative,
+                        detail: format!("Codex thread {thread_id} unavailable: {detail}"),
+                    },
+                }
+                let tid = read_id + 1;
+                turn_id = Some(tid);
+                let req = json!({
+                    "id": tid,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": thread_id,
+                        "input": [{ "type": "text", "text": content }]
+                    }
+                });
+                if let Err(e) = ws.send(Message::Text(req.to_string().into())).await {
+                    return DeliveryOutcome {
+                        ok: false,
+                        kind: PipeOutcomeKind::Unknown,
+                        detail: format!("Codex turn/start send error: {e}"),
+                    };
                 }
             }
             Ok(Some(Ok(_))) => {}
@@ -328,6 +363,11 @@ impl HarnessConnector for CodexConnector {
             let ws_url = ctx.env.get("AGENT_BRIDGE_CODEX_WS_URL")?;
             let path = codex_binding_path(ws_url, &state_dir());
             let rec = read_codex_binding(&path)?;
+            if rec.strict_host_binding && ctx.host_pid != rec.owner.pid
+                && !ctx.proc_snap.ancestry(ctx.host_pid, ctx.proc_snap.by_pid.len()).iter().any(|p| p.pid == rec.owner.pid)
+            {
+                return None;
+            }
             let effective_ws = rec.endpoint?;
             if &effective_ws != ws_url || ctx.env.get("AGENT_BRIDGE_CODEX_THREAD_ID").is_some_and(|id| id != &rec.session_id) { return None; }
             Some(BoundSession {
@@ -402,6 +442,7 @@ impl HarnessConnector for CodexConnector {
                 if let Some(live_entry) = live {
                     let reg = &live_entry.registration;
                     out.push(DiscoveredSession {
+                        lifecycle: None,
                         short_id: short_id_of(&reg.agent_id),
                         agent_id: Some(reg.agent_id.clone()),
                         harness: "codex".into(),
@@ -429,8 +470,9 @@ impl HarnessConnector for CodexConnector {
                         peer_id: None,
                         peer_display_name: None,
                     });
-                } else if codex_probe_thread(&ws_url, &rec.session_id).await.is_ok() {
+                } else if let Ok(status) = codex_probe_thread(&ws_url, &rec.session_id).await {
                     out.push(DiscoveredSession {
+                        lifecycle: None,
                         short_id: short_id_of(&rec.session_id),
                         agent_id: None,
                         harness: "codex".into(),
@@ -446,7 +488,10 @@ impl HarnessConnector for CodexConnector {
                         process_chain: snap.chain_for(Some(rec.owner.pid)),
                         bridge_state: BridgeState::DroppedRecoverable,
                         healable: true,
-                        heal_reason: Some("Codex app-server thread is alive; can mount Hub surrogate".into()),
+                        heal_reason: Some(match status {
+                            LoadedThreadStatus::Idle => "Codex app-server thread is loaded and idle; can mount Hub surrogate",
+                            LoadedThreadStatus::Active => "Codex app-server thread is loaded but busy; delivery must wait for confirmed idle",
+                        }.into()),
                         endpoint_hint: Some(ws_url),
                         sidecar_path: Some(path.display().to_string()),
                         ws_connected: false,
@@ -540,5 +585,143 @@ impl HarnessConnector for CodexConnector {
             written_paths: vec![cfg_path.display().to_string()],
             detail: format!("已写入 Codex 项目配置 {}（启动请使用 `oab wrap codex`）", cfg_path.display()),
         })
+    }
+}
+
+#[cfg(test)]
+mod ordered_rpc_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn endpoint() -> (TcpListener, String) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    async fn receive_json<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) -> Value {
+        let frame = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn send_json<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, message: Value) {
+        ws.send(Message::Text(message.to_string().into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_waits_for_its_initialize_reply_and_sends_initialized_before_thread_read() {
+        let (listener, url) = endpoint().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let init = receive_json(&mut ws).await;
+            assert_eq!(init["method"], "initialize");
+            send_json(&mut ws, json!({"method":"unrelated","params":{}})).await;
+            send_json(&mut ws, json!({"id":99,"result":{}})).await;
+            assert!(tokio::time::timeout(Duration::from_millis(30), ws.next()).await.is_err(),
+                "probe must not send thread/read or initialized before its initialize reply");
+            send_json(&mut ws, json!({"id":init["id"],"result":{}})).await;
+            assert_eq!(receive_json(&mut ws).await, json!({"method":"initialized"}));
+            let read = receive_json(&mut ws).await;
+            assert_eq!(read["method"], "thread/read");
+            assert_eq!(read["params"], json!({"threadId":"exact-thread"}));
+            send_json(&mut ws, json!({"id":read["id"],"result":{"thread":{"id":"exact-thread","status":{"type":"idle"}}}})).await;
+        });
+        assert_eq!(codex_probe_thread(&url, "exact-thread").await, Ok(LoadedThreadStatus::Idle));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initialize_rejection_stops_delivery_before_any_thread_rpc() {
+        let (listener, url) = endpoint().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let init = receive_json(&mut ws).await;
+            assert_eq!(init["method"], "initialize");
+            send_json(&mut ws, json!({"id":init["id"],"error":{"code":-32000,"message":"test initialize refused"}})).await;
+            if let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+                assert!(frame.is_close(), "rejected initialize must not issue further RPCs");
+            }
+        });
+        let result = deliver_via_codex_ws(&url, "exact-thread", "not sent").await;
+        assert!(!result.ok);
+        assert_eq!(result.kind, PipeOutcomeKind::PreNative);
+        assert!(result.detail.contains("test initialize refused"), "{}", result.detail);
+        server.await.unwrap();
+    }
+
+    async fn fixture_reads(ws: &mut WebSocketStream<tokio::net::TcpStream>, status: Value) {
+        let init = receive_json(ws).await;
+        assert_eq!(init["method"], "initialize");
+        send_json(ws, json!({"id":init["id"],"result":{}})).await;
+        assert_eq!(receive_json(ws).await, json!({"method":"initialized"}));
+        let read = receive_json(ws).await;
+        assert_eq!(read["method"], "thread/read");
+        let mut thread = json!({"id":"exact-thread"});
+        if !status.is_null() { thread["status"] = status; }
+        send_json(ws, json!({"id":read["id"],"result":{"thread":thread}})).await;
+    }
+
+    async fn assert_no_thread_rpc(ws: &mut WebSocketStream<tokio::net::TcpStream>) {
+        if let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(350), ws.next()).await {
+            assert!(frame.is_close(), "unexpected thread operation: {frame:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_probe_and_delivery_never_resume_or_start_threads() {
+        for status in [json!({"type":"notLoaded"}), json!({"type":"systemError"}),
+            json!({"type":"unrecognized"}), json!(null)] {
+            let (listener, url) = endpoint().await;
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    fixture_reads(&mut ws, status.clone()).await;
+                    assert_no_thread_rpc(&mut ws).await;
+                }
+            });
+            assert!(codex_probe_thread(&url, "exact-thread").await.is_err());
+            let result = deliver_via_codex_ws(&url, "exact-thread", "not sent").await;
+            assert!(!result.ok);
+            assert_eq!(result.kind, PipeOutcomeKind::PreNative);
+            assert!(result.detail.contains("unavailable"), "{}", result.detail);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_is_discoverable_but_delivery_waits_for_exact_confirmed_idle() {
+        let (listener, url) = endpoint().await;
+        let server = tokio::spawn(async move {
+            for should_deliver in [None, Some(false), Some(true)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                fixture_reads(&mut ws, json!({"type":"active","activeFlags":[]})).await;
+                let Some(should_deliver) = should_deliver else {
+                    assert_no_thread_rpc(&mut ws).await;
+                    continue;
+                };
+                for (method, thread_id) in [("thread/status/changed","other-thread"), ("not-a-status-event","exact-thread")] {
+                    send_json(&mut ws, json!({"method":method,"params":{"threadId":thread_id,"status":{"type":"idle"}}})).await;
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(40), ws.next()).await.is_err());
+                let state = if should_deliver { "idle" } else { "notLoaded" };
+                send_json(&mut ws, json!({"method":"thread/status/changed","params":{"threadId":"exact-thread","status":{"type":state}}})).await;
+                if should_deliver {
+                    let req = receive_json(&mut ws).await;
+                    assert_eq!(req["method"], "turn/start");
+                    assert_eq!(req["params"]["threadId"], "exact-thread");
+                    send_json(&mut ws, json!({"id":req["id"],"result":{"turn":{"id":"fake-turn"}}})).await;
+                } else {
+                    assert_no_thread_rpc(&mut ws).await;
+                }
+            }
+        });
+        assert_eq!(codex_probe_thread(&url, "exact-thread").await, Ok(LoadedThreadStatus::Active));
+        assert_eq!(deliver_via_codex_ws(&url, "exact-thread", "not sent").await.kind, PipeOutcomeKind::PreNative);
+        assert_eq!(deliver_via_codex_ws(&url, "exact-thread", "synthetic").await.kind, PipeOutcomeKind::Accepted);
+        server.await.unwrap();
     }
 }

@@ -33,10 +33,15 @@ open-agent-bridge-v2/
 ## 2. Why Two Planes? (Tool Plane vs. Wake Plane)
 
 1. **Tool Plane (`POST /mcp` or `oab mcp start`)**:
-   Exposes all 15 agent operations (`hub_status`, `find_sessions`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`, etc.).
+   Exposes agent operations (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`, etc.).
    - An orchestrator or script connecting *only* to `POST http://127.0.0.1:4999/mcp` can inspect sessions, route messages, manage metadata, archive/revive threads, and install connectors without any GUI or local stdio wrapper.
 2. **Wake & Session-Binding Plane (`HarnessConnector`)**:
    Standard MCP is strictly request/response initiated by the client; an idle Coding Agent sleeps between user turns and never polls MCP unprompted. Each Harness therefore requires its own local connector to wake sleeping sessions and bind the exact OS PID + native session ID (see `docs/harness-connectors.md`).
+
+The [logical routing lifecycle](session-lifecycle.md) sits above a verified transport.
+Reactivating it never starts a native process, invokes the connector, posts a prompt,
+or replays a stored message. The [CLI launcher](launch-cli.md) is a separate operator
+action and is not reachable from these planes.
 
 ## 3. Session Identity, Exact Addressing, and Self-Healing
 

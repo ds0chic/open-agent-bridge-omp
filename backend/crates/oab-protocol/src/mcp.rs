@@ -86,11 +86,26 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Filter by shortId, PID, project, peer, or session name" },
+                    "query": { "type": "string", "description": "Filter by agentId, native id, shortId, PID, project, peer, or session name" },
+                    "state": { "type": "string", "enum": ["active", "sleeping", "deep_sleep"], "description": "Logical routing for physically live, bound sessions only." },
+                    "view": { "type": "string", "enum": ["full", "pick"], "description": "Use pick for compact exact targets and availability." },
                     "harness": { "type": "string", "description": "Filter by harness id (claude, omp, opencode, antigravity, codex, grok, dsh)" },
                     "includeDropped": { "type": "boolean", "description": "Include dropped/unattached local sessions (default: true)" },
                     "includePeers": { "type": "boolean", "description": "Include live sessions from ready Tailscale peer devices (default: false)" },
                     "peer": { "type": "string", "description": "Filter sessions to a specific Tailscale `peerId` (or `local`)" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "wake_session",
+            "description": "Explicitly reactivate one already open, registered local client by its exact agentId. No process launch, history restore, peer wake or message replay. Repeated calls are idempotent.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string", "description": "Full local agentId from find_sessions" },
                     "identity": { "type": "string" }
                 }
             }
@@ -110,7 +125,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "send",
-            "description": "Send a message to one live session addressed by its EXACT agentId or native session id (`target`) or native session id (`sessionId`), or broadcast=true to all live sessions. Prefixes, names, PIDs and projects are never resolved. An offline target fails explicitly; nothing is stored for replay. autoHeal=true (opt-in) first tries to recover a dropped session with that exact id.",
+            "description": "Send a message to one live session addressed by its EXACT agentId or native session id (`target`) or native session id (`sessionId`), or broadcast=true to all live sessions. Prefixes, names, PIDs and projects are never resolved. Offline and sleeping targets fail explicitly; use wake_session first for a sleeping local session. Nothing is stored for replay. autoHeal=true (opt-in) first tries to recover a dropped session with that exact id.",
             "inputSchema": {
                 "type": "object",
                 "required": ["message"],
@@ -129,7 +144,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "message_client_session",
-            "description": "V1-compatible send tool. Address the target by exact `clientId` (agentId) or exact native `sessionId`. `project` (+ `clientType`) is accepted only for sessions that are not session-bound and must match exactly one; Claude/Codex/OMP/Grok/Antigravity sessions must be addressed exactly. An offline target fails explicitly; nothing is stored for replay.",
+            "description": "V1-compatible send tool. Address the target by exact `clientId` (agentId) or exact native `sessionId`. `project` (+ `clientType`) is accepted only for sessions that are not session-bound and must match exactly one; Claude/Codex/OMP/Grok/Antigravity sessions must be addressed exactly. Offline and sleeping targets fail explicitly; use wake_session first for a sleeping local session. Nothing is stored for replay.",
             "inputSchema": {
                 "type": "object",
                 "required": ["message"],

@@ -6,10 +6,8 @@
 // persistence and the MCP surface live in the separate `dsh-bridge` daemon, so
 // sessions in different DSH processes (and non-DSH MCP clients) share one hub.
 //
-// Cross-process delivery is the point of this plugin: a message addressed to a
-// session that this process has not loaded yet is resumed through the public
-// `agents.resume()` API and then delivered, exactly like `dsh-agent-message`
-// does inside one process.
+// Rust Hub (V2) registers and routes only loaded sessions. The separate
+// standalone daemon also supports resuming unloaded sessions before delivery.
 import { spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -474,6 +472,10 @@ export function apply(ctx) {
 		try {
 			agent = agents.get(sessionId);
 			if (!agent) {
+				if (config.backend !== "standalone") {
+					acknowledge("failed", "delivery_failed_pre_native: target is no longer loaded");
+					return;
+				}
 				if (!config.autoResumeOffline) {
 					acknowledge("failed", "delivery_failed_pre_native: target is offline and autoResumeOffline is disabled");
 					return;
@@ -521,7 +523,7 @@ export function apply(ctx) {
 		const live = agents.list().map((agent) => String(agent.id));
 		const sessions = new Map();
 		for (const id of live) sessions.set(id, { sessionId: id, title: titleOf(agents.get(id)) });
-		const query = sessionQuery();
+		const query = config.backend === "standalone" ? sessionQuery() : undefined;
 		if (query?.listSessions) {
 			try {
 				for (const record of await query.listSessions()) {

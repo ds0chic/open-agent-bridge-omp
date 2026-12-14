@@ -1,6 +1,38 @@
 use crate::compat::{ChannelAck, ChannelDeliveryState};
 use serde::{Deserialize, Serialize};
 
+/// Logical routing is independent from the health of the underlying transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleState {
+    Active,
+    Sleeping,
+    DeepSleep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLifecycle {
+    pub state: LifecycleState,
+    pub last_activity_at: i64,
+    pub wakeable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeRequest {
+    pub target: String,
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeResponse {
+    pub ok: bool,
+    pub changed: bool,
+    pub agent_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessNode {
@@ -22,6 +54,8 @@ pub enum BridgeState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<crate::api::SessionLifecycle>,
     pub short_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -123,6 +157,10 @@ pub struct HarnessDescriptor {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusCounts {
+    #[serde(default)]
+    pub sleeping: usize,
+    #[serde(default)]
+    pub deep_sleep: usize,
     pub online: usize,
     pub surrogates: usize,
     pub recoverable: usize,

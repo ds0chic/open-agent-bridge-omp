@@ -1,7 +1,7 @@
 use crate::timeline::{AckStepStatus, AckStepperModel};
 use eframe::egui;
 use lucide_icons::Icon;
-use oab_protocol::api::{BridgeState, PeerBridgeState};
+use oab_protocol::api::{BridgeState, DiscoveredSession, LifecycleState, PeerBridgeState};
 
 /// Linear-inspired neutral obsidian & crisp paper palette.
 /// Separation comes from subtle tonal steps + whisper-thin 1px hairlines,
@@ -375,15 +375,27 @@ pub fn bridge_glyph_and_color(
     }
 }
 
-pub fn status_pill(ui: &mut egui::Ui, state: &BridgeState, dark_mode: bool, compact: bool) {
-    let (glyph, label, color) = bridge_glyph_and_color(state, dark_mode);
+pub fn session_glyph_and_color(
+    session: &DiscoveredSession,
+    dark_mode: bool,
+) -> (&'static str, &'static str, egui::Color32) {
+    let p = palette(dark_mode);
+    match crate::state::dormant_state(session) {
+        Some(LifecycleState::Sleeping) => ("◐", "休眠", p.ink_muted),
+        Some(LifecycleState::DeepSleep) => ("◌", "深睡", p.ink_dim),
+        _ => bridge_glyph_and_color(&session.bridge_state, dark_mode),
+    }
+}
+
+pub fn status_pill(ui: &mut egui::Ui, session: &DiscoveredSession, dark_mode: bool, compact: bool) {
+    let (glyph, label, color) = session_glyph_and_color(session, dark_mode);
     let text = if compact {
         glyph.to_string()
     } else {
         format!("{glyph} {label}")
     };
     let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
-    egui::Frame::new()
+    let pill = egui::Frame::new()
         .fill(bg)
         .stroke(egui::Stroke::NONE)
         .corner_radius(egui::CornerRadius::same(99))
@@ -394,6 +406,14 @@ pub fn status_pill(ui: &mut egui::Ui, state: &BridgeState, dark_mode: bool, comp
                     .selectable(false),
             );
         });
+    if let Some(last) = session.lifecycle.as_ref().and_then(|l| {
+        chrono::DateTime::from_timestamp_millis(l.last_activity_at)
+    }) {
+        pill.response.on_hover_text(format!(
+            "最近实际活动：{}",
+            last.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+        ));
+    }
 }
 
 pub fn peer_state_badge(state: &PeerBridgeState, dark_mode: bool) -> (&'static str, egui::Color32) {

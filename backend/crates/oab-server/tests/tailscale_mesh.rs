@@ -472,6 +472,23 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
             && s["peerId"] == "alicemacbook-pro"
             && s["healable"] == false));
 
+    // Count local clock writes, not just timestamps: sender and recipient
+    // refresh exactly once even if send and reply share a millisecond.
+    for node in [&node_win, &node_mac] {
+        node.state.store.exec_raw_batch("
+            CREATE TEMP TRIGGER count_activity AFTER UPDATE OF last_activity_at ON oab_activity
+            WHEN NEW.identity='global' BEGIN
+                INSERT INTO oab_activity(identity, client, session_id, last_activity_at)
+                VALUES('clock-count', NEW.client, NEW.session_id, 1)
+                ON CONFLICT(identity, client, session_id)
+                DO UPDATE SET last_activity_at=last_activity_at+1;
+            END;").unwrap();
+    }
+    let counts = || (
+        node_win.state.store.session_activity("clock-count", "antigravity", "sid-win-1", 0).unwrap(),
+        node_mac.state.store.session_activity("clock-count", "claude", "sid-mac-2", 0).unwrap(),
+    );
+
     // 4. Offline remote session fails explicitly with ZERO local SQLite residue
     let bad_send = client
         .post(format!("{}/api/v1/send", node_win.local_base))
@@ -494,6 +511,7 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
         "failed cross-peer send to offline session must not leave orphan pending rows"
     );
 
+    assert_eq!(counts(), (0, 0));
     // 5. Bidirectional Agent A (Win) -> Agent B (Mac) -> `reply(message=...)` -> Agent A (Win)
     let send_res: Value = client
         .post(format!("{}/api/v1/send", node_win.local_base))
@@ -530,6 +548,7 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
         "dev-workstation::client-antigravity-win11111"
     );
 
+    assert_eq!(counts(), (1, 1));
     // Mac agent calls bare `reply(message=...)` with NO target/conversationId/fromAgentId!
     let reply_res: Value = client
         .post(format!("{}/api/v1/reply", node_mac.local_base))
@@ -574,6 +593,7 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
     assert_eq!(st_win["state"], "delivered");
     assert_eq!(st_win["lastAckState"], "answered");
 
+    assert_eq!(counts(), (2, 2));
     // 6. Panel-originated cross-device message (`fromAgentId = "oab-panel"`) ALSO receives remote reply cleanly!
     let panel_send: Value = client
         .post(format!("{}/api/v1/send", node_win.local_base))

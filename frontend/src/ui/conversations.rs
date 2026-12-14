@@ -1,5 +1,5 @@
 use crate::state::{parity_tooltip, PanelState, UiAction, DEFAULT_VISIBLE_MESSAGES};
-use crate::timeline::Timeline;
+use crate::timeline::{panel_reply_target, Timeline};
 use crate::ui::theme;
 use eframe::egui;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -175,9 +175,8 @@ pub fn render_timeline(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if !is_from_panel
-                                        && m.expects_response != Some(false)
-                                        && !stepper.answered
+                                    if panel_reply_target(m, stepper)
+                                        .is_some_and(|target| !state.target_is_dormant(target))
                                         && ui
                                             .add(theme::ghost_pill(
                                                 theme::ic_job(Icon::Reply, "回复提问", 11.5, p.accent),
@@ -197,6 +196,7 @@ pub fn render_timeline(
                                     }
 
                                     if stepper.is_resendable
+                                        && !m.to_agent_id.as_deref().is_some_and(|id| state.target_is_dormant(id))
                                         && ui
                                             .add(theme::ghost_pill(
                                                 theme::ic_job(Icon::RotateCcw, "重发", 11.5, p.warning),

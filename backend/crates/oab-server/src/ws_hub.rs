@@ -173,8 +173,12 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
                     identified_agent_ids.remove(&prev);
                     state.release_agent_connection(&prev, conn_id).await;
                 }
-                identified_agent_ids.insert(aid.to_string());
+                let new_route = identified_agent_ids.insert(aid.to_string());
                 let registered = state.agent_identity(aid).await;
+                if let Some(identity) = registered.as_deref().filter(|_| new_route) {
+                    // Registration may have been observed before its live WS.
+                    state.publish(identity, Some(vec![]), "session.lifecycle", Value::Null);
+                }
                 let scope_ids = identified_agent_ids.clone();
                 scope_tx.send_modify(|scope| {
                     if let Some(ident) = registered {
@@ -244,6 +248,7 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
                     identified_agent_ids.remove(&prev);
                     state.release_agent_connection(&prev, conn_id).await;
                 }
+                let new_route = !accepted_set.is_subset(&identified_agent_ids);
                 identified_agent_ids.extend(accepted.iter().cloned());
                 let mut registered_ident = None;
                 for aid in &accepted {
@@ -251,6 +256,9 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
                         registered_ident = Some(ident);
                         break;
                     }
+                }
+                if let Some(identity) = registered_ident.as_deref().filter(|_| new_route) {
+                    state.publish(identity, Some(vec![]), "session.lifecycle", Value::Null);
                 }
                 let scope_ids = identified_agent_ids.clone();
                 scope_tx.send_modify(|scope| {

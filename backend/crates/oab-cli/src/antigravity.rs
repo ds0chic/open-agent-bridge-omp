@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use oab_connectors::antigravity::{
-    agy_need_attach_flag_path, agy_prompted_lock_path, cascade_metadata, read_agy_ls_credentials,
+    agy_need_attach_flag_path, agy_prompted_lock_path, read_agy_ls_credentials,
     read_agy_session_record, upsert_agy_session, write_agy_ls_credentials, AgyLsCredentials,
     AgySessionRecord,
 };
@@ -117,13 +117,9 @@ fn record_agy_conversation(
 }
 
 pub async fn cmd_attach() -> Result<()> {
-    let env_target = ls_target_from_env();
-    let cascade_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
-    let (project, title) = match (env_target, cascade_id) {
-        (Some((url, csrf)), Some(cid)) => cascade_metadata(&url, &csrf, &cid).await,
-        _ => (None, None),
-    };
-    let (ok, _, cid_opt) = record_agy_conversation(&HookPayload::default(), project, title);
+    // Attach refers to the exact cascade supplied by this native invocation.
+    // Use its already recorded metadata if available; never enumerate histories.
+    let (ok, _, cid_opt) = record_agy_conversation(&HookPayload::default(), None, None);
     if ok {
         let cid_note = cid_opt
             .as_deref()
@@ -207,7 +203,10 @@ pub async fn cmd_hook_stop(
     .await
     {
         Ok(pending) => build_stop_output(&pending, should_prompt_reattach),
-        Err(error) => build_stop_error_output(&format!("{error:#}"), should_prompt_reattach),
+        Err(_) => {
+            eprintln!("open-agent-bridge: pending channel messages unavailable; leaving them queued.");
+            build_stop_output(&[], should_prompt_reattach)
+        }
     };
     print!("{}", serde_json::to_string(&out)?);
     Ok(())
@@ -290,24 +289,12 @@ pub fn build_stop_output(
     }
 }
 
-fn build_stop_error_output(error: &str, prompt_reattach: bool) -> Value {
-    let base = build_stop_output(&[], prompt_reattach);
-    let previous = base.get("reason").and_then(Value::as_str).unwrap_or_default();
-    let failure = format!("open-agent-bridge: could not check pending channel messages: {error}");
-    let reason = if previous.is_empty() {
-        failure
-    } else {
-        format!("{previous}\n{failure}")
-    };
-    json!({ "decision": "continue", "reason": reason })
-}
-
 async fn fetch_pending_for_project(
     backend_url: &str,
     project: &str,
     identity: &str,
 ) -> Vec<ChannelConversationListEntry> {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::hub_http_builder(backend_url)
         .timeout(Duration::from_millis(1200))
         .build()
     else {
@@ -367,7 +354,7 @@ async fn fetch_pending_for_cascade(
     let Some(cascade_id) = cascade_id.filter(|id| !id.is_empty()) else {
         return Ok(Vec::new());
     };
-    let client = reqwest::Client::builder()
+    let client = crate::hub_http_builder(backend_url)
         .timeout(Duration::from_millis(1200))
         .build()
         .context("building the Hub client for the Antigravity Stop hook")?;
