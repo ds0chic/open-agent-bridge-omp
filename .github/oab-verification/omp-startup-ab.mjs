@@ -12,13 +12,14 @@ import { createConnection, createServer } from 'node:net';
 import { arch, release, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, parse, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs, promisify } from 'node:util';
 
 const PINS = {
   A:'bb47b204e86b7620a51d6d5f862af84849b249e3',
-  B:'d6c439c30df5ad72f54a77d3354d8758bf957fc8',
+  B:'1ea2e912f62d2246e7c282d390e2e4524ed36676',
 };
 const VERSIONS = {A:'2.0.2', B:'2.1.0'};
 const OMP_PIN = '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3';
@@ -26,7 +27,8 @@ const FILES = ['bin/oab.exe', 'bin/oab-server.exe', 'connectors/omp/agent-bridge
 const TOOL_NAMES = ['send','session_info','find_sessions','channel_inbox','reply']
   .map(x => 'mcp__open_agent_bridge_' + x);
 const POLL_MS = 25;
-const TIMEOUT_MS = 30_000;
+const TIMEOUT_MS = 90_000; // Hosted verifier only, not the product's hook budget.
+const ORACLE = fileURLToPath(new URL('./omp-process-proof.py',import.meta.url));
 const EXEC = promisify(execFile);
 const windows = process.platform === 'win32';
 const stringFlags = ['a-root','b-root','a-manifest','b-manifest','omp',
@@ -234,8 +236,16 @@ async function prepare(base,assets,hub,kind) {
   assert(entry?.disabled===true && samePath(entry.command,assets.cli),'Unexpected installer entry/parallel MCP');
   assert.deepEqual(entry.args.slice(0,2),['mcp','start']);
   assert(entry.args.includes(hub.identity) && entry.args.includes(hub.url),'Installer entry is not scoped to owned Hub');
-  if (assets.label==='B') assert.equal(entry.env?.OAB_OMP_PARENT_OWNER,entry.command,'Candidate installer did not opt in native owner helper');
-  else assert(!entry.env?.OAB_OMP_PARENT_OWNER,'Baseline unexpectedly uses the native owner helper');
+  if (assets.label==='B') {
+    assert.equal(entry.enabled,false,'Candidate installer must actually disable native OMP MCP');
+    assert.equal(entry.env?.OAB_OMP_PARENT_OWNER,entry.command,'Candidate installer did not opt in native owner helper');
+  } else {
+    assert(!entry.env?.OAB_OMP_PARENT_OWNER,'Baseline unexpectedly uses the native owner helper');
+    assert.equal(entry.enabled,undefined,'A is the exact retained pre-fix setup');
+    // A unchanged executable+extension, with only an explicit fixture correction so the
+    // native loader cannot open a second companion and bias the comparison against B.
+    entry.enabled=false;
+  }
   // Fixed on both arms: only the harness owns the isolated Hub, never the MCP child.
   if (!entry.args.includes('--no-auto-start')) entry.args.push('--no-auto-start');
   if (kind==='legacy-config') delete entry.env.OAB_OMP_PARENT_OWNER;
@@ -343,41 +353,33 @@ function exactRow(rows,pid,identity,sid) {
   assert(candidates.length<=1,'Duplicate OMP live registrations');
   return candidates[0];
 }
-async function psFacts(pid,assets,ctx,diagnostic=false) {
-  assert(Number.isSafeInteger(pid) && pid>0,'Invalid fixture PID');
-  const ps=join(ctx.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
-  const commandText=[
-    '$ErrorActionPreference="Stop"',
-    '$p=Get-Process -Id ' + pid,
-    '$parentStart=$p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()',
-    '$kids=@(Get-CimInstance Win32_Process -Filter "ParentProcessId = ' + pid + '" | ForEach-Object {',
-    '  if ($_.Name -ieq "oab.exe" -or $_.Name -ieq "open-agent-bridge.exe") {',
-    '    $q=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue',
-    '    if ($q) { [pscustomobject]@{id=$q.Id;path=$q.Path;start=$q.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()} }',
-    '  }',
-    '})',
-    '[pscustomobject]@{parentStart=$parentStart;children=$kids}|ConvertTo-Json -Depth 4 -Compress',
-  ].join('\n');
-  const result=JSON.parse((await command(ps,['-NoProfile','-NonInteractive','-Command',commandText],ctx.env,ctx.folder)).stdout);
-  assert(exactTs(result.parentStart),'Independent PS FILETIME truncated or invalid');
+async function independentProcess(args,ctx) {
+  const python=process.env.OAB_PROOF_PYTHON;
+  assert(python&&isAbsolute(python)&&/^python(?:3(?:\.\d+)?)?\.exe$/i.test(basename(python)),
+    'Expected pinned hosted Python executable path');
+  try {
+    return (await command(python,[ORACLE,...args],{...ctx.env,GITHUB_ACTIONS:'true'},ctx.folder,9000)).stdout;
+  } catch (error) {
+    const why=error.killed?'independent Windows process oracle timed out'
+      :safeDiagnosticLines('oracle error: '+String(error.stderr??'')).join('; ');
+    throw new Error(why||'independent Windows process oracle failed');
+  }
+}
+async function hostFacts(pid,assets,ctx,omp,diagnostic=false) {
+  assert(Number.isSafeInteger(pid)&&pid>0,'Invalid owned OMP fixture PID');
+  const result=JSON.parse(await independentProcess(['inspect',String(pid),omp,assets.cli],ctx));
+  assert(exactTs(result.parentStart),'Independent Windows FILETIME invalid');
   assert(Array.isArray(result.children));
-  if (!diagnostic) assert.equal(result.children.length,1,'Expected exactly one persistent MCP companion');
-  const child=result.children[0];
-  if (result.children.length===1 && !diagnostic) {
-    assert(samePath(child.path,assets.cli),'Unexpected companion executable');
-    assert(exactTs(child.start) && Number.isSafeInteger(child.id) && child.id>0);
+  if (!diagnostic) {
+    assert.equal(result.children.length,1,'Expected exactly one persistent MCP companion');
+    const child=result.children[0];
+    assert(child.rightImage===true && exactTs(child.start) && Number.isSafeInteger(child.id) && child.id>0,
+      'Unexpected owned MCP companion identity');
   }
   return result;
 }
-async function childGone(child,ctx) {
-  const ps=join(ctx.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
-  const commandText=[
-    '$p=Get-Process -Id ' + child.id + ' -ErrorAction SilentlyContinue',
-    'if ($p -and $p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString() -eq "'+child.start+'") {',
-    '  if (-not $p.WaitForExit(5000)) { exit 41 }',
-    '}',
-  ].join('\n');
-  await command(ps,['-NoProfile','-NonInteractive','-Command',commandText],ctx.env,ctx.folder);
+async function childGone(child,assets,ctx) {
+  await independentProcess(['wait-exit',String(child.id),assets.cli,child.start],ctx);
 }
 
 function ownInboxPing(pid) {
@@ -486,12 +488,17 @@ async function onceSample(base,assets,hub,kind,omp) {
       assert.equal(binding.pid,pid); assert.equal(binding.sessionId,rpc.sid);
       assert.equal(binding.pidDomain,'win32:oab-omp-fixture');
       assert(exactTs(binding.procStart),'OMP emitted invalid exact FILETIME');
-      childFacts=await psFacts(pid,assets,ctx);
+      childFacts=await hostFacts(pid,assets,ctx,omp);
       assert.equal(binding.procStart,childFacts.parentStart,'OMP FILETIME did not match independent OS evidence');
       const pong=await ownInboxPing(pid);
       assert(pong.status==='pong'&&pong.sid===rpc.sid,'Named pipe did not confirm the exact OMP session');
+      const finalRows=await json(hub.url,route);
+      assert.equal(finalRows.length,1,'Found an extra registration for this owned fixture identity');
+      const finalRow=exactRow(finalRows,pid,hub.identity,rpc.sid);
+      assert.equal(finalRow?.agentId,online.row.agentId,'Owned exact registration changed during verification');
       proof={
         readyMs:rpc.readyMs, toolsMs:rpc.toolsMs, wsOnlineMs:online.at-t0,
+        readyToToolsMs:rpc.toolsMs-rpc.readyMs, readyToWsMs:online.at-t0-rpc.readyMs,
         hubReadyMs:kind==='fresh-hub'?hub.readyAt-hub.startAt:null,
         hubToWsMs:kind==='fresh-hub'?online.at-hub.startAt:null,
         exactIdMatch:true, filetimeMatches:true, oneCompanion:true, namedPipeMatches:true,
@@ -515,13 +522,13 @@ async function onceSample(base,assets,hub,kind,omp) {
       trace.mcpStderr=safeDiagnosticLines(mcpLog);
       trace.hubStderr=safeDiagnosticLines(hub.process?.stderr);
       trace.ompExited=proc.ended;
-      if (!proc.ended && record.exactFiletime && !childFacts) {
+      if (!proc.ended && !childFacts) {
         try {
-          const facts=await psFacts(pid,assets,ctx,true);
-          trace.sidecar.filetimeMatches=facts.parentStart===procStart;
+          const facts=await hostFacts(pid,assets,ctx,omp,true);
+          trace.sidecar.filetimeMatches=procStart===undefined?null:facts.parentStart===procStart;
           trace.companions=facts.children.length;
           const child=facts.children[0];
-          if (facts.children.length===1&&samePath(child.path,assets.cli)&&exactTs(child.start)&&Number.isSafeInteger(child.id)&&child.id>0) {
+          if (facts.children.length===1&&child.rightImage===true&&exactTs(child.start)&&Number.isSafeInteger(child.id)&&child.id>0) {
             childFacts=facts;
           }
         } catch(e) { trace.companionCheck=String(e?.message??e).slice(0,240); }
@@ -533,7 +540,7 @@ async function onceSample(base,assets,hub,kind,omp) {
       if (proc.child.stdin && !proc.child.stdin.destroyed) proc.child.stdin.end();
       await stop(proc,8000);
     }
-    if (childFacts) await childGone(childFacts.children[0],ctx);
+    if (childFacts) await childGone(childFacts.children[0],assets,ctx);
     if (sidecar) {
       let removed=false;
       try { await access(sidecar); } catch(e) { if(e.code!=='ENOENT') throw e; removed=true; }
@@ -545,7 +552,7 @@ async function onceSample(base,assets,hub,kind,omp) {
 
 function stats(samples) {
   const good=samples.filter(x=>x.ok);
-  const metrics=['readyMs','toolsMs','wsOnlineMs','hubReadyMs','hubToWsMs'];
+  const metrics=['readyMs','toolsMs','wsOnlineMs','readyToToolsMs','readyToWsMs','hubReadyMs','hubToWsMs'];
   return {n:samples.length,pass:good.length,fail:samples.length-good.length,metrics:
     Object.fromEntries(metrics.map(k=>[k,summary(good.map(x=>x[k]).filter(x=>x!==null))]))};
 }
@@ -616,12 +623,12 @@ async function main(f) {
       hubs.push(h); warm[arm]=h; await h.begin();
     }
     for(let n=1;n<=warmN;n++){
-      for(const arm of n%2 ? ['A','B'] : ['B','A']) await record(arm,'warm-hub',n,warm[arm]);
+      for(const arm of n%2===(f.smoke?1:0) ? ['A','B'] : ['B','A']) await record(arm,'warm-hub',n,warm[arm]);
     }
     for(let n=1;n<=legacyN;n++) await record('B','legacy-config',n,warm.B);
     for(const h of hubs.splice(0)) await cleanup(h);
     for(let n=1;n<=coldN;n++){
-      for(const arm of n%2 ? ['A','B'] : ['B','A']){
+      for(const arm of n%2 ? ['B','A'] : ['A','B']){
         const h=await makeHub(root,assets[arm],'fresh-'+arm);
         hubs.push(h);
         try {await record(arm,'fresh-hub',n,h);} finally {hubs.pop(); await cleanup(h);}
@@ -646,10 +653,11 @@ async function main(f) {
     omp:{version:'19.6.0',sha256:OMP_PIN}, pins:PINS, inputs:{A:{version:a.version,sha:a.sha},B:{version:b.version,sha:b.sha}},
     conditions:{
       pollMs:POLL_MS,warmPairs:warmN,freshHubPairs:coldN,legacyConfigSamples:legacyN,
-      phase:'Fresh OMP process; warm Hub is already ready. Fresh Hub is newly started with an empty database before OMP; not a reboot/OS cold cache or default auto-start.',
-      tools:'OMP v1 get_state after session_start; exact built-in tool names from top-level or the default mounted command catalog. No prompts recorded or model calls.',
+      phase:'Fresh OMP process using the same pre-read executable; the timed campaign follows functional smoke and alternates arm order. Warm Hubs are ready; the fresh Hub starts with an empty database, not an OS reboot or default auto-start.',
+      tools:'OMP v1 get_state after session_start; exact OAB tool names from top-level or the default mounted command catalogs. No prompts recorded, commands invoked, or model calls.',
+      config:'Same native loader disabled on both arms: A pre-fix generated entry receives enabled:false only in this fixture; B generated it. Legacy control only removes B native owner marker. No OMP tool settings changed.',
       endpoint:'First polling observation of healthy, bound, wsConnected exact OMP registration, verified against native RPC ID.',
-      verification:'Independent PowerShell exact FILETIME, owned read-only pipe ping, and one persistent MCP companion outside timed path.',
+      verification:'Independent Python/Win32 exact FILETIME and one persistent direct companion, plus bound named pipe and no extra fixture registration. All out of the timed path.',
     },
     summary:grouped,samples:records,errors:orchestration,
   };
