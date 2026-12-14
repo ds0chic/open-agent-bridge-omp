@@ -20,7 +20,7 @@
 - **打过补丁的** Herdr 桌面版 v0.1.21：以 [官方 App v0.1.21](https://github.com/herdrdev/herdr-app/releases/tag/v0.1.21) 的提交 `4e6c8b3b3a146925aeae9069d4c06d328c2c44a1` 为基线，在独立的 Herdr App 源码检出中应用 `git am <本目录>/patches/*.patch` 后构建。补丁提供 `herdr-ui` 模块；官方二进制缺少该模块，不能加载 `colby-tabs`。未启用上游发布配置的常规源码构建，不会自动更新 App 或 Core。
 - 兼容同代协议及所需方法的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。Herdr App v0.1.21 声明的最低 Core 版本为 v0.1.11；应用补丁不会安装或升级 Core。
 - PowerShell 7（`pwsh.exe`），供「全部关闭」使用。
-- 本仓库已编译：在仓库根目录运行 `pnpm install`、`pnpm build`。
+- 准备同一次 Windows OAB V2 构建的 `dist/bin/oab.exe` 和 `dist/bin/oab-server.exe`（可从匹配的 GitHub 构建产物解包）。安装脚本不会构建后端，也不需要 Panel。
 - 使用 relay 时需要：Python 3.13 用户安装（`%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe`，见 `mods/colby-side/bridge/relay.js`），以及能免密登录 VPS 的 SSH 私钥。
 
 ## 安装
