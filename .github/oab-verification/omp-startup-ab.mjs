@@ -588,7 +588,7 @@ function redact(text,root,assets,omp) {
 async function generationDiagnostics(root,b,omp) {
   const report=[];
   const script=await readFile(fileURLToPath(new URL('./omp-generation-probe.ts',import.meta.url)));
-  for(const mode of ['execFile','closed-stdin','spawn-marked']) {
+  for(const [pair,mode] of [[1,'cmdlet'],[1,'dotnet'],[2,'dotnet'],[2,'cmdlet']]) {
     const folder=await mkdtemp(join(root,'probe-'+mode+'-'));
     const project=join(folder,'project');
     const env=makeEnv(folder,'http://127.0.0.1:1','fixture-probe-'+randomUUID());
@@ -598,7 +598,7 @@ async function generationDiagnostics(root,b,omp) {
       .map(dir=>mkdir(dir,{recursive:true})));
     await writeFile(join(env.PI_CODING_AGENT_DIR,'models.yml'),providerCfg);
     await writeFile(ext,script,{flag:'wx'});
-    if (mode==='execFile') {
+    if (report.length===0) {
       // Exercise the single Python path and creation API in the scrubbed fixture environment.
       const sameHost=await hostFacts(process.pid,b,{env,folder},process.execPath,true);
       assert(exactTs(sameHost.parentStart),'Independent oracle fixture preflight failed');
@@ -606,7 +606,7 @@ async function generationDiagnostics(root,b,omp) {
     const ctl=new AbortController(), rpcTrace={};
     let proc, ownedStopOk=false;
     const deadline=setTimeout(()=>ctl.abort(new Error('Owned fixture RPC did not become ready')),TIMEOUT_MS);
-    const out={mode};
+    const out={pair,mode};
     try {
       const t0=performance.now();
       proc=start(omp,['--mode','rpc','--no-ui','--offline','--provider','oab-fixture','--model','fixture',
@@ -678,13 +678,13 @@ async function main(f) {
       await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:200});
       cleanupOk=true;
     }
-    const diagnostic={mode:'owned Windows PowerShell phase diagnostic, not a benchmark',pins:PINS,
+    const diagnostic={mode:'owned Windows PowerShell cmdlet vs direct .NET phase diagnostic, not a benchmark',pins:PINS,
       omp:{version:'19.6.0',sha256:OMP_PIN}, exactStage:{A:a.sha,B:b.sha}, deadlineMs:15000, cleanupOk, probes};
     const text=JSON.stringify(diagnostic,null,2)+'\n';
     if(output) await writeFile(output,text,{flag:'wx'});
     process.stdout.write(text);
     // A timeout or empty output is a useful observed outcome, not a passed product gate.
-    if(probes.length!==3 || probes.some(x=>!x.ownedStopOk||!x.proof||x.error||x.filetimeMatches===false)) process.exitCode=1;
+    if(probes.length!==4 || probes.some(x=>!x.ownedStopOk||!x.proof||x.error||x.filetimeMatches===false)) process.exitCode=1;
     return;
   }
   const assets={A:a,B:b}, records=[], hubs=[], orchestration=[];

@@ -1,0 +1,88 @@
+name: OAB retained Windows Process cmdlet versus direct .NET diagnostic
+
+on:
+  push:
+    branches: [ci/oab-v2.1.0-generation-dotnet-16740272966]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VERSION: '2.1.0'
+  CANDIDATE: 1ea2e912f62d2246e7c282d390e2e4524ed36676
+  ARTIFACT_ID: '16740272966'
+  ARTIFACT_SHA: 7266cf9ccb03321bc9c96f5ff4d1094afbfeb5ea13fc1442f4136902b2b4601f
+  BUILD_RUN: '49265414888'
+  BUILD_VERIFIER: 2a487e960cb186cf084577cf440b1eb730fcf35a
+
+jobs:
+  retained-artifact:
+    name: Windows x64 owned OMP diagnostic using retained A/B
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: verifier
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.24.0
+      - name: Verify test harness helpers and download exact retained builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'ds0chic/open-agent-bridge-omp') { throw 'Wrong source repository' }
+          node verifier/.github/oab-verification/omp-startup-ab.mjs --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Verifier self-test failed' }
+          $apiRoot = 'https://api.github.com/repos/ds0chic/open-agent-bridge-omp'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          $run = Invoke-RestMethod -Uri "$apiRoot/actions/runs/$env:BUILD_RUN" -Headers $headers -TimeoutSec 25
+          if ($run.id -ne [long]$env:BUILD_RUN -or $run.head_sha -ne $env:BUILD_VERIFIER -or $run.path -ne '.github/workflows/oab-v210-omp-compat-verification.yml' -or $run.event -ne 'push') { throw 'Wrong originating workflow' }
+          $api = "$apiRoot/actions/artifacts/$env:ARTIFACT_ID"
+          $artifact = Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 25
+          if ($artifact.id -ne [long]$env:ARTIFACT_ID -or $artifact.workflow_run.id -ne $run.id -or $artifact.expired -or $artifact.name -ne 'oab-v2.1.0-windows-omp-corrected-ab' -or $artifact.digest -ne "sha256:$env:ARTIFACT_SHA" -or $artifact.size_in_bytes -ne 37105416) { throw 'Wrong originating artifact' }
+          $zip = Join-Path $env:RUNNER_TEMP 'oab-pinned-stage.zip'
+          # PowerShell strips Authorization on redirects by default; do not preserve it.
+          Invoke-WebRequest -Uri "$api/zip" -Headers $headers -OutFile $zip -TimeoutSec 180
+          if ((Get-Item -LiteralPath $zip).Length -ne 37105416 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:ARTIFACT_SHA) { throw 'Retained stage archive bytes differ' }
+          Expand-Archive -LiteralPath $zip -DestinationPath stage
+          $a = Get-Content -LiteralPath stage/a/BUILD-PROOF.json -Raw | ConvertFrom-Json
+          $b = Get-Content -LiteralPath stage/b/BUILD-PROOF.json -Raw | ConvertFrom-Json
+          if ($a.commit -ne 'bb47b204e86b7620a51d6d5f862af84849b249e3' -or $a.version -ne '2.0.2' -or $b.commit -ne $env:CANDIDATE -or $b.version -ne $env:VERSION) { throw 'Exact source versions absent in manifests' }
+          Write-Output "Verified archive: $env:ARTIFACT_ID $env:ARTIFACT_SHA, $($a.commit) to $($b.commit), no compilation"
+      - name: Download only the pinned official OMP Windows x64 binary
+        run: |
+          $omp = Join-Path $env:RUNNER_TEMP 'omp-v19.6.0-windows-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw "OMP SHA-256 mismatch" }
+          "PINNED_OMP=$omp" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Select and preflight exactly one hosted Python executable
+        run: |
+          $python = Get-Command python -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+          if (-not ($python -is [string]) -or -not [IO.Path]::IsPathFullyQualified($python) -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Expected one real Python executable' }
+          & $python -c "import ctypes,sys; assert sys.platform == 'win32'; print(sys.version.split()[0])"
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted Python preflight failed' }
+          "OAB_PROOF_PYTHON=$python" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Compare two fixed own-process query paths, no benchmark
+        run: |
+          New-Item -ItemType Directory -Path proof | Out-Null
+          Copy-Item -LiteralPath stage/a/BUILD-PROOF.json -Destination proof/a-build.json
+          Copy-Item -LiteralPath stage/b/BUILD-PROOF.json -Destination proof/b-build.json
+          $proofArgs = @('--a-root','stage/a','--b-root','stage/b','--a-manifest','proof/a-build.json','--b-manifest','proof/b-build.json','--omp',$env:PINNED_OMP)
+          node verifier/.github/oab-verification/omp-startup-ab.mjs @proofArgs --generation-diagnostic --output proof/generation-diagnostic.json
+          $diagnosticCode=$LASTEXITCODE
+          if ($diagnosticCode -ne 0) { throw 'Generation diagnostic did not produce complete owned-data proof' }
+      - name: Retain owned fixture diagnostics only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.1.0-generation-dotnet-diagnostic
+          path: proof/*.json
+          if-no-files-found: ignore
+          retention-days: 14

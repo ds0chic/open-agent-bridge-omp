@@ -1,12 +1,12 @@
 // Synthetic extension for the exact hosted OMP/Bun diagnostics only.
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const DEADLINE = 15_000; // Same as corrected production fallback.
-const modes = ["execFile", "closed-stdin", "spawn-marked"];
+const modes = ["cmdlet", "dotnet"];
 
 function classify(e) {
   const code = typeof e?.code === "number" ? e.code
@@ -17,10 +17,21 @@ function classify(e) {
 
 async function observe(ps, mode) {
   // Never accept an externally supplied target PID or arbitrary command.
-  const query = "(Get-Process -Id " + process.pid + ").StartTime.ToUniversalTime().ToFileTimeUtc()";
-  const command = mode === "spawn-marked"
-    ? "[Console]::Out.WriteLine('oab-probe-entered'); " + query + "; [Console]::Out.WriteLine('oab-probe-returned')"
-    : query;
+  const obtain = mode === "cmdlet"
+    ? "$p = Get-Process -Id " + process.pid
+    : "$p = [System.Diagnostics.Process]::GetProcessById(" + process.pid + ")";
+  const command = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::Out.WriteLine('oab-probe-entered')",
+    obtain,
+    "[Console]::Out.WriteLine('oab-probe-process')",
+    "$start = $p.StartTime",
+    "[Console]::Out.WriteLine('oab-probe-starttime')",
+    "$value = $start.ToUniversalTime().ToFileTimeUtc()",
+    "[Console]::Out.WriteLine($value.ToString([System.Globalization.CultureInfo]::InvariantCulture))",
+    "[Console]::Out.WriteLine('oab-probe-returned')",
+    "$p.Dispose()",
+  ].join("; ");
   const args = ["-NoProfile", "-NonInteractive", "-Command", command];
   const start = performance.now(), phases = {};
   const mark = (name) => { phases[name] ??= Math.round((performance.now() - start) * 100) / 100; };
@@ -41,7 +52,9 @@ async function observe(ps, mode) {
       resolve({ mode, phases, callback, childError, exitCode, exitSignal, stderrBytes,
         stdoutBytes: Buffer.byteLength(stdout), runtimeBun: process.versions.bun ?? null,
         generationDigest: decimal ? createHash("sha256").update(decimal).digest("hex") : null,
-        entered: lines.includes("oab-probe-entered"), returned: lines.includes("oab-probe-returned") });
+        pidAssigned: Number.isSafeInteger(child?.pid),
+        entered: lines.includes("oab-probe-entered"), processObject: lines.includes("oab-probe-process"),
+        startTimeRead: lines.includes("oab-probe-starttime"), returned: lines.includes("oab-probe-returned") });
     };
     const timer = setTimeout(() => {
       mark("deadlineMs");
@@ -51,18 +64,11 @@ async function observe(ps, mode) {
       tail = setTimeout(done, 750);
     }, DEADLINE);
     try {
-      child = mode === "spawn-marked"
-        ? spawn(ps, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], signal: controller.signal })
-        : execFile(ps, args, { encoding: "utf8", windowsHide: true, maxBuffer: 4096,
-            timeout: DEADLINE, signal: controller.signal }, error => {
-            mark("callbackMs");
-            callback = classify(error);
-          });
-      if (mode === "closed-stdin") {
-        child.stdin?.on("error", () => mark("stdinErrorMs"));
-        child.stdin?.end();
-        mark("stdinClosedMs");
-      }
+      child = execFile(ps, args, { encoding: "utf8", windowsHide: true, maxBuffer: 4096,
+          timeout: DEADLINE, signal: controller.signal }, error => {
+          mark("callbackMs");
+          callback = classify(error);
+        });
       child.once("spawn", () => mark("spawnMs"));
       child.once("error", e => { mark("errorMs"); childError = classify(e); });
       child.stdout?.on("data", data => {
@@ -74,6 +80,8 @@ async function observe(ps, mode) {
           controller.abort();
         }
         if (stdout.includes("oab-probe-entered")) mark("enteredMs");
+        if (stdout.includes("oab-probe-process")) mark("processObjectMs");
+        if (stdout.includes("oab-probe-starttime")) mark("startTimeReadMs");
         if (stdout.includes("oab-probe-returned")) mark("returnedMs");
       });
       child.stderr?.on("data", data => { mark("firstStderrMs"); stderrBytes += Buffer.byteLength(data); });
