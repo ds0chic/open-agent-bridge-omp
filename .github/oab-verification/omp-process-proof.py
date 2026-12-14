@@ -11,6 +11,8 @@ if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
     raise SystemExit("Windows GitHub Actions fixture only")
 
 QUERY_LIMITED = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+SYNCHRONIZE = 0x00100000  # process wait only, not termination or memory access
+WAIT_OBJECT_0, WAIT_TIMEOUT = 0, 0x102
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE = c.c_void_p(-1).value
 NO_MORE_FILES = 18
@@ -34,6 +36,7 @@ def win(name, result, *args):
 
 close = win("CloseHandle", w.BOOL, w.HANDLE)
 open_process = win("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+wait = win("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
 get_times = win("GetProcessTimes", w.BOOL, w.HANDLE, *([c.POINTER(w.FILETIME)] * 4))
 get_image = win("QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))
 snapshot = win("CreateToolhelp32Snapshot", w.HANDLE, w.DWORD, w.DWORD)
@@ -43,24 +46,32 @@ next_ = win("Process32NextW", w.BOOL, w.HANDLE, c.POINTER(ProcessEntry))
 def filetime(t):
     return (t.dwHighDateTime << 32) | t.dwLowDateTime
 
+def exited(handle):
+    result = wait(handle, 0)
+    if result == WAIT_OBJECT_0:
+        return True
+    if result == WAIT_TIMEOUT:
+        return False
+    raise RuntimeError(f"process signal check failed ({c.get_last_error()})")
+
 def process(pid):
-    handle = open_process(QUERY_LIMITED, False, pid)
+    handle = open_process(QUERY_LIMITED | SYNCHRONIZE, False, pid)
     if not handle:
         code = c.get_last_error()
         if code in PROCESS_GONE:
             return None
         raise RuntimeError(f"owned process query failed ({code})")
     try:
+        if exited(handle):
+            return None
         born, dead, k, u = (w.FILETIME() for _ in range(4))
         if not get_times(handle, c.byref(born), c.byref(dead), c.byref(k), c.byref(u)):
             raise RuntimeError(f"get process times failed ({c.get_last_error()})")
-        if filetime(dead):
-            return None
         buf = c.create_unicode_buffer(32768)
         size = w.DWORD(len(buf))
         if not get_image(handle, 0, buf, c.byref(size)):
             raise RuntimeError(f"get owned executable path failed ({c.get_last_error()})")
-        return str(filetime(born)), buf.value
+        return None if exited(handle) else (str(filetime(born)), buf.value)
     finally:
         close(handle)
 
@@ -104,7 +115,7 @@ try:
         children = []
         for pid in owned_children(a.pid):
             child = process(pid)
-            if child is not None:
+            if child is not None and int(child[0]) >= int(parent[0]):
                 children.append({
                     "id": pid, "start": child[0], "rightImage": canon(child[1]) == canon(expected_child),
                 })

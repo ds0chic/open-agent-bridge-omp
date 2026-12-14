@@ -356,6 +356,12 @@ function exactRow(rows,pid,identity,sid) {
   assert(candidates.length<=1,'Duplicate OMP live registrations');
   return candidates[0];
 }
+function singleExactFixtureRow(rows,pid,identity,sid) {
+  assert(Array.isArray(rows),'Unexpected /agents reply');
+  const owned=rows.filter(row=>row.identity===identity);
+  assert.equal(owned.length,1,'Expected exactly one registration for the fresh fixture identity');
+  return exactRow(owned,pid,identity,sid);
+}
 async function independentProcess(args,ctx) {
   const python=process.env.OAB_PROOF_PYTHON;
   assert(python&&isAbsolute(python)&&/^python(?:3(?:\.\d+)?)?\.exe$/i.test(basename(python)),
@@ -496,8 +502,7 @@ async function onceSample(base,assets,hub,kind,omp) {
       const pong=await ownInboxPing(pid);
       assert(pong.status==='pong'&&pong.sid===rpc.sid,'Named pipe did not confirm the exact OMP session');
       const finalRows=await json(hub.url,route);
-      assert.equal(finalRows.length,1,'Found an extra registration for this owned fixture identity');
-      const finalRow=exactRow(finalRows,pid,ctx.identity,rpc.sid);
+      const finalRow=singleExactFixtureRow(finalRows,pid,ctx.identity,rpc.sid);
       assert.equal(finalRow?.agentId,online.row.agentId,'Owned exact registration changed during verification');
       proof={
         readyMs:rpc.readyMs, toolsMs:rpc.toolsMs, wsOnlineMs:online.at-t0,
@@ -682,6 +687,10 @@ if(flags.help){
   assert.equal(exactRow([{...row,wsConnected:false}],123,'test'),undefined);
   assert.equal(exactRow([row],123,'another'),undefined);
   assert.throws(()=>exactRow([row,row],123,'test'),/Duplicate/);
+  const retained={...row,identity:'different-old-sample',wsConnected:false};
+  assert.equal(singleExactFixtureRow([retained,row],123,'test','s'),row);
+  const duplicate={...row,pid:124,sessionStatus:'unbound',wsConnected:false};
+  assert.throws(()=>singleExactFixtureRow([retained,row,duplicate],123,'test','s'),/exactly one registration/);
   const name=TOOL_NAMES[0], tick='\x60';
   const exactCatalog=[
     '## More commands (help on demand)', '- '+tick+name+tick+' — fixture',
