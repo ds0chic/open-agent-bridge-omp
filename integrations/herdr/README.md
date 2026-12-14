@@ -13,12 +13,12 @@
 | `layouts/colby.json` | 从 v0.1.20 的 `main` 派生；保留 sheet 布局选项和官方 Changes。 |
 | `herdr-bridge/` | `relay.py`：随 herdr-core 运行 `bridge.py`（127.0.0.1:47000）、到 VPS 的 `ssh -R` 隧道，并保持 OAB registry(4999) 在线。 |
 
-`colby` 不再显示底部状态行。跨 Tab 拖放 pane（悬停 Tab 切过去再放下；放到 Tab 栏空白处新建 Tab）靠原生补丁，见下面的“前提”。
+`colby` 不再显示底部状态行。跨 Tab 拖放 pane（悬停 Tab 切过去再放下；放到 Tab 栏空白处新建 Tab）靠原生补丁，见下面的“前提”。 独立的 `colby-tabs` 保留自己的标签栏交互，不会被新版官方 `sheet-tabs` 替换。
 
 ## 前提
 
-- **打过补丁的** Herdr 桌面版 v0.1.20：在官方 herdr-app 的 `v0.1.20`（提交 `4db83ff`）上应用 `patches/` 里的补丁后构建（提供 `herdr-ui` 模块）：`git am <本目录>/patches/*.patch`。官方二进制上 `colby-tabs` 会报找不到 `herdr-ui`，Tab 栏无法加载。源码构建的应用不会自动更新（app 和 herdr-core 都不会）。
-- 兼容的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。
+- **打过补丁的** Herdr 桌面版 v0.1.21：以 [官方 App v0.1.21](https://github.com/herdrdev/herdr-app/releases/tag/v0.1.21) 的提交 `4e6c8b3b3a146925aeae9069d4c06d328c2c44a1` 为基线，在独立的 Herdr App 源码检出中应用 `git am <本目录>/patches/*.patch` 后构建。补丁提供 `herdr-ui` 模块；官方二进制缺少该模块，不能加载 `colby-tabs`。未启用上游发布配置的常规源码构建，不会自动更新 App 或 Core。
+- 兼容同代协议及所需方法的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。Herdr App v0.1.21 声明的最低 Core 版本为 v0.1.11；应用补丁不会安装或升级 Core。
 - PowerShell 7（`pwsh.exe`），供「全部关闭」使用。
 - 本仓库已编译：在仓库根目录运行 `pnpm install`、`pnpm build`。
 - 使用 relay 时需要：Python 3.13 用户安装（`%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe`，见 `mods/colby-side/bridge/relay.js`），以及能免密登录 VPS 的 SSH 私钥。

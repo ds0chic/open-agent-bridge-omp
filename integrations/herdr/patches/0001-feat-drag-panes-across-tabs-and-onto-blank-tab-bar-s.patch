@@ -1,4 +1,4 @@
-From 7611d11dcf2f6a337f8a81de74fcc024899acdd8 Mon Sep 17 00:00:00 2001
+From 7bce0087cc532cfb48acb4d3aab00c8703c0e364 Mon Sep 17 00:00:00 2001
 From: Herdr local sync <herdr-sync@localhost>
 Date: Mon, 7 Dec 2026 13:44:59 +0800
 Subject: [PATCH] feat: drag panes across tabs and onto blank tab bar space
@@ -35,7 +35,7 @@ index 440631b..98ea5f5 100644
          Ok(runtime)
      }
 diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
-index 9db5374..621d5ef 100644
+index 272d5f9..426f60d 100644
 --- a/defaults/AGENTS.md
 +++ b/defaults/AGENTS.md
 @@ -50,6 +50,10 @@ https://gpui-kit.com. The Herdr app carries its own copy with additions
@@ -67,7 +67,7 @@ index dbfb502..e5ef66c 100644
  See [security and privacy](security.md).
  
 diff --git a/src/main.rs b/src/main.rs
-index 59d36d3..599b0e3 100644
+index 87b64aa..68fb637 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -16,6 +16,7 @@ mod model;
@@ -309,10 +309,10 @@ index fcbe5c5..c200ae7 100644
      let _ = std::fs::remove_dir_all(frame_dir());
      for (path, bytes) in FRAME_MODS {
 diff --git a/src/mods/render_tests.rs b/src/mods/render_tests.rs
-index 6e27679..c9ed301 100644
+index 8a8a7f8..b17cac8 100644
 --- a/src/mods/render_tests.rs
 +++ b/src/mods/render_tests.rs
-@@ -572,7 +572,7 @@ fn describe_with_values(
+@@ -580,7 +580,7 @@ fn describe_with_values(
          .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
          .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
          .with_host_module(module(values, calls.clone()))?;
@@ -390,7 +390,7 @@ index 0000000..f25ea0c
 +    }
 +}
 diff --git a/src/window.rs b/src/window.rs
-index 6ee39e0..7ec1a46 100644
+index 6a83add..763a651 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -583,7 +583,7 @@ impl AppWindow {
@@ -402,7 +402,7 @@ index 6ee39e0..7ec1a46 100644
          if let (Some(runtime), Some(events)) = (&runtime, &file_events) {
              runtime.set_source_revision_provider(events.revision_provider());
          }
-@@ -4680,7 +4680,7 @@ impl AppWindow {
+@@ -4703,7 +4703,7 @@ impl AppWindow {
      /// dialogs and windows too (toasts close). Hidden copies start fresh when
      /// shown. Terminals, the core and the layout stay.
      fn restart_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -411,7 +411,7 @@ index 6ee39e0..7ec1a46 100644
              Ok(fresh) => fresh,
              Err(e) => {
                  tracing::error!("could not start a new script runtime: {e:#}");
-@@ -6240,7 +6240,7 @@ impl Render for AppWindow {
+@@ -6267,7 +6267,7 @@ impl Render for AppWindow {
              .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                  if ev.keystroke.key == "escape" {
                      if this.pane_drag.is_some() {
@@ -420,7 +420,7 @@ index 6ee39e0..7ec1a46 100644
                          cx.stop_propagation();
                      } else if cx.stop_active_drag(window) {
                          cx.stop_propagation();
-@@ -9065,6 +9065,7 @@ export default class Probe extends View {
+@@ -9092,6 +9092,7 @@ export default class Probe extends View {
      }
  
      include!("window/pane_size_tests.rs");
@@ -733,6 +733,5 @@ index 0000000..1aba40a
 +        cx.update(|window, cx| window.draw(cx).clear(cx));
 +    }
 +}
--- 
-2.54.0.windows.1
 
+base-commit: 4e6c8b3b3a146925aeae9069d4c06d328c2c44a1
