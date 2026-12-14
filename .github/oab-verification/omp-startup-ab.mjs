@@ -1,14 +1,14 @@
 // Windows native GitHub CI: matched A/B of the installed OMP extension, no prompts.
 // Inputs: the two built bin/ + tracked connectors/ packages and their CI manifests.
 // OMP 19.6.0 RPC ready is BEFORE extension startup. An ordinary get_state is processed
-// AFTER session_start and exposes both the real native session ID and dumpTools.
+// AFTER session_start and exposes the native session ID and both tool surfaces.
 // No outbound message, model call, real profile, device, auth or Tailscale is used.
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { arch, release, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, parse, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -243,7 +243,37 @@ async function prepare(base,assets,hub,kind) {
   return {folder,project,env,ext};
 }
 
-function observeOmp(proc,t0,signal) {
+// Pinned OMP 19.6.0 exposes top-level tools in dumpTools, but by default
+// mounts discoverable extension/MCP tools in the generated command catalog.
+// Inspect exact names only. Never record the prompt, command summaries, or raw frame.
+function availableTools(dumpTools, systemPrompt) {
+  const top = new Set(Array.isArray(dumpTools) ? dumpTools.map(x=>x?.name) : []);
+  const blocks = typeof systemPrompt==='string' ? [systemPrompt]
+    : Array.isArray(systemPrompt) ? systemPrompt.filter(x=>typeof x==='string') : [];
+  const lines=blocks.join('\n').split(/\r?\n/);
+  const found=[];
+  for(let i=0;i<lines.length;i++) {
+    if(lines[i].trim()!=='## More commands (help on demand)') continue;
+    const section=[];
+    for(let j=i+1;j<lines.length;j++) {
+      const line=lines[j].trim();
+      if(line==='Run \x60<tool-name> --help\x60 before first use.') {
+        found.push(...section); break;
+      }
+      if(/^#{1,6}\s/.test(line)) break;
+      const row=/^-\s+\x60([A-Za-z0-9_]+)\x60\s+—\s+/.exec(line);
+      if(row) section.push(row[1]);
+    }
+  }
+  const mounted=new Set(found);
+  return {
+    topLevel:TOOL_NAMES.filter(n=>top.has(n)),
+    mounted:TOOL_NAMES.filter(n=>mounted.has(n)),
+    missing:TOOL_NAMES.filter(n=>!top.has(n)&&!mounted.has(n)),
+  };
+}
+
+function observeOmp(proc,t0,signal,trace) {
   return new Promise((done,fail)=>{
     const child=proc.child;
     const rl=createInterface({input:child.stdout,crlfDelay:Infinity});
@@ -257,24 +287,26 @@ function observeOmp(proc,t0,signal) {
     };
     const onAbort=()=>finish(signal.reason ?? new Error('OMP observation cancelled'));
     signal.addEventListener('abort',onAbort,{once:true});
-    proc.closed.then(()=>finish(new Error('OMP closed before state proof: ' + proc.code + '\n' + proc.stderr)));
+    proc.closed.then(()=>finish(new Error('OMP closed before state proof: '+proc.code)));
     child.stdin.on('error',e=>finish(e));
     rl.on('line',line=>{
       try {
-        const frame=JSON.parse(line);
+        let frame;
+        try { frame=JSON.parse(line); } catch { throw new Error('Invalid OMP RPC frame (contents not retained)'); }
         if (frame.type==='ready' && !sent) {
-          readyAt=performance.now(); sent=true;
+          readyAt=performance.now(); sent=true; trace.readyMs=readyAt-t0;
           assert.equal(frame.protocolVersion,1,'Expected OMP JSONL v1');
           child.stdin.write(JSON.stringify({id,type:'get_state'})+'\n');
         } else if (frame.type==='response' && frame.id===id) {
           assert(frame.success===true && frame.command==='get_state','OMP get_state rejected');
-          const {sessionId, dumpTools, model}=frame.data;
+          trace.stateMs=performance.now()-t0;
+          const {sessionId, dumpTools, systemPrompt, model}=frame.data;
           assert(typeof sessionId==='string' && sessionId.length>0,'Missing real OMP session ID');
           assert.equal(model?.provider,'oab-fixture','OMP selected a nonfixture provider');
           assert.equal(model?.id,'fixture','OMP selected a nonfixture model');
-          const names = new Set(dumpTools?.map(x=>x.name));
-          for(const tool of TOOL_NAMES) assert(names.has(tool),'Missing OAB tool: ' + tool);
-          finish(null,{sid:sessionId,readyMs:readyAt-t0,toolsMs:performance.now()-t0});
+          const inventory=availableTools(dumpTools,systemPrompt);
+          trace.inventory=inventory;
+          finish(null,{sid:sessionId,readyMs:readyAt-t0,toolsMs:trace.stateMs,inventory});
         }
       } catch (error) { finish(error); }
     });
@@ -288,7 +320,7 @@ function exactRow(rows,pid,identity,sid) {
   assert(candidates.length<=1,'Duplicate OMP live registrations');
   return candidates[0];
 }
-async function psFacts(pid,assets,ctx) {
+async function psFacts(pid,assets,ctx,diagnostic=false) {
   assert(Number.isSafeInteger(pid) && pid>0,'Invalid fixture PID');
   const ps=join(ctx.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
   const commandText=[
@@ -305,10 +337,13 @@ async function psFacts(pid,assets,ctx) {
   ].join('\n');
   const result=JSON.parse((await command(ps,['-NoProfile','-NonInteractive','-Command',commandText],ctx.env,ctx.folder)).stdout);
   assert(exactTs(result.parentStart),'Independent PS FILETIME truncated or invalid');
-  assert.equal(result.children.length,1,'Expected exactly one persistent MCP companion');
+  assert(Array.isArray(result.children));
+  if (!diagnostic) assert.equal(result.children.length,1,'Expected exactly one persistent MCP companion');
   const child=result.children[0];
-  assert(samePath(child.path,assets.cli),'Unexpected companion executable');
-  assert(exactTs(child.start) && Number.isSafeInteger(child.id) && child.id>0);
+  if (result.children.length===1 && !diagnostic) {
+    assert(samePath(child.path,assets.cli),'Unexpected companion executable');
+    assert(exactTs(child.start) && Number.isSafeInteger(child.id) && child.id>0);
+  }
   return result;
 }
 async function childGone(child,ctx) {
@@ -322,8 +357,66 @@ async function childGone(child,ctx) {
   await command(ps,['-NoProfile','-NonInteractive','-Command',commandText],ctx.env,ctx.folder);
 }
 
+function ownInboxPing(pid) {
+  assert(Number.isSafeInteger(pid) && pid>0);
+  return new Promise(resolve=>{
+    const socket=createConnection('\\\\.\\pipe\\open-agent-bridge-inbox-'+pid);
+    let data='';
+    const finish=result=>{socket.destroy();resolve(result);};
+    socket.setTimeout(750,()=>finish({status:'timeout'}));
+    socket.on('error',e=>finish({status:'unavailable',code:e.code??null}));
+    socket.on('connect',()=>socket.write('{"type":"ping"}\n'));
+    socket.on('data',chunk=>{
+      data+=chunk;
+      const idx=data.indexOf('\n');
+      if(data.length>4096) return finish({status:'too-large'});
+      if(idx<0) return;
+      try {
+        const msg=JSON.parse(data.slice(0,idx));
+        finish({status:msg.type==='pong'?'pong':'not-pong',sid:typeof msg.sessionId==='string'?msg.sessionId:null});
+      } catch { finish({status:'invalid'}); }
+    });
+    socket.on('end',()=>finish({status:'ended'}));
+    socket.on('close',()=>resolve({status:'closed'}));
+  });
+}
+async function sidecarFacts(path,pid,expectedSid) {
+  if(!path) return {status:'not-started'};
+  try {
+    const h=await open(path,'r');
+    try {
+      const buff=Buffer.alloc(8193);
+      const {bytesRead}=await h.read(buff,0,buff.length,0);
+      if(bytesRead===buff.length) return {status:'too-large'};
+      const parsed=JSON.parse(buff.subarray(0,bytesRead).toString('utf8'));
+      return {status:'present',rightPid:parsed.pid===pid,exactFiletime:exactTs(parsed.procStart),
+        procStart:typeof parsed.procStart==='string'?parsed.procStart:undefined,
+        hasSessionId:typeof parsed.sessionId==='string'&&parsed.sessionId.length>0,
+        rightSession:expectedSid===undefined?null:parsed.sessionId===expectedSid,
+        rightDomain:parsed.pidDomain==='win32:oab-omp-fixture'};
+    } finally { await h.close(); }
+  } catch(e) { return {status:e.code==='ENOENT'?'absent':'unavailable',code:e.code??null}; }
+}
+async function fixtureLogTail(path) {
+  try {
+    const h=await open(path,'r');
+    try {
+      const {size}=await h.stat(), buff=Buffer.alloc(1500);
+      const {bytesRead}=await h.read(buff,0,buff.length,Math.max(0,size-buff.length));
+      return buff.subarray(0,bytesRead).toString('utf8');
+    } finally { await h.close(); }
+  } catch { return ''; }
+}
+function safeDiagnosticLines(input) {
+  return String(input??'').split(/\r?\n/).filter(line=>line.trim())
+    .filter(line=>!/authorization|api[_ -]?key|token|secret|systemPrompt/i.test(line))
+    .filter(line=>/open-agent-bridge|bridge|server|error|panic|fail|WS|websocket|starting|started|invalid/i.test(line))
+    .slice(-8).map(line=>line.slice(0,300));
+}
+
 async function onceSample(base,assets,hub,kind,omp) {
-  let proc, ctx, childFacts, signal, sidecar, proof, err;
+  let proc, ctx, childFacts, signal, sidecar, proof, err, rpc;
+  const trace={rpc:{},registry:{polls:0,maxRows:0,matchingPid:0,matchingPidAndSession:0,bound:0,ws:0}};
   const ctrl=new AbortController();
   try {
     ctx=await prepare(base,assets,hub,kind);
@@ -336,32 +429,82 @@ async function onceSample(base,assets,hub,kind,omp) {
         '--trusted-extension',ctx.ext],ctx.env,ctx.project,'pipe');
       const pid=proc.child.pid;
       ensureRunning(proc,'OMP');
+      sidecar=join(ctx.env.XDG_RUNTIME_DIR,'open-agent-bridge','omp-session-'+pid+'.json');
       const route='/agents?entryType=client&identity='+hub.identity;
-      const [rpc, online]=await Promise.all([
-        observeOmp(proc,t0,signal),
+      const [rpcObserved, onlineObserved]=await Promise.allSettled([
+        observeOmp(proc,t0,signal,trace.rpc).then(result=>{rpc=result;return result;}),
         until('OMP exact bound and WS online',t0+TIMEOUT_MS,async()=>{
           ensureRunning(proc,'OMP');
-          const row=exactRow(await json(hub.url,route),pid,hub.identity);
-          if (row) return {row,at:performance.now()};
+          const rows=await json(hub.url,route);
+          assert(Array.isArray(rows),'Unexpected /agents reply');
+          const candidate=rows.filter(x=>x.pid===pid && x.identity===hub.identity);
+          trace.registry.polls++;
+          trace.registry.maxRows=Math.max(trace.registry.maxRows,rows.length);
+          trace.registry.matchingPid=Math.max(trace.registry.matchingPid,candidate.length);
+          trace.registry.matchingPidAndSession=Math.max(trace.registry.matchingPidAndSession,
+            candidate.filter(x=>rpc&&x.session?.id===rpc.sid).length);
+          trace.registry.bound=Math.max(trace.registry.bound,candidate.filter(x=>x.sessionStatus==='bound').length);
+          trace.registry.ws=Math.max(trace.registry.ws,candidate.filter(x=>x.wsConnected===true).length);
+          const row=exactRow(rows,pid,hub.identity);
+          if (row) { const at=performance.now(); trace.registry.onlineMs=at-t0; return {row,at}; }
         },signal),
       ]);
+      const rpcFailed=rpcObserved.status==='rejected', wsFailed=onlineObserved.status==='rejected';
+      if(rpcFailed||wsFailed) {
+        throw new Error([rpcFailed&&'RPC: '+String(rpcObserved.reason?.message??rpcObserved.reason),
+          wsFailed&&'WS: '+String(onlineObserved.reason?.message??onlineObserved.reason)]
+          .filter(Boolean).join('; '));
+      }
+      const online=onlineObserved.value;
+      assert(rpc.inventory.missing.length===0,'Missing expected OAB capabilities: '+rpc.inventory.missing.join(', '));
       assert.equal(online.row.session.id,rpc.sid,'WS registration is not the actual OMP native session');
       assert(online.row.agentId && samePath(online.row.projectPath,ctx.project),'WS registration escaped the test project');
-      sidecar=join(ctx.env.XDG_RUNTIME_DIR,'open-agent-bridge','omp-session-'+pid+'.json');
       const binding=JSON.parse(await readFile(sidecar,'utf8'));
       assert.equal(binding.pid,pid); assert.equal(binding.sessionId,rpc.sid);
       assert.equal(binding.pidDomain,'win32:oab-omp-fixture');
       assert(exactTs(binding.procStart),'OMP emitted invalid exact FILETIME');
       childFacts=await psFacts(pid,assets,ctx);
       assert.equal(binding.procStart,childFacts.parentStart,'OMP FILETIME did not match independent OS evidence');
+      const pong=await ownInboxPing(pid);
+      assert(pong.status==='pong'&&pong.sid===rpc.sid,'Named pipe did not confirm the exact OMP session');
       proof={
         readyMs:rpc.readyMs, toolsMs:rpc.toolsMs, wsOnlineMs:online.at-t0,
         hubReadyMs:kind==='fresh-hub'?hub.readyAt-hub.startAt:null,
         hubToWsMs:kind==='fresh-hub'?online.at-hub.startAt:null,
-        exactIdMatch:true, filetimeMatches:true, oneCompanion:true,
+        exactIdMatch:true, filetimeMatches:true, oneCompanion:true, namedPipeMatches:true,
+        inventory:rpc.inventory,
       };
     } finally { clearTimeout(timer); ctrl.abort(); }
-  } catch(e) { err=e; }
+  } catch(e) {
+    err=e;
+    if (proc?.child.pid && ctx) {
+      const pid=proc.child.pid;
+      const [record,ping,mcpLog]=await Promise.all([
+        sidecarFacts(sidecar,pid,rpc?.sid),
+        proc.ended?{status:'exited'}:ownInboxPing(pid),
+        fixtureLogTail(join(ctx.env.HOME,'.omp','agent','logs','open-agent-bridge.log')),
+      ]);
+      const {procStart,...sidecarTrace}=record;
+      trace.sidecar=sidecarTrace;
+      trace.pipe={status:ping.status,code:ping.code??null,
+        matchesSession:rpc===undefined?null:ping.sid===rpc.sid};
+      trace.ompStderr=safeDiagnosticLines(proc.stderr);
+      trace.mcpStderr=safeDiagnosticLines(mcpLog);
+      trace.hubStderr=safeDiagnosticLines(hub.process?.stderr);
+      trace.ompExited=proc.ended;
+      if (!proc.ended && record.exactFiletime && !childFacts) {
+        try {
+          const facts=await psFacts(pid,assets,ctx,true);
+          trace.sidecar.filetimeMatches=facts.parentStart===procStart;
+          trace.companions=facts.children.length;
+          const child=facts.children[0];
+          if (facts.children.length===1&&samePath(child.path,assets.cli)&&exactTs(child.start)&&Number.isSafeInteger(child.id)&&child.id>0) {
+            childFacts=facts;
+          }
+        } catch(e) { trace.companionCheck=String(e?.message??e).slice(0,240); }
+      }
+    }
+  }
   try {
     if (proc) {
       if (proc.child.stdin && !proc.child.stdin.destroyed) proc.child.stdin.end();
@@ -374,7 +517,7 @@ async function onceSample(base,assets,hub,kind,omp) {
       assert(removed,'Owned OMP session sidecar remained after graceful EOF');
     }
   } catch(e) { err ??= e; }
-  return err ? {ok:false,error:String(err?.message ?? err)} : {ok:true,...proof};
+  return err ? {ok:false,error:String(err?.message ?? err),trace} : {ok:true,...proof};
 }
 
 function stats(samples) {
@@ -431,6 +574,12 @@ async function main(f) {
   const record = async (arm,kind,pair,hub) => {
     const result=await onceSample(root,assets[arm],hub,kind,omp);
     if(result.error) result.error=redact(result.error,root,assets,omp);
+    if (result.trace) {
+      for (const key of ['ompStderr','mcpStderr','hubStderr']) {
+        result.trace[key]=result.trace[key]?.map(line=>redact(line,root,assets,omp));
+      }
+      if(result.trace.companionCheck) result.trace.companionCheck=redact(result.trace.companionCheck,root,assets,omp);
+    }
     records.push({arm,kind,pair,...result});
     process.stderr.write(arm+' '+kind+' '+pair+': '+(result.ok?'pass':'failed '+result.error)+'\n');
   };
@@ -472,9 +621,9 @@ async function main(f) {
     conditions:{
       pollMs:POLL_MS,warmPairs:warmN,freshHubPairs:coldN,legacyConfigSamples:legacyN,
       phase:'Fresh OMP process; warm Hub is already ready. Fresh Hub is newly started with an empty database before OMP; not a reboot/OS cold cache or default auto-start.',
-      tools:'OMP v1 get_state after session_start and OAB tool list observed; not prompt latency.',
+      tools:'OMP v1 get_state after session_start; exact built-in tool names from top-level or the default mounted command catalog. No prompts recorded or model calls.',
       endpoint:'First polling observation of healthy, bound, wsConnected exact OMP registration, verified against native RPC ID.',
-      verification:'Independent PowerShell exact FILETIME and one persistent MCP companion outside timed path.',
+      verification:'Independent PowerShell exact FILETIME, owned read-only pipe ping, and one persistent MCP companion outside timed path.',
     },
     summary:grouped,samples:records,errors:orchestration,
   };
@@ -496,5 +645,16 @@ if(flags.help){
   assert.equal(exactRow([{...row,wsConnected:false}],123,'test'),undefined);
   assert.equal(exactRow([row],123,'another'),undefined);
   assert.throws(()=>exactRow([row,row],123,'test'),/Duplicate/);
+  const name=TOOL_NAMES[0], tick='\x60';
+  const exactCatalog=[
+    '## More commands (help on demand)', '- '+tick+name+tick+' — fixture',
+    'Run '+tick+'<tool-name> --help'+tick+' before first use.',
+  ].join('\n');
+  assert.deepEqual(availableTools([],exactCatalog).mounted,[name]);
+  assert.deepEqual(availableTools([],['another block',exactCatalog]).mounted,[name]);
+  assert.deepEqual(availableTools([],'# Elsewhere\n- '+tick+name+tick+' — fixture').mounted,[]);
+  assert.deepEqual(availableTools([],exactCatalog.replace(name,name+'_different')).mounted,[]);
+  assert.deepEqual(availableTools([{name}],null).topLevel,[name]);
+  assert.deepEqual(availableTools([],exactCatalog.replace('More commands','Other text')).missing,TOOL_NAMES);
   console.log('self-test: OK (only deterministic pure helpers; no binaries)');
 } else await main(flags).catch(e=>{console.error(String(e?.message ?? e));process.exitCode=1;});
