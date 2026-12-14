@@ -456,7 +456,7 @@ function safeDiagnosticLines(input) {
 }
 
 async function onceSample(base,assets,hub,kind,omp) {
-  let proc, ctx, childFacts, signal, sidecar, proof, err, rpc;
+  let proc, ctx, childFacts, signal, sidecar, proof, err, rpc, cleanupError;
   const trace={rpc:{},registry:{polls:0,maxRows:0,matchingPid:0,matchingPidAndSession:0,bound:0,ws:0}};
   const ctrl=new AbortController();
   try {
@@ -561,8 +561,11 @@ async function onceSample(base,assets,hub,kind,omp) {
       try { await access(sidecar); } catch(e) { if(e.code!=='ENOENT') throw e; removed=true; }
       assert(removed,'Owned OMP session sidecar remained after graceful EOF');
     }
-  } catch(e) { err ??= e; }
-  return err ? {ok:false,error:String(err?.message ?? err),trace} : {ok:true,...proof};
+  } catch(e) {
+    cleanupError=String(e?.message??e).slice(0,1000);
+    err ??= e;
+  }
+  return err ? {ok:false,error:String(err?.message ?? err),trace,cleanupError} : {ok:true,...proof};
 }
 
 function stats(samples) {
@@ -601,7 +604,7 @@ function finalSmokeGate(records, orchestration) {
     managedB:proves('B','warm-hub',[1]),
     legacyB:proves('B','legacy-config',[1,2]),
     baselineVerified:proves('A','warm-hub',[1]),
-    cleanupOk:orchestration.length===0,
+    cleanupOk:orchestration.length===0&&records.every(r=>r.cleanupError===undefined),
   };
 }
 
@@ -636,6 +639,7 @@ async function main(f) {
   const record = async (arm,kind,pair,hub) => {
     const result=await onceSample(root,assets[arm],hub,kind,omp);
     if(result.error) result.error=redact(result.error,root,assets,omp);
+    if(result.cleanupError!==undefined) result.cleanupError=redact(result.cleanupError,root,assets,omp);
     if (result.trace) {
       for (const key of ['ompStderr','mcpStderr','hubStderr']) {
         result.trace[key]=result.trace[key]?.map(line=>redact(line,root,assets,omp));
@@ -747,5 +751,6 @@ if(flags.help){
   assert.equal(finalSmokeGate([a,b,legacy1,{...legacy2,filetimeMatches:false}],[]).legacyB,false);
   assert.equal(finalSmokeGate([a,b,legacy1,legacy1],[]).legacyB,false);
   assert.equal(finalSmokeGate([a,b,legacy1,legacy2],['owned cleanup failure']).cleanupOk,false);
+  assert.equal(finalSmokeGate([{...a,ok:false,cleanupError:'owned sidecar retained'},b,legacy1,legacy2],[]).cleanupOk,false);
   console.log('self-test: OK (only deterministic pure helpers; no binaries)');
 } else await main(flags).catch(e=>{console.error(String(e?.message ?? e));process.exitCode=1;});
