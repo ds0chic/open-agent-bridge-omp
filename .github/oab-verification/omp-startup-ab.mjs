@@ -253,7 +253,21 @@ function availableTools(dumpTools, systemPrompt) {
   const lines=blocks.join('\n').split(/\r?\n/);
   const found=[];
   for(let i=0;i<lines.length;i++) {
-    if(lines[i].trim()!=='## More commands (help on demand)') continue;
+    const heading=lines[i].trim();
+    if(heading==='## MCP Tool Commands') {
+      const mappings=[];
+      let documented=false;
+      for(let j=i+1;j<lines.length;j++) {
+        const line=lines[j].trim();
+        if(/^#{1,6}\s/.test(line)) break;
+        if(line.startsWith('Run each as a command with the bash tool.')) documented=true;
+        const row=/^-\s+([A-Za-z0-9_]+)\s+→\s+\x60([A-Za-z0-9_]+)\x60(?:\s+—\s+.+)?$/.exec(line);
+        if(row && row[2]==='mcp__open_agent_bridge_'+row[1]) mappings.push(row[2]);
+      }
+      if(documented) found.push(...mappings);
+      continue;
+    }
+    if(heading!=='## More commands (help on demand)') continue;
     const section=[];
     for(let j=i+1;j<lines.length;j++) {
       const line=lines[j].trim();
@@ -656,5 +670,10 @@ if(flags.help){
   assert.deepEqual(availableTools([],exactCatalog.replace(name,name+'_different')).mounted,[]);
   assert.deepEqual(availableTools([{name}],null).topLevel,[name]);
   assert.deepEqual(availableTools([],exactCatalog.replace('More commands','Other text')).missing,TOOL_NAMES);
+  const mcpCatalog=['## MCP Tool Commands','Run each as a command with the bash tool.',
+    '- send → '+tick+name+tick+' — fixture'].join('\n');
+  assert.deepEqual(availableTools([],[mcpCatalog]).mounted,[name]);
+  assert.deepEqual(availableTools([],mcpCatalog.replace('send →','other →')).mounted,[]);
+  assert.deepEqual(availableTools([],mcpCatalog.replace('Run each as a command with the bash tool.','Other content')).mounted,[]);
   console.log('self-test: OK (only deterministic pure helpers; no binaries)');
 } else await main(flags).catch(e=>{console.error(String(e?.message ?? e));process.exitCode=1;});
