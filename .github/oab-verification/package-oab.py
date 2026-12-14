@@ -47,19 +47,22 @@ def stage(source, built, out, commit, version, panel):
         pe_x64(exe)
         shutil.copyfile(exe, out / rel)
 
-    tracked = git(source, "ls-files", "-z", "--", "connectors", "LICENSE")
-    for name in tracked.decode("utf-8").strip("\0").split("\0"):
+    # Read the reviewed blobs instead of checkout-translated Windows CRLF bytes.
+    tracked = git(source, "ls-tree", "-rz", "HEAD", "--", "connectors", "LICENSE")
+    for entry in tracked.rstrip(b"\0").split(b"\0"):
+        head, path = entry.split(b"\t", 1)
+        mode, kind, oid = head.decode("ascii").split()
+        name = path.decode("utf-8")
         rel = PurePosixPath(name)
         if name.endswith(".test.mjs") or "fixtures" in rel.parts:
             continue
         if rel.is_absolute() or ".." in rel.parts or not (name == "LICENSE" or rel.parts[0] == "connectors"):
             raise ValueError("unexpected tracked package path")
-        original = source / name
-        if not original.is_file() or original.is_symlink() or not original.resolve().is_relative_to(source):
+        if kind != "blob" or mode not in ("100644", "100755"):
             raise ValueError(f"unexpected package file type: {name}")
         dest = out / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(original, dest)
+        dest.write_bytes(git(source, "cat-file", "blob", oid))
 
     files = {path.relative_to(out).as_posix(): sha(path) for path in out.rglob("*") if path.is_file()}
     if not {"LICENSE", "connectors/omp/agent-bridge.ts", "connectors/opencode/agent-bridge.ts",

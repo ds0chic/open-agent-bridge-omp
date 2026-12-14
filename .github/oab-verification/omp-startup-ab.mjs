@@ -20,6 +20,7 @@ const PINS = {
   A:'bb47b204e86b7620a51d6d5f862af84849b249e3',
   B:'9af52a920b45ceb30b9cd74ef14e4818fb2887fd',
 };
+const VERSIONS = {A:'2.0.2', B:'2.1.0'};
 const OMP_PIN = '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3';
 const FILES = ['bin/oab.exe', 'bin/oab-server.exe', 'connectors/omp/agent-bridge.ts'];
 const TOOL_NAMES = ['send','session_info','find_sessions','channel_inbox','reply']
@@ -63,6 +64,7 @@ async function stage(label, path, manifestPath) {
   const root = await realpath(path);
   const manifest = JSON.parse(await readFile(manifestPath,'utf8'));
   assert.equal(manifest.commit,PINS[label],label + ': wrong artifact commit');
+  assert.equal(manifest.version,VERSIONS[label],label + ': wrong artifact version');
   const checks = {};
   for (const file of FILES) {
     const got = await realpath(join(root,file));
@@ -173,6 +175,7 @@ async function makeHub(base,assets,tag) {
       catch(e) { if (e instanceof TypeError && e.cause?.code === 'ECONNREFUSED') return; throw e; }
       assert(samePath(status.dbPath ?? '',db),'Unexpected Hub ownership; refusing to use this port');
       assert.equal(status.status,'ok');
+      assert.equal(status.version,assets.version,'Unexpected running Hub version');
       assert.equal(status.identity,identity);
       hub.owns=true;
       return true;
@@ -418,7 +421,11 @@ async function main(f) {
     await access(dirname(output));
     await assert.rejects(access(output),{code:'ENOENT'},'Output must be a new file');
   }
-  const root=await mkdtemp(join(tmpdir(),'oab-omp-ab-'));
+  const temp=await realpath(tmpdir());
+  const root=await mkdtemp(join(temp,'oab-omp-ab-'));
+  const ownScratch = actual => samePath(actual,root) && samePath(dirname(actual),temp)
+    && /^oab-omp-ab-[A-Za-z0-9]+$/.test(basename(actual));
+  assert(ownScratch(await realpath(root)),'Unexpected fixture root');
   const assets={A:a,B:b}, records=[], hubs=[], orchestration=[];
   const warm={};
   const record = async (arm,kind,pair,hub) => {
@@ -448,8 +455,10 @@ async function main(f) {
   } catch(e) { orchestration.push(redact(e.message,root,assets,omp)); }
   finally {
     for(const h of hubs) await cleanup(h);
-    try {await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
-    catch(e){orchestration.push('Fixture cleanup failed: '+redact(e.message,root,assets,omp));}
+    try {
+      assert(ownScratch(await realpath(root)),'Refusing to clean a changed fixture path');
+      await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:200});
+    } catch(e){orchestration.push('Fixture cleanup failed: '+redact(e.message,root,assets,omp));}
   }
   const grouped={};
   for(const kind of ['warm-hub','fresh-hub','legacy-config']){
