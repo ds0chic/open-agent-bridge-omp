@@ -48,6 +48,27 @@ test('Windows parent proof preserves the exact decimal token and only accepts th
   assert.equal(parse('not a parent-owner response', pid), undefined);
 });
 
+test('Windows generation query diagnostics separate an actual child deadline from cancellation and do not emit its command', { timeout: 10_000 }, async () => {
+  const { runForGeneration, windowsGenerationFailure } = await import('./agent-bridge.ts');
+  const running = new AbortController();
+  const args = ['-e', 'setInterval(() => {}, 1000)'];
+  await assert.rejects(
+    runForGeneration(process.execPath, args, running.signal, 200),
+    error => {
+      assert.equal(windowsGenerationFailure(error, running.signal).message,
+        'Windows OMP process generation lookup exceeded its timeout');
+      return true;
+    },
+  );
+  const cancelled = new AbortController();
+  const work = runForGeneration(process.execPath, args, cancelled.signal, 5_000)
+    .catch(error => { throw windowsGenerationFailure(error, cancelled.signal); });
+  cancelled.abort();
+  await assert.rejects(work, { name: 'AbortError', message: 'Windows OMP process generation lookup cancelled' });
+  const rejected = windowsGenerationFailure({ code: 2, message: "fixture command with private args" }, running.signal);
+  assert.equal(rejected.message, 'Windows OMP process generation lookup exited (2)');
+});
+
 function requestPipe(path, frame) {
   return new Promise((resolve, reject) => {
     const connection = createConnection(path);

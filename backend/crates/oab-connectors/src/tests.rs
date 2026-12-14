@@ -514,6 +514,46 @@ fn r4_ast_10_setup_persists_explicit_backend_url_and_identity() {
 }
 
 #[test]
+fn omp_setup_disables_the_native_duplicate_and_preserves_other_config() {
+    let root = tempfile::tempdir().unwrap();
+    let cdir = root.path().join("connectors");
+    let proj = root.path().join("project");
+    let bin = root.path().join("oab.exe");
+    let conf = proj.join(".omp/mcp.json");
+    std::fs::create_dir_all(cdir.join("omp")).unwrap();
+    std::fs::create_dir_all(proj.join(".omp")).unwrap();
+    std::fs::write(cdir.join("omp/agent-bridge.ts"), "// OMP extension fixture\n").unwrap();
+    let unrelated = json!({"command":"other-tool","enabled":true,"args":["keep"]});
+    let old = json!({
+        "enabledServers": ["other"],
+        "disabledServers": ["unavailable"],
+        "mcpServers": {
+            "open-agent-bridge": {"command": bin, "args":["mcp","start","--identity","team-a"],"disabled":true},
+            "other": unrelated
+        }
+    });
+    std::fs::write(&conf, serde_json::to_vec(&old).unwrap()).unwrap();
+    let req = project_req(&proj, "team-a");
+    OmpConnector.setup(&req, &bin, Some(&cdir)).unwrap();
+    let written = std::fs::read(&conf).unwrap();
+    let got: Value = serde_json::from_slice(&written).unwrap();
+    let entry = &got["mcpServers"]["open-agent-bridge"];
+    assert_eq!(entry["enabled"], json!(false));
+    assert_eq!(entry["disabled"], json!(true));
+    assert_eq!(entry["args"], json!(["mcp", "start", "--identity", "team-a"]));
+    assert_eq!(got["enabledServers"], old["enabledServers"]);
+    assert_eq!(got["disabledServers"], old["disabledServers"]);
+    assert_eq!(got["mcpServers"]["other"], old["mcpServers"]["other"]);
+    if cfg!(windows) {
+        assert_eq!(entry["env"]["OAB_OMP_PARENT_OWNER"], json!(bin.display().to_string()));
+    } else {
+        assert!(entry.get("env").is_none());
+    }
+    OmpConnector.setup(&req, &bin, Some(&cdir)).unwrap();
+    assert_eq!(std::fs::read(&conf).unwrap(), written);
+}
+
+#[test]
 fn r4_r3_06_omp_setup_preserves_extension_bytes_when_mcp_json_is_corrupt() {
     let root = tempfile::tempdir().unwrap();
     let cdir = root.path().join("connectors");

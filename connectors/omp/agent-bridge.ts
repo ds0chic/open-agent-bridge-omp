@@ -219,6 +219,8 @@ export class McpProcessClient {
 
 const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
 const OWNER = randomUUID();
+// Leave time for the bounded MCP handshake within OMP 19.x's 30s startup hook.
+const WINDOWS_FALLBACK_GENERATION_TIMEOUT_MS = 15_000;
 
 function hostInboxSocketPath(hostPid: number): string {
   if (process.platform === "win32") return `${WIN_PIPE_PREFIX}open-agent-bridge-inbox-${hostPid}`;
@@ -237,15 +239,32 @@ export function sessionBindingPath(hostPid: number): string {
 let currentSessionId: string | null = null;
 let currentSessionName: string | undefined;
 
-function runForGeneration(
+export function runForGeneration(
   command: string, args: string[], signal: AbortSignal, timeout: number,
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<string> {
+  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     execFile(command, args, {
       encoding: "utf8", windowsHide: true, maxBuffer: 4096, timeout, signal, ...options,
     }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
   });
+}
+
+export function windowsGenerationFailure(error: unknown, signal: AbortSignal): Error {
+  if (signal.aborted) return new DOMException("Windows OMP process generation lookup cancelled", "AbortError");
+  const state = error as { killed?: unknown; code?: unknown; signal?: unknown } | null | undefined;
+  if (state?.killed === true || state?.code === "ETIMEDOUT") {
+    return new Error("Windows OMP process generation lookup exceeded its timeout");
+  }
+  if (typeof state?.code === "number" && Number.isInteger(state.code)) {
+    return new Error("Windows OMP process generation lookup exited (" + state.code + ")");
+  }
+  if (state?.code === "ENOENT" || state?.code === "EACCES" || state?.code === "EPERM") {
+    return new Error("Windows OMP process generation lookup could not start (" + state.code + ")");
+  }
+  if (typeof state?.signal === "string") return new Error("Windows OMP process generation lookup was terminated");
+  return new Error("Windows OMP process generation lookup failed");
 }
 
 function windowsGeneration(value: unknown): string | undefined {
@@ -289,7 +308,7 @@ async function hostGeneration(entry: BridgeEntry | undefined, signal: AbortSigna
     const token = windowsGeneration(await runForGeneration(ps, [
       "-NoProfile", "-NonInteractive", "-Command",
       "(Get-Process -Id " + process.pid + ").StartTime.ToUniversalTime().ToFileTimeUtc()",
-    ], signal, 5_000));
+    ], signal, WINDOWS_FALLBACK_GENERATION_TIMEOUT_MS).catch(error => { throw windowsGenerationFailure(error, signal); }));
     if (token === undefined) throw new Error("could not verify the OMP process generation");
     return token;
   }

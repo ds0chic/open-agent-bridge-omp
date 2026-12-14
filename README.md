@@ -22,6 +22,8 @@ Unified, frontend/backend-separated Rust multi-agent bridge, self-healing hub, a
 
 [New CLI](docs/launch-cli.md): `oab launch claude`, `oab launch codex` or `oab launch omp` from a local operator terminal. OpenCode V2 requires explicit `--isolated`. Grok is manual. There is no desktop, HTTP, peer or agent-controlled launch. See [open-session signals](docs/registration-open-only.md) for host limitations.
 
+**Existing OMP installs:** Run `oab setup omp` again with the same project scope, identity and Hub URL, then restart OMP. The managed entry now sets `enabled: false` for OMP's native loader and keeps the legacy `disabled: true` flag, so the extension owns the MCP child. Setup does not change your OMP allowlist; an explicit `enabledServers` override can still activate a second connection.
+
 ## Quick Build & Usage
 
 ```powershell

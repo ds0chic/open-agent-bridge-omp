@@ -115,6 +115,7 @@ impl HarnessConnector for OmpConnector {
                     "open-agent-bridge": {
                         "command": "oab",
                         "args": ["mcp", "start", "--identity", "global"],
+                        "enabled": false,
                         "disabled": true
                     }
                 }
@@ -534,9 +535,11 @@ impl HarnessConnector for OmpConnector {
         let args = crate::config_edit::mcp_start_args(identity, req.backend_url.as_deref());
 
         // Validate and update mcp.json BEFORE replacing the installed extension (R3-06).
+        // The extension owns this companion. OMP 19.x reads enabled, not the legacy disabled key.
         let mut server = json!({
             "command": oab_bin.display().to_string(),
             "args": args,
+            "enabled": false,
             "disabled": true
         });
         // Only setup's own absolute companion opts in. Older and manually
