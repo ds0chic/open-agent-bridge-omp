@@ -1,6 +1,7 @@
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 
 function ping() {
   return new Promise((resolve, reject) => {
@@ -20,6 +21,7 @@ function ping() {
   });
 }
 
+let sessionId;
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.id === undefined) continue;
@@ -34,12 +36,20 @@ for await (const line of createInterface({ input: process.stdin })) {
       appendFileSync(process.env.OAB_TEST_OMP_TRACE, JSON.stringify({
         childPid: process.pid, sessionId: binding.sessionId,
       }) + '\n');
-      if (process.env.OAB_TEST_OMP_STALL === '1') continue;
+      if (binding.projectPath !== process.env.AGENT_BRIDGE_PROJECT) {
+        throw new Error('initialize came with a stale project path');
+      }
+      sessionId = binding.sessionId;
+      const hold = process.env.OAB_TEST_OMP_STALL;
+      if (hold === '*') continue;
+      if (hold === sessionId) {
+        while (!existsSync(process.env.OAB_TEST_OMP_RELEASE)) await delay(10);
+      }
       result = { protocolVersion: '2025-06-18', capabilities: { tools: {} } };
       break;
     }
     case 'tools/list':
-      result = { tools: [{ name: 'observe', inputSchema: { type: 'object' } }] };
+      result = { tools: [{ name: 'observe_' + sessionId.replaceAll('-', '_'), inputSchema: { type: 'object' } }] };
       break;
     case 'tools/call':
       result = { content: [{ type: 'text', text: 'own fixture called' }] };

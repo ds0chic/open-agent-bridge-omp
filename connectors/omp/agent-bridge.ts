@@ -144,12 +144,23 @@ export class McpProcessClient {
     const child = this.child;
     this.child = null;
     this.alive = false;
-    if (!child || this.closed) return;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    // Spawn failures emit close without necessarily emitting exit.
-    child.once("close", resolve);
+    if (!child) return;
     this.failPending(new Error("MCP server closed"));
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    if (this.closed || child.exitCode !== null || child.signalCode !== null) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const finished = () => {
+      child.off("exit", finished);
+      child.off("close", finished);
+      resolve();
+    };
+    // A failed spawn emits close without exit; an exited child need not wait
+    // for a descendant to close the inherited stdio handles.
+    child.once("exit", finished);
+    child.once("close", finished);
+    child.kill();
     await promise;
   }
 
@@ -301,7 +312,7 @@ async function publishSessionBinding(
   signal: AbortSignal, isCurrent: () => boolean,
 ): Promise<boolean> {
   const path = sessionBindingPath(process.pid);
-  const temporary = path + "." + OWNER + ".tmp";
+  const temporary = path + "." + OWNER + "." + randomUUID() + ".tmp";
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   if (!isCurrent()) return false;
   const file = await open(temporary, "wx", 0o600);
@@ -352,11 +363,13 @@ async function removeSessionBinding(): Promise<void> {
   if (record?.owner === OWNER) await rm(path, { force: true });
 }
 
+type CurrentBinding = { sessionId: string; name?: string; projectPath: string };
+
 function bindHostInbox(
   hostPid: number,
   isReady: () => boolean,
   onMessage: (content: string) => void,
-  onRebind: () => Promise<{ projectPath?: string }>,
+  onRebind: () => Promise<CurrentBinding>,
 ): Promise<() => void> {
   const path = hostInboxSocketPath(hostPid);
   const isPipe = path.startsWith(WIN_PIPE_PREFIX);
@@ -406,6 +419,21 @@ function bindHostInbox(
       } catch {
         return;
       }
+      // Recovery may repair an unpublished revision. It cannot deliver a turn
+      // or claim a live route until the latest binding has actually published.
+      if (frame.type === "rebind") {
+        void onRebind().then(
+          (info) => {
+            if (isReady() && info.sessionId === currentSessionId) {
+              reply({ type: "rebound", ok: true, ...info });
+            } else {
+              reply({ type: "rejected", reason: "OMP binding is not current" });
+            }
+          },
+          (err) => reply({ type: "rejected", reason: String(err) }),
+        );
+        return;
+      }
       if (!isReady()) {
         reply({ type: "rejected", ...(frame.id ? { id: frame.id } : {}), reason: "OMP binding is not current" });
         return;
@@ -416,20 +444,6 @@ function bindHostInbox(
           sessionId: currentSessionId,
           ...(currentSessionName ? { name: currentSessionName } : {}),
         });
-        return;
-      }
-      if (frame.type === "rebind") {
-        void onRebind().then(
-          (info) =>
-            reply({
-              type: "rebound",
-              ok: true,
-              sessionId: currentSessionId,
-              ...(currentSessionName ? { name: currentSessionName } : {}),
-              ...(info.projectPath ? { projectPath: info.projectPath } : {}),
-            }),
-          (err) => reply({ type: "rejected", reason: String(err) }),
-        );
         return;
       }
       if (frame.type !== "user" || typeof frame.message?.content !== "string") return;
@@ -495,7 +509,7 @@ async function listenHostInbox(
   signal: AbortSignal,
   isReady: () => boolean,
   onMessage: (content: string) => void,
-  onRebind: () => Promise<{ projectPath?: string }>,
+  onRebind: () => Promise<CurrentBinding>,
 ): Promise<() => void> {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
@@ -528,6 +542,7 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
   let projectPath: string | undefined;
   let mcpClient: McpProcessClient | null = null;
   let lifecycle: AbortController | null = null;
+  let connecting: AbortController | null = null;
   let procStart: string | undefined;
   let revision = 0;
   let published = -1;
@@ -541,13 +556,13 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
     return result;
   }
 
-  function reconcile(signal: AbortSignal, wanted: number, refresh = false): Promise<void> {
+  function reconcile(signal: AbortSignal, wanted: number, refresh = false): Promise<boolean> {
     return enqueue(async () => {
       const isCurrent = () => !signal.aborted && wanted === revision;
       const path = projectPath;
       const sessionId = currentSessionId;
-      if (!isCurrent() || !path || !sessionId) return;
-      if (!refresh && published === wanted && close && mcpClient?.alive) return;
+      if (!isCurrent() || !path || !sessionId) return false;
+      if (!refresh && published === wanted && close && mcpClient?.alive) return true;
 
       let entry: BridgeEntry | undefined;
       let configError: unknown;
@@ -560,12 +575,13 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
       }
       try {
         if (refresh || published !== wanted) {
+          published = -1;
           procStart ??= await hostGeneration(entry, signal);
-          if (!isCurrent()) return;
+          if (!isCurrent()) return false;
           const didPublish = await publishSessionBinding(
             sessionId, currentSessionName, path, procStart, signal, isCurrent,
           );
-          if (!didPublish) return;
+          if (!didPublish) return false;
           published = wanted;
         }
         if (!close) {
@@ -578,25 +594,29 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
               { triggerTurn: true, deliverAs: "followUp" },
             ),
             async () => {
-              await reconcile(signal, revision, true);
-              if (signal.aborted || published !== revision) throw new Error("OMP binding is not current");
-              return { projectPath };
+              const wanted = revision;
+              const ready = await reconcile(signal, wanted, true);
+              if (!ready || signal.aborted || published !== wanted || wanted !== revision || !currentSessionId || !projectPath) {
+                throw new Error("OMP binding is not current");
+              }
+              return { sessionId: currentSessionId, name: currentSessionName, projectPath };
             },
           );
           if (!isCurrent()) {
             bound();
-            return;
+            return false;
           }
           close = bound;
         }
         // MCP initialize starts registration. Keep it behind the real sidecar
         // and live inbox; tools/list is not proof of backend registration.
-        if (mcpClient?.alive || !isCurrent()) return;
+        if (!isCurrent()) return false;
+        if (mcpClient?.alive) return true;
         if (mcpClient) {
           await mcpClient.close();
           mcpClient = null;
         }
-        if (!isCurrent()) return;
+        if (!isCurrent()) return false;
         if (configError) throw configError;
         entry ??= readBridgeServer();
         const client = new McpProcessClient(
@@ -605,11 +625,13 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
           { ...process.env, ...entry.env, AGENT_BRIDGE_PROJECT: path },
           entry.cwd,
         );
+        const attempt = new AbortController();
+        connecting = attempt;
         try {
-          const tools = await client.start(signal);
-          if (signal.aborted) {
+          const tools = await client.start(AbortSignal.any([signal, attempt.signal]));
+          if (!isCurrent()) {
             await client.close();
-            return;
+            return false;
           }
           mcpClient = client;
           for (const tool of tools) {
@@ -636,47 +658,51 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
               },
             });
           }
+          return true;
         } catch (error) {
           mcpClient = null;
           await client.close();
           throw error;
+        } finally {
+          connecting = null;
         }
       } catch (error) {
-        if (!signal.aborted) console.error("[open-agent-bridge] could not start or refresh the OMP bridge: " + String(error));
+        if (!isCurrent()) return false;
+        throw error;
       }
     });
   }
 
-  const startOrRebind = async (_event: unknown, ctx: OmpSessionContext) => {
-    if (ctx?.agent?.kind === "sub" || !lifecycle) return;
-    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? currentSessionId;
-    if (!sessionId) return;
-    currentSessionId = sessionId;
-    currentSessionName = ctx?.sessionManager?.getSessionName?.() ?? currentSessionName;
-    await reconcile(lifecycle.signal, ++revision);
-  };
+  async function updateBinding(ctx: OmpSessionContext, sessionId: string): Promise<void> {
+    const active = lifecycle;
+    if (!active) return;
+    const sameSession = sessionId === currentSessionId;
+    const name = ctx.sessionManager?.getSessionName?.() ?? (sameSession ? currentSessionName : undefined);
+    const path = ctx.sessionManager?.getCwd?.() ?? ctx.cwd ?? projectPath ?? process.cwd();
+    const changed = !sameSession || name !== currentSessionName || path !== projectPath;
+    if (changed) {
+      currentSessionId = sessionId;
+      currentSessionName = name;
+      projectPath = path;
+      ++revision;
+      connecting?.abort();
+    }
+    try {
+      await reconcile(active.signal, revision, !changed && published === revision && !connecting);
+    } catch (error) {
+      if (!active.signal.aborted) console.error("[open-agent-bridge] could not start or refresh the OMP bridge: " + String(error));
+    }
+  }
 
-  pi.on("session_start", async (event, ctx) => {
-    if (ctx?.agent?.kind === "sub") return;
-    lifecycle ??= new AbortController();
-    projectPath = ctx.sessionManager?.getCwd?.() ?? ctx.cwd ?? process.cwd();
-    await startOrRebind(event, ctx);
-  });
-  pi.on("session_switch", startOrRebind);
-  pi.on("session_branch", startOrRebind);
-  pi.on("session_tree", startOrRebind);
-
-  pi.on("session_shutdown", async (_event, ctx) => {
-    if (ctx?.agent?.kind === "sub" || !lifecycle) return;
-    const shutdownSessionId = ctx.sessionManager?.getSessionId?.();
-    if (shutdownSessionId && currentSessionId && shutdownSessionId !== currentSessionId) return;
+  function stopCurrent(): Promise<void> {
+    if (!lifecycle) return Promise.resolve();
     lifecycle.abort();
     lifecycle = null;
     projectPath = undefined;
     currentSessionId = null;
     currentSessionName = undefined;
     ++revision;
-    await enqueue(async () => {
+    return enqueue(async () => {
       try {
         close?.();
       } finally {
@@ -689,5 +715,35 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
         }
       }
     });
+  }
+
+  const startOrRebind = async (_event: unknown, ctx: OmpSessionContext) => {
+    if (ctx?.agent?.kind === "sub") return;
+    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? currentSessionId;
+    if (sessionId) await updateBinding(ctx, sessionId);
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (ctx?.agent?.kind === "sub") return;
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    if (!sessionId) {
+      // A new host event without an identity must not inherit the previous route.
+      const stopped = stopCurrent();
+      lifecycle = new AbortController();
+      await stopped;
+      return;
+    }
+    lifecycle ??= new AbortController();
+    await updateBinding(ctx, sessionId);
+  });
+  pi.on("session_switch", startOrRebind);
+  pi.on("session_branch", startOrRebind);
+  pi.on("session_tree", startOrRebind);
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    if (ctx?.agent?.kind === "sub") return;
+    const shutdownSessionId = ctx.sessionManager?.getSessionId?.();
+    if (shutdownSessionId && currentSessionId && shutdownSessionId !== currentSessionId) return;
+    await stopCurrent();
   });
 }

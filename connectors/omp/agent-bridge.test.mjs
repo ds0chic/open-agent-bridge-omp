@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,13 +78,15 @@ async function withStartupFixture(stall, run) {
     ? '\\\\.\\pipe\\open-agent-bridge-inbox-' + process.pid
     : join(root, 'open-agent-bridge', 'inbox-' + process.pid + '.sock');
   const trace = join(root, 'trace.ndjson');
+  const release = join(root, 'release-fixture');
   let last;
-  const context = id => ({
-    cwd: root, agent: { kind: 'main' }, sessionManager: { getSessionId: () => id },
+  const context = (id, { cwd = root, name } = {}) => ({
+    cwd, agent: { kind: 'main' },
+    sessionManager: { getSessionId: () => id, getSessionName: () => name },
   });
-  const emit = (event, id) => {
+  const emit = (event, id, details) => {
     if (event !== 'session_shutdown' && id) last = id;
-    return handlers.get(event)({}, context(id));
+    return handlers.get(event)({}, context(id, details));
   };
   try {
     await mkdir(join(root, 'extensions'));
@@ -98,7 +100,8 @@ async function withStartupFixture(stall, run) {
           OAB_TEST_OMP_BINDING: binding,
           OAB_TEST_OMP_PIPE: pipe,
           OAB_TEST_OMP_TRACE: trace,
-          OAB_TEST_OMP_STALL: stall ? '1' : '0',
+          OAB_TEST_OMP_STALL: stall === true ? '*' : stall || '',
+          OAB_TEST_OMP_RELEASE: release,
         },
       },
     } }));
@@ -110,7 +113,7 @@ async function withStartupFixture(stall, run) {
       getAllTools: () => Array.from(tools.values()),
       typebox: { Type: { Unsafe: schema => schema } },
     });
-    await run({ root, binding, pipe, trace, emit, tools, accepted });
+    await run({ root, binding, pipe, trace, release, emit, tools, accepted });
   } finally {
     if (handlers.has('session_shutdown')) await emit('session_shutdown', last);
     keys.forEach((key, index) => {
@@ -123,6 +126,18 @@ async function withStartupFixture(stall, run) {
 
 async function readTrace(path) {
   return (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+}
+
+async function firstBridgeStarted(path) {
+  const deadline = Date.now() + 8_000;
+  for (;;) {
+    try {
+      return await readTrace(path);
+    } catch (err) {
+      if (err.code !== 'ENOENT' || Date.now() >= deadline) throw err;
+      await delay(10);
+    }
+  }
 }
 
 test('OMP cold startup initializes only after the exact latest sidecar and inbox, with one MCP child', async () => {
@@ -142,7 +157,7 @@ test('OMP cold startup initializes only after the exact latest sidecar and inbox
     assert.equal(observed.length, 1);
     assert.equal(observed[0].sessionId, 'second-session');
 
-    const tool = tools.get('mcp__open_agent_bridge_observe');
+    const tool = tools.get('mcp__open_agent_bridge_observe_second_session');
     assert.deepEqual((await tool.execute('fixture', {})).content, [{ type: 'text', text: 'own fixture called' }]);
     const frame = { type: 'user', id: 'fixture-id', sessionId: 'second-session', message: { content: 'fixture' } };
     assert.equal((await requestPipe(pipe, frame)).type, 'ack');
@@ -160,17 +175,7 @@ test('OMP cold startup initializes only after the exact latest sidecar and inbox
 test('OMP shutdown cancels an in-progress handshake without tools, stale sidecar or a second child', async () => {
   await withStartupFixture(true, async ({ binding, trace, emit, tools }) => {
     const starting = emit('session_start', 'closing-session');
-    const deadline = Date.now() + 8_000;
-    let records;
-    for (;;) {
-      try {
-        records = await readTrace(trace);
-        break;
-      } catch (err) {
-        if (err.code !== 'ENOENT' || Date.now() >= deadline) throw err;
-        await delay(10);
-      }
-    }
+    const records = await firstBridgeStarted(trace);
     await Promise.all([starting, emit('session_shutdown', 'closing-session')]);
     assert.equal(records.length, 1);
     assert.equal((await readTrace(trace)).length, 1);
@@ -178,4 +183,74 @@ test('OMP shutdown cancels an in-progress handshake without tools, stale sidecar
     await assert.rejects(access(binding), { code: 'ENOENT' });
     assert.throws(() => process.kill(records[0].childPid, 0), { code: 'ESRCH' });
   });
+});
+
+test('a superseded MCP handshake cannot publish tools or overlap the latest child', async () => {
+  await withStartupFixture('old-handshake', async ({ root, binding, trace, release, emit, tools }) => {
+    const old = emit('session_start', 'old-handshake', { name: 'Old session' });
+    const [first] = await firstBridgeStarted(trace);
+    assert.equal(tools.size, 0);
+    const cwd = join(root, 'second-workspace');
+    await mkdir(cwd);
+    const current = emit('session_switch', 'new-handshake', { cwd });
+    await writeFile(release, '');
+    await Promise.all([old, current]);
+    const records = await readTrace(trace);
+    assert.deepEqual(records.map(row => row.sessionId), ['old-handshake', 'new-handshake']);
+    assert.throws(() => process.kill(first.childPid, 0), { code: 'ESRCH' });
+    assert.deepEqual(Array.from(tools.keys()), ['mcp__open_agent_bridge_observe_new_handshake']);
+    const record = JSON.parse(await readFile(binding, 'utf8'));
+    assert.equal(record.sessionId, 'new-handshake');
+    assert.equal(record.projectPath, cwd);
+    assert.equal(record.name, undefined);
+
+    // A no-session start on the same host cannot reuse the old binding.
+    await emit('session_start', undefined);
+    await assert.rejects(access(binding), { code: 'ENOENT' });
+    assert.equal((await readTrace(trace)).length, 2);
+  });
+});
+
+test('failed OMP publication rejects rebind, then a later rebind repairs only the latest session', async () => {
+  await withStartupFixture(false, async ({ root, binding, pipe, trace, emit, accepted }) => {
+    await emit('session_start', 'previous-session', { name: 'Previous title' });
+    await rm(binding);
+    await mkdir(binding); // An ordinary blocked atomic replace under our fixture root.
+    const next = join(root, 'new-cwd');
+    await mkdir(next);
+    try {
+      assert.equal((await requestPipe(pipe, { type: 'rebind' })).type, 'rejected');
+      await emit('session_switch', 'new-session', { cwd: next });
+      assert.equal((await requestPipe(pipe, { type: 'ping' })).type, 'rejected');
+      assert.equal((await requestPipe(pipe, {
+        type: 'user', id: 'unpublished', sessionId: 'new-session', message: { content: 'fixture' },
+      })).type, 'rejected');
+      assert.deepEqual(accepted, []);
+    } finally {
+      await rmdir(binding);
+    }
+    const repaired = await requestPipe(pipe, { type: 'rebind' });
+    assert.deepEqual(repaired, { type: 'rebound', ok: true, sessionId: 'new-session', projectPath: next });
+    const record = JSON.parse(await readFile(binding, 'utf8'));
+    assert.equal(record.sessionId, 'new-session');
+    assert.equal(record.projectPath, next);
+    assert.equal(record.name, undefined);
+    assert.deepEqual(accepted, []);
+    assert.equal((await readTrace(trace)).length, 1);
+  });
+});
+
+test('OMP MCP client closes a failed spawn or early exit without waiting for an absent event', { timeout: 2_000 }, async () => {
+  const { McpProcessClient } = await import('./agent-bridge.ts');
+  const root = await mkdtemp(join(tmpdir(), 'oab-omp-absent-'));
+  try {
+    for (const [file, args] of [[join(root, 'missing-exe'), []], [process.execPath, ['-e', 'process.exit(0)']]]) {
+      const client = new McpProcessClient(file, args, process.env, root, null);
+      await assert.rejects(client.start());
+      await client.close();
+      assert.equal(client.alive, false);
+    }
+  } finally {
+    await rmdir(root);
+  }
 });
