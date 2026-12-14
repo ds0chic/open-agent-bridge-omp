@@ -19,7 +19,7 @@ import { parseArgs, promisify } from 'node:util';
 
 const PINS = {
   A:'bb47b204e86b7620a51d6d5f862af84849b249e3',
-  B:'1ea2e912f62d2246e7c282d390e2e4524ed36676',
+  B:'c5b30a7845ad24c95eb3c4ee303ab47b3f0f0630',
 };
 const VERSIONS = {A:'2.0.2', B:'2.1.0'};
 const OMP_PIN = '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3';
@@ -35,7 +35,7 @@ const stringFlags = ['a-root','b-root','a-manifest','b-manifest','omp',
   'output','warm-pairs','cold-pairs','fallback-samples'];
 const parseFlags = () => parseArgs({options:{
   ...Object.fromEntries(stringFlags.map(x => [x,{type:'string'}])),
-  smoke:{type:'boolean'}, help:{type:'boolean'}, 'self-test':{type:'boolean'},
+  smoke:{type:'boolean'}, 'release-smoke':{type:'boolean'}, help:{type:'boolean'}, 'self-test':{type:'boolean'},
 }, strict:true}).values;
 
 function summary(xs) {
@@ -67,6 +67,11 @@ async function stage(label, path, manifestPath) {
   const manifest = JSON.parse(await readFile(manifestPath,'utf8'));
   assert.equal(manifest.commit,PINS[label],label + ': wrong artifact commit');
   assert.equal(manifest.version,VERSIONS[label],label + ': wrong artifact version');
+  if(label==='B') {
+    assert.equal(manifest.nativeBuild?.commit,'1ea2e912f62d2246e7c282d390e2e4524ed36676','Wrong retained native binary provenance');
+    assert.equal(manifest.nativeBuild?.artifact,16740272966,'Wrong retained checkpoint');
+    assert.equal(manifest.connectorSource?.commit,PINS.B,'Wrong final runtime connector provenance');
+  }
   const checks = {};
   for (const file of FILES) {
     const got = await realpath(join(root,file));
@@ -369,9 +374,11 @@ async function independentProcess(args,ctx) {
   try {
     return (await command(python,[ORACLE,...args],{...ctx.env,GITHUB_ACTIONS:'true'},ctx.folder,9000)).stdout;
   } catch (error) {
-    const why=error.killed?'independent Windows process oracle timed out'
-      :safeDiagnosticLines('oracle error: '+String(error.stderr??'')).join('; ');
-    throw new Error(why||'independent Windows process oracle failed');
+    const code=typeof error.code==='number'||(typeof error.code==='string'&&/^[A-Z0-9_]+$/.test(error.code))?error.code:null;
+    const signal=typeof error.signal==='string'&&/^SIG[A-Z0-9]+$/.test(error.signal)?error.signal:null;
+    const stderr=String(error.stderr??'').trim();
+    const details=stderr?safeDiagnosticLines('oracle error: '+stderr).join('; '):'';
+    throw new Error('independent oracle exit code='+code+' signal='+signal+' killed='+Boolean(error.killed)+(details?' '+details:''));
   }
 }
 async function hostFacts(pid,assets,ctx,omp,diagnostic=false) {
@@ -583,6 +590,21 @@ function redact(text,root,assets,omp) {
   return val.slice(-8000);
 }
 
+function finalSmokeGate(records, orchestration) {
+  const proves=(arm,kind,pairs)=>{
+    const selected=records.filter(r=>r.arm===arm&&r.kind===kind);
+    return selected.length===pairs.length&&pairs.every(pair=>selected.some(r=>r.pair===pair&&r.ok===true
+      &&r.exactIdMatch===true&&r.filetimeMatches===true&&r.oneCompanion===true&&r.namedPipeMatches===true
+      &&r.inventory?.missing?.length===0));
+  };
+  return {
+    managedB:proves('B','warm-hub',[1]),
+    legacyB:proves('B','legacy-config',[1,2]),
+    baselineVerified:proves('A','warm-hub',[1]),
+    cleanupOk:orchestration.length===0,
+  };
+}
+
 async function main(f) {
   assert(windows && arch()==='x64','Requires a native Windows x64 runner');
   assert.equal(process.env.GITHUB_ACTIONS,'true','Run only on an authorized GitHub Actions Windows runner');
@@ -597,6 +619,8 @@ async function main(f) {
   const warmN=count(f['warm-pairs'],f.smoke?1:30,f.smoke?1:30,100,'warm-pairs');
   const coldN=count(f['cold-pairs'],f.smoke?0:3,0,20,'cold-pairs');
   const legacyN=count(f['fallback-samples'],f.smoke?1:2,0,10,'fallback-samples');
+  const releaseSmoke=f['release-smoke']===true;
+  if(releaseSmoke) assert(f.smoke&&warmN===1&&coldN===0&&legacyN===2,'Release smoke requires one real managed B and two real legacy B cases');
   const output=f.output&&resolve(f.output);
   if(output) {
     await access(dirname(output));
@@ -655,8 +679,11 @@ async function main(f) {
     grouped[kind]=Object.fromEntries(['A','B'].map(arm=>[arm,stats(records.filter(r=>r.kind===kind&&r.arm===arm))]));
     if(kind!=='legacy-config') grouped[kind].paired=paired(records,kind);
   }
+  const releaseGate=releaseSmoke?finalSmokeGate(records,orchestration):undefined;
   const report={
-    mode:f.smoke?'functional smoke, not a benchmark':'matched startup benchmark',
+    mode:releaseSmoke?'final B functional acceptance; A control reported separately, not a benchmark'
+      :f.smoke?'functional smoke, not a benchmark':'matched startup benchmark',
+    releaseGate,
     os:release(),arch:arch(),node:process.version,
     omp:{version:'19.6.0',sha256:OMP_PIN}, pins:PINS, inputs:{A:{version:a.version,sha:a.sha},B:{version:b.version,sha:b.sha}},
     conditions:{
@@ -672,7 +699,9 @@ async function main(f) {
   const outputJson=JSON.stringify(report,null,2)+'\n';
   if(output) await writeFile(output,outputJson,{flag:'wx'});
   process.stdout.write(outputJson);
-  if(orchestration.length || records.some(x=>!x.ok) || records.length!==2*(warmN+coldN)+legacyN) process.exitCode=1;
+  if(releaseSmoke) {
+    if(!releaseGate.managedB||!releaseGate.legacyB||!releaseGate.cleanupOk||records.length!==4) process.exitCode=1;
+  } else if(orchestration.length || records.some(x=>!x.ok) || records.length!==2*(warmN+coldN)+legacyN) process.exitCode=1;
 }
 
 const flags=parseFlags();
@@ -708,5 +737,15 @@ if(flags.help){
   assert.deepEqual(availableTools([],mcpCatalog.replace('"send"','"other"')).mounted,[]);
   assert.deepEqual(availableTools([],mcpCatalog.replace('Run each as a command with the bash tool.','Other content')).mounted,[]);
   assert.deepEqual(availableTools([],mcpCatalog.replace('"send"','send')).mounted,[]);
+  const b={arm:'B',kind:'warm-hub',pair:1,ok:true,exactIdMatch:true,filetimeMatches:true,
+    oneCompanion:true,namedPipeMatches:true,inventory:{missing:[]}};
+  const legacy1={...b,kind:'legacy-config'}, legacy2={...legacy1,pair:2};
+  const a={...b,arm:'A'};
+  assert.deepEqual(finalSmokeGate([{...a,ok:false},b,legacy1,legacy2],[]),
+    {managedB:true,legacyB:true,baselineVerified:false,cleanupOk:true});
+  assert.equal(finalSmokeGate([a,{...b,namedPipeMatches:false},legacy1,legacy2],[]).managedB,false);
+  assert.equal(finalSmokeGate([a,b,legacy1,{...legacy2,filetimeMatches:false}],[]).legacyB,false);
+  assert.equal(finalSmokeGate([a,b,legacy1,legacy1],[]).legacyB,false);
+  assert.equal(finalSmokeGate([a,b,legacy1,legacy2],['owned cleanup failure']).cleanupOk,false);
   console.log('self-test: OK (only deterministic pure helpers; no binaries)');
 } else await main(flags).catch(e=>{console.error(String(e?.message ?? e));process.exitCode=1;});

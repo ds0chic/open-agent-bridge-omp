@@ -1,0 +1,154 @@
+name: OAB v2.1.0 exact final OMP connector acceptance
+
+on:
+  push:
+    branches: [ci/oab-v2.1.0-final-omp-c5b30a7]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VERSION: '2.1.0'
+  CANDIDATE: c5b30a7845ad24c95eb3c4ee303ab47b3f0f0630
+  CANDIDATE_TREE: b3d86001144c3e0230f273842930c29e642c1cd4
+  ARTIFACT_ID: '16740272966'
+  ARTIFACT_SHA: 7266cf9ccb03321bc9c96f5ff4d1094afbfeb5ea13fc1442f4136902b2b4601f
+  BUILD_RUN: '49265414888'
+  BUILD_VERIFIER: 2a487e960cb186cf084577cf440b1eb730fcf35a
+
+jobs:
+  acceptance:
+    name: Windows x64 final OMP managed and legacy with retained native builds
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: verifier
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.24.0
+      - name: Verify immutable A and original B Windows artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'ds0chic/open-agent-bridge-omp') { throw 'Wrong source repository' }
+          node verifier/.github/oab-verification/omp-startup-ab.mjs --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Verifier self-test failed' }
+          $apiRoot = 'https://api.github.com/repos/ds0chic/open-agent-bridge-omp'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          $run = Invoke-RestMethod -Uri "$apiRoot/actions/runs/$env:BUILD_RUN" -Headers $headers -TimeoutSec 25
+          if ($run.id -ne [long]$env:BUILD_RUN -or $run.head_sha -ne $env:BUILD_VERIFIER -or $run.path -ne '.github/workflows/oab-v210-omp-compat-verification.yml' -or $run.event -ne 'push') { throw 'Wrong native producer workflow' }
+          $api = "$apiRoot/actions/artifacts/$env:ARTIFACT_ID"
+          $artifact = Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 25
+          if ($artifact.id -ne [long]$env:ARTIFACT_ID -or $artifact.workflow_run.id -ne $run.id -or $artifact.expired -or $artifact.name -ne 'oab-v2.1.0-windows-omp-corrected-ab' -or $artifact.digest -ne "sha256:$env:ARTIFACT_SHA" -or $artifact.size_in_bytes -ne 37105416) { throw 'Wrong original native artifact' }
+          $zip = Join-Path $env:RUNNER_TEMP 'oab-retained-native.zip'
+          # PowerShell drops Authorization when redirecting to the signed storage URL.
+          Invoke-WebRequest -Uri "$api/zip" -Headers $headers -OutFile $zip -TimeoutSec 180
+          if ((Get-Item -LiteralPath $zip).Length -ne 37105416 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:ARTIFACT_SHA) { throw 'Retained Windows artifact bytes differ' }
+          Expand-Archive -LiteralPath $zip -DestinationPath stage
+      - name: Assemble only the exact changed OMP connector and check Windows fixtures
+        run: |
+          $python=Get-Command python -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+          if (-not ($python -is [string]) -or -not [IO.Path]::IsPathFullyQualified($python) -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Expected one verified Python executable' }
+          & $python -c "import ctypes,sys; assert sys.platform == 'win32'; print(sys.version.split()[0])"
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted Python preflight failed' }
+          "OAB_PROOF_PYTHON=$python" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          New-Item -ItemType Directory -Path proof | Out-Null
+          Copy-Item -LiteralPath stage/b/BUILD-PROOF.json -Destination proof/native-origin-b.json
+          & $python verifier/.github/oab-verification/assemble-final-omp.py --source source --stage stage/b
+          if ($LASTEXITCODE -ne 0) { throw 'Final connector and unchanged native Windows provenance mismatch' }
+          Copy-Item -LiteralPath stage/a/BUILD-PROOF.json -Destination proof/a-build.json
+          Copy-Item -LiteralPath stage/b/BUILD-PROOF.json -Destination proof/b-build.json
+          node --test source/connectors/omp/agent-bridge.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Final Windows OMP fixture failed' }
+      - name: Obtain only the SHA-pinned official OMP Windows x64 binary
+        run: |
+          $omp = Join-Path $env:RUNNER_TEMP 'omp-v19.6.0-windows-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP SHA-256 mismatch' }
+          "PINNED_OMP=$omp" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Require exact managed B and two legacy B sessions; report separate A control
+        id: smoke
+        run: |
+          $proofArgs = @('--a-root','stage/a','--b-root','stage/b','--a-manifest','proof/a-build.json','--b-manifest','proof/b-build.json','--omp',$env:PINNED_OMP)
+          node verifier/.github/oab-verification/omp-startup-ab.mjs @proofArgs --smoke --release-smoke --fallback-samples 2 --output proof/omp-smoke.json
+          if ($LASTEXITCODE -ne 0) { throw 'Final B managed/legacy compatibility or fixture cleanup failed; no packages' }
+          $gate=(Get-Content -LiteralPath proof/omp-smoke.json -Raw | ConvertFrom-Json).releaseGate
+          if ($gate.managedB -ne $true -or $gate.legacyB -ne $true -or $gate.cleanupOk -ne $true) { throw 'Final B hard gate is not positively recorded' }
+          $baseline=if ($gate.baselineVerified -eq $true) { 'true' } else { 'false' }
+          "baseline_verified=$baseline" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+          if ($baseline -eq 'false') { Write-Output 'A did not pass full smoke; no performance comparison is run or claimed.' }
+      - name: Package and verify exact final connector with already-built Windows executables
+        run: |
+          & $env:OAB_PROOF_PYTHON verifier/.github/oab-verification/package-oab.py pack --stage stage/b --out packages --commit $env:CANDIDATE --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Exact package assembly failed' }
+          $full = Join-Path (Get-Location) "packages/open-agent-bridge-v$($env:VERSION)-windows-x86_64.zip"
+          $extracted = Join-Path $env:RUNNER_TEMP 'oab-verified-extracted-package'
+          Expand-Archive -LiteralPath $full -DestinationPath $extracted
+          $cli=Join-Path $extracted 'bin/oab.exe'
+          $ver=& $cli --version
+          if ($LASTEXITCODE -ne 0 -or $ver.Trim() -ne "oab $env:VERSION") { throw 'Extracted CLI version differs' }
+          foreach ($rel in @('bin/oab.exe','bin/oab-server.exe','bin/open-agent-bridge.exe','bin/oab-panel.exe','connectors/omp/agent-bridge.ts')) {
+            $sourceHash=(Get-FileHash -LiteralPath (Join-Path stage/b $rel) -Algorithm SHA256).Hash
+            $packageHash=(Get-FileHash -LiteralPath (Join-Path $extracted $rel) -Algorithm SHA256).Hash
+            if ($sourceHash -ne $packageHash) { throw "Exact package changed $rel" }
+          }
+          Write-Output "Extracted package: $ver; exact four executables and final connector verified."
+      - name: Retain verified packages without publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.1.0-windows-x86_64-final-verified-packages
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Optional matched benchmark only after both controls and final packaging passed
+        if: steps.smoke.outputs.baseline_verified == 'true'
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          $proofArgs = @('--a-root','stage/a','--b-root','stage/b','--a-manifest','proof/a-build.json','--b-manifest','proof/b-build.json','--omp',$env:PINNED_OMP)
+          node verifier/.github/oab-verification/omp-startup-ab.mjs @proofArgs --output proof/omp-startup-ab.json --warm-pairs 30 --cold-pairs 3 --fallback-samples 2
+          if ($LASTEXITCODE -ne 0) { throw 'Matched benchmark did not complete with all intended checks. Do not claim timing.' }
+      - name: Retain final functional and provenance proofs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.1.0-final-omp-proof
+          path: proof/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  linux-omp:
+    name: Exact final connector standalone Linux Node fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.24.0
+      - name: Verify exact final source and test only OMP fixtures
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          node --test connectors/omp/agent-bridge.test.mjs
