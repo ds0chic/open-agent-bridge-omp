@@ -35,7 +35,7 @@ const stringFlags = ['a-root','b-root','a-manifest','b-manifest','omp',
   'output','warm-pairs','cold-pairs','fallback-samples'];
 const parseFlags = () => parseArgs({options:{
   ...Object.fromEntries(stringFlags.map(x => [x,{type:'string'}])),
-  smoke:{type:'boolean'}, help:{type:'boolean'}, 'self-test':{type:'boolean'},
+  smoke:{type:'boolean'}, 'generation-diagnostic':{type:'boolean'}, help:{type:'boolean'}, 'self-test':{type:'boolean'},
 }, strict:true}).values;
 
 function summary(xs) {
@@ -369,9 +369,11 @@ async function independentProcess(args,ctx) {
   try {
     return (await command(python,[ORACLE,...args],{...ctx.env,GITHUB_ACTIONS:'true'},ctx.folder,9000)).stdout;
   } catch (error) {
-    const why=error.killed?'independent Windows process oracle timed out'
-      :safeDiagnosticLines('oracle error: '+String(error.stderr??'')).join('; ');
-    throw new Error(why||'independent Windows process oracle failed');
+    const code=typeof error.code==='number'||(typeof error.code==='string'&&/^[A-Z0-9_]+$/.test(error.code))?error.code:null;
+    const sig=typeof error.signal==='string'&&/^SIG[A-Z0-9]+$/.test(error.signal)?error.signal:null;
+    const stderr=String(error.stderr??'').trim();
+    const details=stderr?safeDiagnosticLines('oracle error: '+stderr).join('; '):'';
+    throw new Error('independent oracle exit code='+code+' signal='+sig+' killed='+Boolean(error.killed)+(details?' '+details:''));
   }
 }
 async function hostFacts(pid,assets,ctx,omp,diagnostic=false) {
@@ -583,6 +585,67 @@ function redact(text,root,assets,omp) {
   return val.slice(-8000);
 }
 
+async function generationDiagnostics(root,b,omp) {
+  const report=[];
+  const script=await readFile(fileURLToPath(new URL('./omp-generation-probe.ts',import.meta.url)));
+  for(const mode of ['execFile','closed-stdin','spawn-marked']) {
+    const folder=await mkdtemp(join(root,'probe-'+mode+'-'));
+    const project=join(folder,'project');
+    const env=makeEnv(folder,'http://127.0.0.1:1','fixture-probe-'+randomUUID());
+    const ext=join(folder,'omp-generation-probe.ts'), trace=join(folder,'generation-trace.json');
+    Object.assign(env,{ OAB_HOSTED_DIAG:'1', OAB_DIAG_MODE:mode, OAB_DIAG_TRACE:trace });
+    await Promise.all([project,env.PI_CODING_AGENT_DIR,env.APPDATA,env.LOCALAPPDATA,env.XDG_RUNTIME_DIR,env.AGENT_BRIDGE_STATE_DIR]
+      .map(dir=>mkdir(dir,{recursive:true})));
+    await writeFile(join(env.PI_CODING_AGENT_DIR,'models.yml'),providerCfg);
+    await writeFile(ext,script,{flag:'wx'});
+    if (mode==='execFile') {
+      // Exercise the single Python path and creation API in the scrubbed fixture environment.
+      const sameHost=await hostFacts(process.pid,b,{env,folder},process.execPath,true);
+      assert(exactTs(sameHost.parentStart),'Independent oracle fixture preflight failed');
+    }
+    const ctl=new AbortController(), rpcTrace={};
+    let proc, ownedStopOk=false;
+    const deadline=setTimeout(()=>ctl.abort(new Error('Owned fixture RPC did not become ready')),TIMEOUT_MS);
+    const out={mode};
+    try {
+      const t0=performance.now();
+      proc=start(omp,['--mode','rpc','--no-ui','--offline','--provider','oab-fixture','--model','fixture',
+        '--trusted-extension',ext],env,project,'pipe');
+      ensureRunning(proc,'OMP generation fixture');
+      await observeOmp(proc,t0,ctl.signal,rpcTrace);
+      const h=await open(trace,'r');
+      try {
+        const buf=Buffer.alloc(4097), read=await h.read(buf,0,buf.length,0);
+        assert(read.bytesRead<buf.length,'Invalid oversized probe trace');
+        const result=JSON.parse(buf.subarray(0,read.bytesRead).toString('utf8'));
+        assert.equal(result.mode,mode);
+        assert(typeof result.runtimeBun==='string','Expected official OMP bundled Bun');
+        assert(result.generationDigest===null||/^[a-f0-9]{64}$/.test(result.generationDigest));
+        out.proof=result;
+      } finally { await h.close(); }
+      const facts=await hostFacts(proc.child.pid,b,{env,folder},omp,true);
+      assert.equal(facts.children.length,0,'Generation-only fixture should have no OAB MCP child');
+      out.filetimeMatches=out.proof.generationDigest===null?null:
+        out.proof.generationDigest===createHash('sha256').update(facts.parentStart).digest('hex');
+      delete out.proof.generationDigest;
+    } catch(e) {
+      out.error=String(e?.code??e?.message??e).slice(0,200).split(/\r?\n/)[0];
+      out.stderr=safeDiagnosticLines(proc?.stderr).map(line=>redact(line,root,{A:b,B:b},omp));
+      if(out.proof) delete out.proof.generationDigest;
+    } finally {
+      clearTimeout(deadline); ctl.abort();
+      if(proc) {
+        if(proc.child.stdin&&!proc.child.stdin.destroyed) proc.child.stdin.end();
+        try { await stop(proc,6000); ownedStopOk=true; } catch(e) {
+          out.stopError=String(e?.code??e?.message??e).slice(0,100).split(/\r?\n/)[0];
+        }
+      }
+    }
+    report.push({...out,ownedStopOk,rpc:{ readyMs:rpcTrace.readyMs??null, stateMs:rpcTrace.stateMs??null }});
+  }
+  return report;
+}
+
 async function main(f) {
   assert(windows && arch()==='x64','Requires a native Windows x64 runner');
   assert.equal(process.env.GITHUB_ACTIONS,'true','Run only on an authorized GitHub Actions Windows runner');
@@ -607,6 +670,23 @@ async function main(f) {
   const ownScratch = actual => samePath(actual,root) && samePath(dirname(actual),temp)
     && /^oab-omp-ab-[A-Za-z0-9]+$/.test(basename(actual));
   assert(ownScratch(await realpath(root)),'Unexpected fixture root');
+  if(f['generation-diagnostic']) {
+    let probes, cleanupOk=false;
+    try { probes=await generationDiagnostics(root,b,omp); }
+    finally {
+      assert(ownScratch(await realpath(root)),'Refusing to clean a changed fixture path');
+      await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:200});
+      cleanupOk=true;
+    }
+    const diagnostic={mode:'owned Windows PowerShell phase diagnostic, not a benchmark',pins:PINS,
+      omp:{version:'19.6.0',sha256:OMP_PIN}, exactStage:{A:a.sha,B:b.sha}, deadlineMs:15000, cleanupOk, probes};
+    const text=JSON.stringify(diagnostic,null,2)+'\n';
+    if(output) await writeFile(output,text,{flag:'wx'});
+    process.stdout.write(text);
+    // A timeout or empty output is a useful observed outcome, not a passed product gate.
+    if(probes.length!==3 || probes.some(x=>!x.ownedStopOk||!x.proof||x.error||x.filetimeMatches===false)) process.exitCode=1;
+    return;
+  }
   const assets={A:a,B:b}, records=[], hubs=[], orchestration=[];
   const warm={};
   const record = async (arm,kind,pair,hub) => {
