@@ -48,6 +48,14 @@ test('Windows parent proof preserves the exact decimal token and only accepts th
   assert.equal(parse('not a parent-owner response', pid), undefined);
 });
 
+test('Windows fallback queries only this process and writes exact invariant FILETIME', async () => {
+  const { windowsGenerationCommand } = await import('./agent-bridge.ts');
+  assert.equal(windowsGenerationCommand(),
+    "$ErrorActionPreference='Stop'; $owner=[System.Diagnostics.Process]::GetProcessById(" + process.pid
+    + "); try { [Console]::Out.WriteLine($owner.StartTime.ToUniversalTime().ToFileTimeUtc().ToString("
+    + "[System.Globalization.CultureInfo]::InvariantCulture)) } finally { $owner.Dispose() }");
+});
+
 test('Windows generation query diagnostics separate an actual child deadline from cancellation and do not emit its command', { timeout: 10_000 }, async () => {
   const { runForGeneration, windowsGenerationFailure } = await import('./agent-bridge.ts');
   const running = new AbortController();

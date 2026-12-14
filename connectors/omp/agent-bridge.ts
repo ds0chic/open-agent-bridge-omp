@@ -281,6 +281,13 @@ export function parseWindowsParentOwner(output: string, selfPid: number): string
   }
 }
 
+export function windowsGenerationCommand(): string {
+  // Bypass PowerShell cmdlet discovery; read the same OS FILETIME for ourselves.
+  return "$ErrorActionPreference='Stop'; $owner=[System.Diagnostics.Process]::GetProcessById(" + process.pid
+    + "); try { [Console]::Out.WriteLine($owner.StartTime.ToUniversalTime().ToFileTimeUtc().ToString("
+    + "[System.Globalization.CultureInfo]::InvariantCulture)) } finally { $owner.Dispose() }";
+}
+
 // Capture once per host process. FILETIME / procfs startticks match oab-sys.
 async function hostGeneration(entry: BridgeEntry | undefined, signal: AbortSignal): Promise<string> {
   if (process.platform === "win32") {
@@ -306,8 +313,7 @@ async function hostGeneration(entry: BridgeEntry | undefined, signal: AbortSigna
     if (!systemRoot || !isAbsolute(systemRoot)) throw new Error("Windows system directory unavailable");
     const ps = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const token = windowsGeneration(await runForGeneration(ps, [
-      "-NoProfile", "-NonInteractive", "-Command",
-      "(Get-Process -Id " + process.pid + ").StartTime.ToUniversalTime().ToFileTimeUtc()",
+      "-NoProfile", "-NonInteractive", "-Command", windowsGenerationCommand(),
     ], signal, WINDOWS_FALLBACK_GENERATION_TIMEOUT_MS).catch(error => { throw windowsGenerationFailure(error, signal); }));
     if (token === undefined) throw new Error("could not verify the OMP process generation");
     return token;
