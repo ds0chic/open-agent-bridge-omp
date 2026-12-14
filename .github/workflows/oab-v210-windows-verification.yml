@@ -79,6 +79,7 @@ jobs:
         with:
           name: oab-v2.1.0-matched-windows-builds
           path: stage/
+          include-hidden-files: true
           if-no-files-found: error
           compression-level: 1
           retention-days: 7
