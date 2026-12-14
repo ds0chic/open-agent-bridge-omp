@@ -223,11 +223,14 @@ const providerCfg = [
 
 async function prepare(base,assets,hub,kind) {
   const folder=await mkdtemp(join(base,assets.label+'-'+kind+'-case-'));
-  const project=join(folder,'project'), env=makeEnv(folder,hub.url,hub.identity);
+  // Keep each owned sample in a fresh scoped identity even when the Hub is warm.
+  // /agents intentionally retains disconnected history for previously used identities.
+  const identity='fixture-'+randomUUID();
+  const project=join(folder,'project'), env=makeEnv(folder,hub.url,identity);
   await Promise.all([project,env.PI_CODING_AGENT_DIR,env.APPDATA,env.LOCALAPPDATA,env.XDG_RUNTIME_DIR,env.AGENT_BRIDGE_STATE_DIR]
     .map(path=>mkdir(path,{recursive:true})));
   await writeFile(join(env.PI_CODING_AGENT_DIR,'models.yml'),providerCfg);
-  await command(assets.cli,['setup','omp','--project',project,'--identity',hub.identity,'--backend-url',hub.url],env,project);
+  await command(assets.cli,['setup','omp','--project',project,'--identity',identity,'--backend-url',hub.url],env,project);
   const ext=join(project,'.omp','extensions','open-agent-bridge.ts');
   assert.equal(await hash(ext),assets.sha[FILES[2]],'Installer did not copy exact tracked connector');
   const cfg=join(project,'.omp','mcp.json');
@@ -235,7 +238,7 @@ async function prepare(base,assets,hub,kind) {
   const entry=raw.mcpServers?.['open-agent-bridge'];
   assert(entry?.disabled===true && samePath(entry.command,assets.cli),'Unexpected installer entry/parallel MCP');
   assert.deepEqual(entry.args.slice(0,2),['mcp','start']);
-  assert(entry.args.includes(hub.identity) && entry.args.includes(hub.url),'Installer entry is not scoped to owned Hub');
+  assert(entry.args.includes(identity) && entry.args.includes(hub.url),'Installer entry is not scoped to owned Hub');
   if (assets.label==='B') {
     assert.equal(entry.enabled,false,'Candidate installer must actually disable native OMP MCP');
     assert.equal(entry.env?.OAB_OMP_PARENT_OWNER,entry.command,'Candidate installer did not opt in native owner helper');
@@ -250,7 +253,7 @@ async function prepare(base,assets,hub,kind) {
   if (!entry.args.includes('--no-auto-start')) entry.args.push('--no-auto-start');
   if (kind==='legacy-config') delete entry.env.OAB_OMP_PARENT_OWNER;
   await writeFile(cfg,JSON.stringify(raw,null,2)+'\n');
-  return {folder,project,env,ext};
+  return {folder,project,env,ext,identity};
 }
 
 // Pinned OMP 19.6.0 exposes top-level tools in dumpTools, but by default
@@ -455,14 +458,14 @@ async function onceSample(base,assets,hub,kind,omp) {
       const pid=proc.child.pid;
       ensureRunning(proc,'OMP');
       sidecar=join(ctx.env.XDG_RUNTIME_DIR,'open-agent-bridge','omp-session-'+pid+'.json');
-      const route='/agents?entryType=client&identity='+hub.identity;
+      const route='/agents?entryType=client&identity='+ctx.identity;
       const [rpcObserved, onlineObserved]=await Promise.allSettled([
         observeOmp(proc,t0,signal,trace.rpc).then(result=>{rpc=result;return result;}),
         until('OMP exact bound and WS online',t0+TIMEOUT_MS,async()=>{
           ensureRunning(proc,'OMP');
           const rows=await json(hub.url,route);
           assert(Array.isArray(rows),'Unexpected /agents reply');
-          const candidate=rows.filter(x=>x.pid===pid && x.identity===hub.identity);
+          const candidate=rows.filter(x=>x.pid===pid && x.identity===ctx.identity);
           trace.registry.polls++;
           trace.registry.maxRows=Math.max(trace.registry.maxRows,rows.length);
           trace.registry.matchingPid=Math.max(trace.registry.matchingPid,candidate.length);
@@ -470,7 +473,7 @@ async function onceSample(base,assets,hub,kind,omp) {
             candidate.filter(x=>rpc&&x.session?.id===rpc.sid).length);
           trace.registry.bound=Math.max(trace.registry.bound,candidate.filter(x=>x.sessionStatus==='bound').length);
           trace.registry.ws=Math.max(trace.registry.ws,candidate.filter(x=>x.wsConnected===true).length);
-          const row=exactRow(rows,pid,hub.identity);
+          const row=exactRow(rows,pid,ctx.identity);
           if (row) { const at=performance.now(); trace.registry.onlineMs=at-t0; return {row,at}; }
         },signal),
       ]);
@@ -494,7 +497,7 @@ async function onceSample(base,assets,hub,kind,omp) {
       assert(pong.status==='pong'&&pong.sid===rpc.sid,'Named pipe did not confirm the exact OMP session');
       const finalRows=await json(hub.url,route);
       assert.equal(finalRows.length,1,'Found an extra registration for this owned fixture identity');
-      const finalRow=exactRow(finalRows,pid,hub.identity,rpc.sid);
+      const finalRow=exactRow(finalRows,pid,ctx.identity,rpc.sid);
       assert.equal(finalRow?.agentId,online.row.agentId,'Owned exact registration changed during verification');
       proof={
         readyMs:rpc.readyMs, toolsMs:rpc.toolsMs, wsOnlineMs:online.at-t0,
@@ -653,7 +656,7 @@ async function main(f) {
     omp:{version:'19.6.0',sha256:OMP_PIN}, pins:PINS, inputs:{A:{version:a.version,sha:a.sha},B:{version:b.version,sha:b.sha}},
     conditions:{
       pollMs:POLL_MS,warmPairs:warmN,freshHubPairs:coldN,legacyConfigSamples:legacyN,
-      phase:'Fresh OMP process using the same pre-read executable; the timed campaign follows functional smoke and alternates arm order. Warm Hubs are ready; the fresh Hub starts with an empty database, not an OS reboot or default auto-start.',
+      phase:'Fresh OMP process using the same pre-read executable; the timed campaign follows functional smoke and alternates arm order. Each sample uses a fresh fixture identity. Warm Hubs are ready; a fresh Hub starts with an empty database, not an OS reboot or default auto-start.',
       tools:'OMP v1 get_state after session_start; exact OAB tool names from top-level or the default mounted command catalogs. No prompts recorded, commands invoked, or model calls.',
       config:'Same native loader disabled on both arms: A pre-fix generated entry receives enabled:false only in this fixture; B generated it. Legacy control only removes B native owner marker. No OMP tool settings changed.',
       endpoint:'First polling observation of healthy, bound, wsConnected exact OMP registration, verified against native RPC ID.',
