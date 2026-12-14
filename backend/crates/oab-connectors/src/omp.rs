@@ -534,15 +534,17 @@ impl HarnessConnector for OmpConnector {
         let args = crate::config_edit::mcp_start_args(identity, req.backend_url.as_deref());
 
         // Validate and update mcp.json BEFORE replacing the installed extension (R3-06).
-        crate::config_edit::upsert_json_mcp_server(
-            &mcp_path,
-            "open-agent-bridge",
-            json!({
-                "command": oab_bin.display().to_string(),
-                "args": args,
-                "disabled": true
-            }),
-        )?;
+        let mut server = json!({
+            "command": oab_bin.display().to_string(),
+            "args": args,
+            "disabled": true
+        });
+        // Only setup's own absolute companion opts in. Older and manually
+        // configured entries still use the extension's Windows fallback.
+        if cfg!(windows) && oab_bin.is_absolute() {
+            server["env"] = json!({"OAB_OMP_PARENT_OWNER": oab_bin.display().to_string()});
+        }
+        crate::config_edit::upsert_json_mcp_server(&mcp_path, "open-agent-bridge", server)?;
         if let Err(e) = crate::config_edit::write_atomic(&ext_dest, &ext_src) {
             let rb = match prev_mcp {
                 Some(bytes) => std::fs::write(&mcp_path, bytes),

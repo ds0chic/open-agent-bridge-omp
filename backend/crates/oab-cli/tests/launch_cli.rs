@@ -49,6 +49,32 @@ fn non_terminal_launch_stops_before_contacting_hub_or_starting_an_adapter() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("interactively in a local terminal"));
 }
 
+#[cfg(windows)]
+#[test]
+fn omp_owner_helper_returns_the_current_test_process_generation() {
+    let cli = env!("CARGO_BIN_EXE_oab");
+    let output = Command::new(cli)
+        .args(["omp", "parent-owner"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let owner = oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap();
+    assert!(owner.is_current(owner.pid));
+    assert_eq!(
+        value,
+        serde_json::json!({"pid": owner.pid, "procStart": owner.proc_start})
+    );
+
+    // The internal operation accepts no alternate PID or path.
+    let extra = Command::new(cli)
+        .args(["omp", "parent-owner", "0"])
+        .output()
+        .unwrap();
+    assert!(!extra.status.success());
+    assert!(extra.stdout.is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn omp_launch_waits_for_the_fresh_child_id_not_a_stale_registration() {

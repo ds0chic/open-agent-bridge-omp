@@ -9,7 +9,7 @@ use oab_protocol::compat::{
     ClientInfo, SessionInfo, SessionTransport, DELIVERY_UNKNOWN, PRE_NATIVE_FAILURE,
 };
 use oab_protocol::mcp::mcp_tool_definitions;
-use oab_sys::proc_tree::{local_hostname, parent_pid, ProcessSnapshot};
+use oab_sys::proc_tree::{local_hostname, ProcessSnapshot};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -53,7 +53,7 @@ impl BridgeRuntime {
     pub fn new(opts: McpOptions) -> Arc<Self> {
         let host_pid = opts.host_pid.unwrap_or_else(|| {
             let snap = ProcessSnapshot::capture();
-            let ppid = parent_pid();
+            let ppid = snap.parent_of(std::process::id());
             snap.find_non_shell_ancestor(ppid, 6)
                 .map(|n| n.pid)
                 .unwrap_or(ppid)

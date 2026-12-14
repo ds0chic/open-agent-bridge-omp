@@ -288,6 +288,9 @@ enum AgySub {
 
 #[derive(Subcommand)]
 enum OmpSub {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ParentOwner,
     InstallExtension {
         #[arg(long)]
         project: Option<PathBuf>,
@@ -921,6 +924,13 @@ pub async fn run_cli() -> Result<()> {
             } => antigravity::cmd_hook_stop(&backend_url, project, &identity).await,
         },
         Commands::Omp { sub } => match sub {
+            #[cfg(windows)]
+            OmpSub::ParentOwner => {
+                let owner = oab_sys::proc_tree::direct_parent_owner()
+                    .ok_or_else(|| anyhow::anyhow!("could not verify the OMP parent process"))?;
+                println!("{}", serde_json::json!({"pid": owner.pid, "procStart": owner.proc_start}));
+                Ok(())
+            }
             OmpSub::InstallExtension { project, identity } => {
                 setup::cmd_setup("omp", project, &identity, false, &oab_protocol::default_backend_url())
             }
