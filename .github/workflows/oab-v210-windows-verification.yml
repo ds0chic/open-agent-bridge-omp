@@ -1,0 +1,136 @@
+name: OAB v2.1.0 Windows-only release verification
+
+on:
+  push:
+    branches: [ci/oab-v2.1.0-win-d6c439c30df5]
+
+permissions:
+  contents: read
+
+env:
+  BASE: bb47b204e86b7620a51d6d5f862af84849b249e3
+  BASE_TREE: 5cd341dab481964d793193d7d539cd711c13725f
+  CANDIDATE: d6c439c30df5ad72f54a77d3354d8758bf957fc8
+  CANDIDATE_TREE: 344638dcdfc84b2d2e4abe3390c1e882725c2cec
+  VERSION: 2.1.0
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  windows-oab:
+    name: Windows x64 OAB tests, paired native OMP proof and packages
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: verifier
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: baseline
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+          path: source
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.24.0
+      - name: Verify source identities and normal OMP fixtures
+        run: |
+          if ((git -C baseline rev-parse HEAD).Trim() -ne $env:BASE -or (git -C baseline rev-parse 'HEAD^{tree}').Trim() -ne $env:BASE_TREE) { throw "wrong baseline" }
+          if ((git -C source rev-parse HEAD).Trim() -ne $env:CANDIDATE -or (git -C source rev-parse 'HEAD^{tree}').Trim() -ne $env:CANDIDATE_TREE) { throw "wrong candidate" }
+          rustc -vV
+          cargo -vV
+          node --test source/connectors/omp/agent-bridge.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows OMP Node fixtures failed" }
+      - name: Download only the pinned official OMP Windows x64 binary
+        run: |
+          $omp = Join-Path $env:RUNNER_TEMP 'omp-v19.6.0-windows-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw "OMP SHA-256 mismatch" }
+          "PINNED_OMP=$omp" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Same-runner locked release build; stage baseline before candidate
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'oab-matched-target'
+          $built = Join-Path $env:CARGO_TARGET_DIR 'release'
+          $pack = 'verifier/.github/oab-verification/package-oab.py'
+          cargo build --locked --release --manifest-path baseline/backend/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { throw "baseline release build failed" }
+          python $pack stage --source baseline --built $built --out stage/a --commit $env:BASE --version 2.0.2
+          if ($LASTEXITCODE -ne 0) { throw "baseline stage failed" }
+          cargo build --locked --release --manifest-path source/backend/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { throw "candidate backend release build failed" }
+          cargo build --locked --release --manifest-path source/frontend/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "candidate panel release build failed" }
+          python $pack stage --source source --built $built --out stage/b --commit $env:CANDIDATE --version $env:VERSION --panel
+          if ($LASTEXITCODE -ne 0) { throw "candidate stage failed" }
+      - name: Retain exact A/B stage bytes for download-only verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.1.0-matched-windows-builds
+          path: stage/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+      - name: Candidate backend and panel tests and Clippy
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'oab-matched-target'
+          cargo test --locked --release --manifest-path source/backend/Cargo.toml --workspace --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw "candidate backend tests failed" }
+          cargo clippy --locked --release --manifest-path source/backend/Cargo.toml --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { throw "candidate backend Clippy failed" }
+          cargo test --locked --release --manifest-path source/frontend/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "candidate panel tests failed" }
+          cargo clippy --locked --release --manifest-path source/frontend/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { throw "candidate panel Clippy failed" }
+      - name: Real pinned OMP RPC proof and paired startup timings
+        run: |
+          New-Item -ItemType Directory -Path proof | Out-Null
+          Copy-Item -LiteralPath stage/a/BUILD-PROOF.json -Destination proof/a-build.json
+          Copy-Item -LiteralPath stage/b/BUILD-PROOF.json -Destination proof/b-build.json
+          $proofArgs = @('--a-root','stage/a','--b-root','stage/b','--a-manifest','proof/a-build.json','--b-manifest','proof/b-build.json','--omp',$env:PINNED_OMP)
+          node verifier/.github/oab-verification/omp-startup-ab.mjs @proofArgs --smoke --output proof/omp-smoke.json
+          if ($LASTEXITCODE -ne 0) { throw "real pinned OMP smoke failed; no timing campaign was run" }
+          node verifier/.github/oab-verification/omp-startup-ab.mjs @proofArgs --output proof/omp-startup-ab.json --warm-pairs 30 --cold-pairs 3 --fallback-samples 2
+          if ($LASTEXITCODE -ne 0) { throw "real pinned OMP verification failed" }
+      - name: Package the exact tested B bytes and check the extracted version and executables
+        run: |
+          python verifier/.github/oab-verification/package-oab.py pack --stage stage/b --out packages --commit $env:CANDIDATE --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "packaging failed" }
+          $full = Join-Path (Get-Location) "packages/open-agent-bridge-v$($env:VERSION)-windows-x86_64.zip"
+          $extracted = Join-Path $env:RUNNER_TEMP 'oab-extracted-package'
+          Expand-Archive -LiteralPath $full -DestinationPath $extracted
+          $cli = Join-Path $extracted 'bin/oab.exe'
+          $ver = & $cli --version
+          if ($LASTEXITCODE -ne 0 -or $ver.Trim() -ne "oab $env:VERSION") { throw "extracted CLI version mismatch" }
+          foreach ($exe in @('oab.exe','oab-server.exe','open-agent-bridge.exe','oab-panel.exe')) {
+            $testHash = (Get-FileHash -LiteralPath "stage/b/bin/$exe" -Algorithm SHA256).Hash
+            $packageHash = (Get-FileHash -LiteralPath (Join-Path $extracted "bin/$exe") -Algorithm SHA256).Hash
+            if ($testHash -ne $packageHash) { throw "packaging changed $exe" }
+          }
+      - name: Retain source-bound verification proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.1.0-proof
+          path: proof/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Retain the completed Windows package set without publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.1.0-windows-x86_64-verified-packages
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
