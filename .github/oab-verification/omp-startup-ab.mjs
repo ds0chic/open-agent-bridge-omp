@@ -261,7 +261,7 @@ function availableTools(dumpTools, systemPrompt) {
         const line=lines[j].trim();
         if(/^#{1,6}\s/.test(line)) break;
         if(line.startsWith('Run each as a command with the bash tool.')) documented=true;
-        const row=/^-\s+([A-Za-z0-9_]+)\s+→\s+\x60([A-Za-z0-9_]+)\x60(?:\s+—\s+.+)?$/.exec(line);
+        const row=/^-\s+"([A-Za-z0-9_]+)"\s+→\s+\x60([A-Za-z0-9_]+)\x60(?:\s+—\s+.+)?$/.exec(line);
         if(row && row[2]==='mcp__open_agent_bridge_'+row[1]) mappings.push(row[2]);
       }
       if(documented) found.push(...mappings);
@@ -307,7 +307,16 @@ function observeOmp(proc,t0,signal,trace) {
       try {
         let frame;
         try { frame=JSON.parse(line); } catch { throw new Error('Invalid OMP RPC frame (contents not retained)'); }
-        if (frame.type==='ready' && !sent) {
+        if (frame.type==='extension_error' && typeof frame.extensionPath==='string'
+          && basename(frame.extensionPath)==='open-agent-bridge.ts') {
+          trace.extensionErrorCount=(trace.extensionErrorCount??0)+1;
+          if (trace.extensionErrorCount<=4 && typeof frame.event==='string' && /^[a-z_]+$/.test(frame.event)) {
+            (trace.extensionEvents??=[]).push(frame.event);
+            for(const line of safeDiagnosticLines('extension error: '+String(frame.error??'')).slice(0,1)) {
+              (trace.extensionErrors??=[]).push(line);
+            }
+          }
+        } else if (frame.type==='ready' && !sent) {
           readyAt=performance.now(); sent=true; trace.readyMs=readyAt-t0;
           assert.equal(frame.protocolVersion,1,'Expected OMP JSONL v1');
           child.stdin.write(JSON.stringify({id,type:'get_state'})+'\n');
@@ -592,6 +601,9 @@ async function main(f) {
       for (const key of ['ompStderr','mcpStderr','hubStderr']) {
         result.trace[key]=result.trace[key]?.map(line=>redact(line,root,assets,omp));
       }
+      if(result.trace.rpc.extensionErrors) {
+        result.trace.rpc.extensionErrors=result.trace.rpc.extensionErrors.map(line=>redact(line,root,assets,omp));
+      }
       if(result.trace.companionCheck) result.trace.companionCheck=redact(result.trace.companionCheck,root,assets,omp);
     }
     records.push({arm,kind,pair,...result});
@@ -671,9 +683,10 @@ if(flags.help){
   assert.deepEqual(availableTools([{name}],null).topLevel,[name]);
   assert.deepEqual(availableTools([],exactCatalog.replace('More commands','Other text')).missing,TOOL_NAMES);
   const mcpCatalog=['## MCP Tool Commands','Run each as a command with the bash tool.',
-    '- send → '+tick+name+tick+' — fixture'].join('\n');
+    '- "send" → '+tick+name+tick+' — fixture'].join('\n');
   assert.deepEqual(availableTools([],[mcpCatalog]).mounted,[name]);
-  assert.deepEqual(availableTools([],mcpCatalog.replace('send →','other →')).mounted,[]);
+  assert.deepEqual(availableTools([],mcpCatalog.replace('"send"','"other"')).mounted,[]);
   assert.deepEqual(availableTools([],mcpCatalog.replace('Run each as a command with the bash tool.','Other content')).mounted,[]);
+  assert.deepEqual(availableTools([],mcpCatalog.replace('"send"','send')).mounted,[]);
   console.log('self-test: OK (only deterministic pure helpers; no binaries)');
 } else await main(flags).catch(e=>{console.error(String(e?.message ?? e));process.exitCode=1;});
