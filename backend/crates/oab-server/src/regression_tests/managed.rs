@@ -28,7 +28,7 @@ async fn ws(base: &str, suffix: &str) -> Ws {
 
 #[tokio::test]
 async fn managed_rebind_does_not_drain_before_durable_native_receipt() {
-    const AID: &str = "client-claude-managed-fixture";
+    const AID: &str = "client-omp-managed-fixture";
     const SID: &str = "ed2917de-5d85-4a6e-b6ff-47988fd409be";
     let (base, state, _tmp) = server().await;
     let gate = Arc::new(crate::drain::Drain::starting());
@@ -37,18 +37,18 @@ async fn managed_rebind_does_not_drain_before_durable_native_receipt() {
     assert!(state.drain.set(gate.clone()).is_ok());
     gate.activate();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    register(&client, &base, AID, "claude", SID, ID).await;
+    register(&client, &base, AID, "omp", SID, ID).await;
 
     let mut old = ws(&base, "").await;
     assert_eq!(receive(&mut old, "snapshot").await["managedHubInstanceId"], json!(instance.to_string()));
     let claim = json!({"type":"identify_managed","identity":ID,"instanceId":instance.to_string(),
-        "sessions":[{"agentId":AID,"client":"claude","nativeSessionId":SID}]});
+        "sessions":[{"agentId":AID,"client":"omp","nativeSessionId":SID}]});
     old.send(WsMsg::Text(claim.to_string().into())).await.unwrap();
     assert_eq!(receive(&mut old, "identified_managed").await["sessions"], claim["sessions"]);
 
     // Normal reconnect race: the new HTTP registration arrives before the
     // prior WS closes. Closing it must not delete the fresh registration.
-    register(&client, &base, AID, "claude", SID, ID).await;
+    register(&client, &base, AID, "omp", SID, ID).await;
     old.close(None).await.unwrap();
     drop(old);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -64,7 +64,10 @@ async fn managed_rebind_does_not_drain_before_durable_native_receipt() {
     receive(&mut panel, "snapshot").await;
 
     let saved = post_in(&client, &base, ID, "managed-fixture-sender", AID, "hello").await;
-    assert_eq!(receive(&mut native, "channel.message").await["data"]["messageId"], saved["messageId"]);
+    let delivered = receive(&mut native, "channel.message").await;
+    assert_eq!(delivered["data"]["messageId"], saved["messageId"]);
+    assert_eq!(delivered["managedReceipt"]["nativeSessionId"], SID);
+    let proof = delivered["managedReceipt"]["proof"].as_str().expect("direct route proof");
     let panel_change = receive(&mut panel, "hub.changed").await;
     assert!(panel_change["data"]["event"].is_string());
     assert!(panel_change["data"].get("content").is_none());
@@ -72,6 +75,7 @@ async fn managed_rebind_does_not_drain_before_durable_native_receipt() {
     let put_ack = |state: &str| client.post(format!("{base}/channel/ack")).json(&json!({
         "messageId":saved["messageId"],"conversationId":saved["conversationId"],
         "attemptCount":saved["attemptCount"],"actorId":AID,"actorType":"client","state":state,
+        "managedReceiptProof":proof,
     }));
     assert!(put_ack("delivered_to_bridge").send().await.unwrap().status().is_success());
     assert!(!gate.close_when_idle(Duration::from_millis(10)).await);

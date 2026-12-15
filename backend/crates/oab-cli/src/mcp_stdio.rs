@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use oab_connectors::prompt::build_injection_prompt;
 use oab_connectors::{
-    build_stable_client_agent_id, BoundSession, ConnectorRegistry, HostContext, PipeOutcomeKind,
+    build_stable_client_agent_id, BoundSession, ConnectorRegistry, DeliveryEndpoint, HostContext, PipeOutcomeKind,
 };
 use oab_protocol::compat::{
     AgentCapabilities, AgentCard, AgentRegistration, ChannelDeliveryState, ChannelMessage,
@@ -28,6 +28,11 @@ pub struct McpOptions {
     pub identity: String,
     pub host_pid: Option<u32>,
     pub auto_start_backend: bool,
+}
+
+struct ManagedReceipt<'a> {
+    proof: Uuid,
+    session: &'a str,
 }
 
 pub struct BridgeRuntime {
@@ -309,7 +314,7 @@ impl BridgeRuntime {
     async fn managed_identify(&self, instance: &str) -> Option<Value> {
         let sessions: Vec<Value> = self.build_registrations().await.into_iter().filter_map(|reg| {
             let session = reg.session?;
-            (reg.session_status.as_deref() == Some("bound") && !session.id.trim().is_empty())
+            (reg.session_status.as_deref() == Some("bound") && session.client == "omp" && !session.id.trim().is_empty())
                 .then(|| json!({"agentId":reg.agent_id, "client":session.client, "nativeSessionId":session.id}))
         }).collect();
         (!sessions.is_empty() && sessions.len() <= 64).then(|| json!({
@@ -364,8 +369,9 @@ impl BridgeRuntime {
         actor_id: &str,
         state: ChannelDeliveryState,
         detail: String,
+        managed: Option<&ManagedReceipt<'_>>,
     ) -> Result<()> {
-        let body = json!({
+        let mut body = json!({
             "conversationId": msg.conversation_id,
             "messageId": msg.message_id,
             "state": state,
@@ -375,20 +381,23 @@ impl BridgeRuntime {
             "detail": detail,
             "attemptCount": msg.attempt_count,
         });
+        if let Some(managed) = managed {
+            body["managedReceiptProof"] = json!(managed.proof.to_string());
+        }
         let url = format!("{}/channel/ack", self.opts.backend_url.trim_end_matches('/'));
         self.http.post(url).json(&body).send().await?.error_for_status()?;
         Ok(())
     }
 
-    pub async fn handle_incoming_message(&self, msg: ChannelMessage, relayed: bool) {
+    async fn handle_incoming_message(&self, msg: ChannelMessage, relayed: bool, managed: Option<&ManagedReceipt<'_>>) {
         if let Err(e) = self.rebind_if_changed().await {
             eprintln!("[oab-mcp] registration failed: {e:#}");
-        } else if let Err(e) = self.deliver_incoming(msg, relayed).await {
+        } else if let Err(e) = self.deliver_incoming(msg, relayed, managed).await {
             eprintln!("[oab-mcp] ACK failed: {e:#}");
         }
     }
 
-    async fn deliver_incoming(&self, msg: ChannelMessage, relayed: bool) -> Result<()> {
+    async fn deliver_incoming(&self, msg: ChannelMessage, relayed: bool, managed: Option<&ManagedReceipt<'_>>) -> Result<()> {
         let primary_id = self
             .client_agent_id
             .read()
@@ -397,6 +406,10 @@ impl BridgeRuntime {
             .expect("only an identified connection receives channel messages, and identifying needs an id");
         let actor = msg.to_agent_id.clone().unwrap_or_else(|| primary_id.clone());
         if msg.from_agent_id == actor {
+            if managed.is_some() {
+                return self.post_ack(&msg, &actor, ChannelDeliveryState::Failed,
+                    format!("{PRE_NATIVE_FAILURE} self-delivery is not a managed native handoff"), managed).await;
+            }
             return Ok(());
         }
         let owned_bound = {
@@ -417,6 +430,7 @@ impl BridgeRuntime {
                         format!(
                             "{PRE_NATIVE_FAILURE} {actor} was rebound to {primary_id}; the message was not injected."
                         ),
+                        managed,
                     )
                     .await;
             }
@@ -428,6 +442,7 @@ impl BridgeRuntime {
                     &actor,
                     ChannelDeliveryState::Failed,
                     format!("{PRE_NATIVE_FAILURE} {actor} has no bound native session."),
+                    managed,
                 )
                 .await;
         };
@@ -446,29 +461,52 @@ impl BridgeRuntime {
                         "{PRE_NATIVE_FAILURE} Target session {target_sid} != active session {}",
                         bound.session_id
                     ),
+                    managed,
                 )
                 .await;
             }
         }
+
+        let exact_omp = if let Some(receipt) = managed {
+            match &bound.endpoint {
+                DeliveryEndpoint::HostInboxPipe { owner, pipe, session_id }
+                    if bound.harness == "omp" && bound.session_id == receipt.session && session_id == receipt.session =>
+                {
+                    Some((owner, pipe, session_id))
+                }
+                _ => return self.post_ack(&msg, &actor, ChannelDeliveryState::Failed,
+                    format!("{PRE_NATIVE_FAILURE} exact managed OMP session is no longer bound"), managed).await,
+            }
+        } else { None };
 
         self.post_ack(
             &msg,
             &actor,
             ChannelDeliveryState::DeliveredToBridge,
             "Received by local MCP connector".into(),
+            managed,
         )
         .await?;
 
         let prompt = build_injection_prompt(&msg, "reply (open-agent-bridge MCP tool)", relayed);
-        let outcome = self
-            .connectors
-            .deliver_turn(&bound.harness, &bound.endpoint, &msg.message_id, &prompt)
-            .await;
-        if outcome.ok {
-            self.post_ack(&msg, &actor, ChannelDeliveryState::DisplayedToClient, outcome.detail)
+        let (ok, kind, detail) = match exact_omp {
+            Some((owner, pipe, session)) => {
+                let input = json!({"type":"user","id":msg.message_id,"sessionId":session,
+                    "message":{"role":"user","content":prompt}});
+                let ack = oab_sys::pipe_io::request_exact_omp_ack(pipe, owner, &input, &msg.message_id,
+                    session, Duration::from_secs(5)).await;
+                (ack.ok, ack.kind, ack.detail)
+            }
+            None => {
+                let outcome = self.connectors.deliver_turn(&bound.harness, &bound.endpoint, &msg.message_id, &prompt).await;
+                (outcome.ok, outcome.kind, outcome.detail)
+            }
+        };
+        if ok {
+            self.post_ack(&msg, &actor, ChannelDeliveryState::DisplayedToClient, detail, managed)
                 .await
         } else {
-            let prefix = match outcome.kind {
+            let prefix = match kind {
                 PipeOutcomeKind::Unknown => DELIVERY_UNKNOWN,
                 _ => PRE_NATIVE_FAILURE,
             };
@@ -476,7 +514,8 @@ impl BridgeRuntime {
                 &msg,
                 &actor,
                 ChannelDeliveryState::Failed,
-                format!("{prefix} {}", outcome.detail),
+                format!("{prefix} {detail}"),
+                managed,
             )
             .await
         }
@@ -647,7 +686,15 @@ impl BridgeRuntime {
                                             if ev == "channel.message" {
                                                 if generation.is_some() && !managed_confirmed { break; }
                                                 if let Ok(msg) = serde_json::from_value::<ChannelMessage>(v["data"].clone()) {
-                                                    rt_ws.handle_incoming_message(msg, false).await;
+                                                    let managed = if let Some(id) = generation.as_deref() {
+                                                        let envelope = &v["managedReceipt"];
+                                                        let Some((proof, session)) = envelope["proof"].as_str()
+                                                            .and_then(|p| Uuid::parse_str(p).ok())
+                                                            .zip(envelope["nativeSessionId"].as_str()) else { break };
+                                                        if envelope["instanceId"].as_str() != Some(id) { break; }
+                                                        Some(ManagedReceipt { proof, session })
+                                                    } else { None };
+                                                    rt_ws.handle_incoming_message(msg, false, managed.as_ref()).await;
                                                 }
                                             }
                                         }
@@ -1167,8 +1214,8 @@ mod tests {
         });
         *rt.client_agent_id.write().await = Some("client-claude-rc4new".into());
 
-        rt.deliver_incoming(message_to("client-claude-rc4old"), false).await.unwrap();
-        rt.deliver_incoming(message_to("client-claude-rc4new"), false).await.unwrap();
+        rt.deliver_incoming(message_to("client-claude-rc4old"), false, None).await.unwrap();
+        rt.deliver_incoming(message_to("client-claude-rc4new"), false, None).await.unwrap();
 
         let acks = seen.lock().unwrap().clone();
         assert_eq!(acks.len(), 2, "{acks:?}");
@@ -1440,7 +1487,7 @@ mod tests {
             assert_eq!(wake["mcp"]["params"]["arguments"], json!({"target": aid_b}));
         }
 
-        rt.deliver_incoming(message_to(aid_a), false).await.unwrap();
+        rt.deliver_incoming(message_to(aid_a), false, None).await.unwrap();
         let acks = seen.lock().unwrap().clone();
         assert!(
             acks.iter()

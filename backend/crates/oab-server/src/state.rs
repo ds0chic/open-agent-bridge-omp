@@ -1124,6 +1124,9 @@ impl AppState {
             data: json!(msg),
         });
         if let Some(drain) = self.drain.get() {
+            if msg.from_agent_id == to_id && route == Route::NativeOnly {
+                return self.reject_managed_route(msg, to_id, "managed native self-delivery is not supported");
+            }
             if route == Route::NativeOnly {
                 // Lock order matches WS confirmation and cleanup. The exact
                 // registry and socket cannot change before try_send commits.
