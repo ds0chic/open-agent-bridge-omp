@@ -6,6 +6,7 @@ use tokio::{sync::{watch, Notify}, time::{timeout_at, Instant}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
+    Starting,
     Ready,
     Draining,
     Closing,
@@ -36,19 +37,33 @@ pub(crate) struct Permit {
     kind: Kind,
 }
 
-impl Default for Drain {
-    fn default() -> Self {
+impl Drain {
+    fn with_phase(phase: Phase) -> Self {
         Self {
-            state: Mutex::new(State { phase: Phase::Ready, work: 0, receipts: 0, sockets: 0 }),
-            phase: watch::channel(Phase::Ready).0,
+            state: Mutex::new(State { phase, work: 0, receipts: 0, sockets: 0 }),
+            phase: watch::channel(phase).0,
             changed: Notify::new(),
         }
     }
-}
 
-impl Drain {
-    pub(crate) fn ready(&self) -> bool {
-        *self.phase.borrow() == Phase::Ready
+    pub(crate) fn starting() -> Self {
+        Self::with_phase(Phase::Starting)
+    }
+
+    pub(crate) fn activate(&self) {
+        let mut state = self.state.lock().expect("drain mutex");
+        if state.phase == Phase::Starting {
+            state.phase = Phase::Ready;
+            self.phase.send_replace(Phase::Ready);
+        }
+    }
+
+    pub(crate) fn status(&self) -> &'static str {
+        match *self.phase.borrow() {
+            Phase::Starting => "starting",
+            Phase::Ready => "ok",
+            Phase::Draining | Phase::Closing => "draining",
+        }
     }
 
     pub(crate) fn closing(&self) -> bool {
@@ -57,7 +72,7 @@ impl Drain {
 
     pub(crate) fn enter(self: &Arc<Self>, kind: Kind) -> Option<Permit> {
         let mut state = self.state.lock().expect("drain mutex");
-        if state.phase == Phase::Closing
+        if matches!(state.phase, Phase::Starting | Phase::Closing)
             || (state.phase == Phase::Draining && !matches!(kind, Kind::Receipt))
         {
             return None;
@@ -74,7 +89,7 @@ impl Drain {
     /// must obtain the child permit before releasing its own.
     pub(crate) fn continuation(self: &Arc<Self>) -> Option<Permit> {
         let mut state = self.state.lock().expect("drain mutex");
-        if state.phase == Phase::Closing || (state.phase == Phase::Draining && state.work == 0) {
+        if matches!(state.phase, Phase::Starting | Phase::Closing) || (state.phase == Phase::Draining && state.work == 0) {
             return None;
         }
         state.work += 1;
@@ -149,9 +164,20 @@ pub(crate) async fn closing_signal(drain: Option<&Arc<Drain>>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prepared_instance_admits_no_work_until_activation() {
+        let gate = Arc::new(Drain::starting());
+        assert_eq!(gate.status(), "starting");
+        assert!(gate.enter(Kind::Work).is_none());
+        assert!(gate.enter(Kind::Receipt).is_none());
+        assert!(gate.enter(Kind::Socket).is_none());
+        gate.activate();
+        assert!(gate.enter(Kind::Work).is_some());
+    }
+
     #[tokio::test]
     async fn drain_counts_detached_work_and_receipts_and_seals_admission() {
-        let gate = Arc::new(Drain::default());
+        let gate = { let gate = Arc::new(Drain::starting()); gate.activate(); gate };
         let work = gate.enter(Kind::Work).unwrap();
         let socket = gate.enter(Kind::Socket).unwrap();
         let mut phase = gate.phase.subscribe();
@@ -175,10 +201,10 @@ mod tests {
 
     #[tokio::test]
     async fn deadline_reopens_admission_without_stopping_active_work() {
-        let gate = Arc::new(Drain::default());
+        let gate = { let gate = Arc::new(Drain::starting()); gate.activate(); gate };
         let work = gate.enter(Kind::Work).unwrap();
         assert!(!gate.close_when_idle(Duration::from_millis(1)).await);
-        assert!(gate.ready());
+        assert_eq!(gate.status(), "ok");
         assert!(gate.enter(Kind::Work).is_some());
         drop(work);
     }

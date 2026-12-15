@@ -62,7 +62,7 @@ pub struct Deployment {
 pub struct Instance {
     pub owner: ProcessOwner,
     pub id: Uuid,
-    pub version: String,
+    pub artifact: Artifact,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

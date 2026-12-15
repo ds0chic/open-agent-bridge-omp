@@ -8,7 +8,7 @@ use oab_sys::{
 };
 use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::windows::named_pipe::NamedPipeServer,
 };
 use uuid::Uuid;
@@ -55,15 +55,36 @@ pub fn enable(state: &Arc<AppState>, startup: Startup) -> Result<()> {
     let instance = Instance {
         owner: ProcessOwner::capture(std::process::id()).context("cannot identify managed Hub process")?,
         id: startup.reservation.instance,
-        version: env!("CARGO_PKG_VERSION").into(),
+        artifact: startup.reservation.artifact.clone(),
     };
     let pipe = hub_upgrade::control_pipe(instance.id)?;
-    state.drain.set(Arc::new(Drain::default()))
+    state.drain.set(Arc::new(Drain::starting()))
         .map_err(|_| anyhow::anyhow!("managed drain already initialized"))?;
     state.managed_instance.set(instance.id)
         .map_err(|_| anyhow::anyhow!("managed instance already initialized"))?;
     hub_upgrade::write_record(&startup.layout.instance(), &instance)?;
-    tokio::spawn(serve_control(state.clone(), pipe, instance.id));
+    let journal = startup.layout.journal();
+    let state = state.clone();
+    tokio::spawn(async move {
+        let activated = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let d = hub_upgrade::read_optional::<hub_upgrade::Deployment>(&journal)?;
+                if d.is_some_and(|d| d.format == hub_upgrade::FORMAT &&
+                    d.pending.is_none() && d.current.as_ref() == Some(&instance.artifact))
+                {
+                    return Ok::<_, io::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await;
+        if !matches!(activated, Ok(Ok(()))) {
+            tracing::warn!("managed Hub never received a committed activation");
+            let _ = state.shutdown_tx.send(());
+            return;
+        }
+        state.drain.get().expect("managed gate").activate();
+        serve_control(state, pipe, instance.id).await;
+    });
     Ok(())
 }
 
@@ -86,7 +107,11 @@ async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance
         };
         let mut reply = serde_json::to_vec(&DrainReply { accepted }).expect("serialize drain result");
         reply.push(b'\n');
-        let _ = tokio::time::timeout(Duration::from_millis(350), pipe.write_all(&reply)).await;
+        if matches!(tokio::time::timeout(Duration::from_millis(350), pipe.write_all(&reply)).await, Ok(Ok(()))) {
+            // A disconnect can discard unread pipe bytes; normally the caller
+            // closes its side after reading the reply.
+            let _ = tokio::time::timeout(Duration::from_millis(200), pipe.read(&mut [0])).await;
+        }
         let _ = pipe.disconnect();
         if accepted {
             if !state.drain.get().expect("managed gate").wait_for_sockets(Duration::from_millis(650)).await {
