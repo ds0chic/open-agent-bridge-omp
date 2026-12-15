@@ -39,9 +39,11 @@ async fn handle_mcp_delete() -> impl IntoResponse {
 
 async fn handle_mcp_post(
     State(state): State<Arc<AppState>>,
+    addr: crate::CallerAddress,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    let may_wake = crate::local_wake_allowed(addr, &headers);
     let caller_id = headers
         .get(HEADER_AGENT_ID)
         .and_then(|v| v.to_str().ok())
@@ -64,7 +66,7 @@ async fn handle_mcp_post(
         }
         for item in arr {
             if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(item.clone()) {
-                if let Some(resp) = handle_single_rpc(&state, req, caller_id.as_deref(), caller_name.as_deref()).await {
+                if let Some(resp) = handle_single_rpc(&state, req, caller_id.as_deref(), caller_name.as_deref(), may_wake).await {
                     responses.push(resp);
                 }
             }
@@ -90,7 +92,7 @@ async fn handle_mcp_post(
         }
     };
 
-    match handle_single_rpc(&state, req, caller_id.as_deref(), caller_name.as_deref()).await {
+    match handle_single_rpc(&state, req, caller_id.as_deref(), caller_name.as_deref(), may_wake).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -101,6 +103,7 @@ async fn handle_single_rpc(
     req: JsonRpcRequest,
     caller_id: Option<&str>,
     caller_name: Option<&str>,
+    may_wake: bool,
 ) -> Option<Value> {
     match req.method.as_str() {
         "initialize" => req.id.map(|id_val| {
@@ -141,7 +144,11 @@ async fn handle_single_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = execute_mcp_tool(state, name, args, caller_id, caller_name).await;
+            let result = if name == "wake_session" && (!may_wake || req.id.is_none()) {
+                err_text("Wake requires a direct local request with a reply id.")
+            } else {
+                execute_mcp_tool(state, name, args, caller_id, caller_name).await
+            };
             req.id.map(|id_val| {
                 json!({
                     "jsonrpc": "2.0",
@@ -199,10 +206,12 @@ pub async fn execute_mcp_tool(
                 Err(e) => return err_text(e.to_string()),
             };
             let summary = format!(
-                "OAB Server {} | online={} surrogates={} recoverable={} needs_attach={} unbridged={} | pending={} archived={} ws={} | httpMcp={}",
+                "OAB Server {} | online={} surrogates={} sleeping={} deep_sleep={} recoverable={} needs_attach={} unbridged={} | pending={} archived={} ws={} | httpMcp={}",
                 status.version,
                 status.counts.online,
                 status.counts.surrogates,
+                status.counts.sleeping,
+                status.counts.deep_sleep,
                 status.counts.recoverable,
                 status.counts.needs_attach,
                 status.counts.unbridged,
@@ -249,7 +258,33 @@ pub async fn execute_mcp_tool(
             );
             ok_json_text(&header, serde_json::to_value(&mesh).unwrap_or_default())
         }
+        "wake_session" => {
+            let req: oab_protocol::api::WakeRequest = match serde_json::from_value(args) {
+                Ok(req) => req,
+                Err(e) => return err_text(format!("Expected one exact local target: {e}")),
+            };
+            match state.wake_session(req, caller_id).await {
+                Ok(answer) => ok_json_text(
+                    if answer.changed { "Routing reactivated." } else { "Already active." },
+                    json!(answer),
+                ),
+                Err((_, reason)) => err_text(reason),
+            }
+        }
         "find_sessions" => {
+            let wanted = match args.get("state") {
+                None => None,
+                Some(v) => match serde_json::from_value::<oab_protocol::api::LifecycleState>(v.clone()) {
+                    Ok(state) => Some(state),
+                    Err(_) => return err_text("state must be active, sleeping or deep_sleep."),
+                },
+            };
+            let pick = match args.get("view") {
+                None => false,
+                Some(v) if v == "pick" => true,
+                Some(v) if v == "full" => false,
+                _ => return err_text("view must be full or pick."),
+            };
             let include_dropped = args
                 .get("includeDropped")
                 .and_then(|v| v.as_bool())
@@ -272,6 +307,9 @@ pub async fn execute_mcp_tool(
                 Ok(s) => s,
                 Err(e) => return err_text(e.to_string()),
             };
+            if let Some(wanted) = wanted {
+                sessions.retain(|s| s.lifecycle.is_some_and(|l| l.state == wanted));
+            }
             if !include_dropped {
                 sessions.retain(|s| s.ws_connected || s.agent_id.is_some());
             }
@@ -283,6 +321,8 @@ pub async fn execute_mcp_tool(
                 if !low.is_empty() {
                     sessions.retain(|s| {
                         s.short_id.to_lowercase().contains(&low)
+                            || s.agent_id.as_deref().is_some_and(|id| id.to_lowercase().contains(&low))
+                            || s.native_session_id.as_deref().is_some_and(|id| id.to_lowercase().contains(&low))
                             || s.project_name.to_lowercase().contains(&low)
                             || s.project_path.to_lowercase().contains(&low)
                             || s.name
@@ -301,10 +341,23 @@ pub async fn execute_mcp_tool(
                     });
                 }
             }
+            if pick {
+                let rows: Vec<_> = sessions.iter().map(|s| json!({
+                    "agentId":s.agent_id, "name":s.name, "harness":s.harness, "project":s.project_name,
+                    "bridgeState":s.bridge_state, "lifecycle":s.lifecycle,
+                })).collect();
+                return ok_text(Value::Array(rows).to_string());
+            }
             if sessions.is_empty() {
                 return ok_text("No matching sessions found.");
             }
-            let lines: Vec<String> = sessions.iter().map(format_candidate).collect();
+            let lines: Vec<String> = sessions.iter().map(|s| {
+                let mut line = format_candidate(s);
+                if let Some(l) = s.lifecycle {
+                    line.push_str(&format!(" routing={}", serde_json::to_value(l.state).unwrap_or_default()));
+                }
+                line
+            }).collect();
             ok_json_text(&lines.join("\n"), serde_json::to_value(&sessions).unwrap_or_default())
         }
         "list_agents" => {
@@ -318,6 +371,7 @@ pub async fn execute_mcp_tool(
                     skill: args.get("skill").and_then(|v| v.as_str()).map(str::to_string),
                     project: args.get("project").and_then(|v| v.as_str()).map(str::to_string),
                     healthy: healthy_only,
+                    transport: None,
                     identity: Some(identity.to_string()),
                     entry_type: None,
                 })
@@ -730,7 +784,7 @@ pub async fn execute_mcp_tool(
             ok_text(format!(
                 "# Open Agent Bridge V2 Guide\n\n\
                 ## 1. Two Planes (Why OAB is NOT just a plain MCP server)\n\
-                - **Tool Plane (`POST {}` or `oab mcp start`)**: Gives agents tools (`hub_status`, `find_sessions`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`). Pure HTTP MCP works backend-only for orchestrators & scripts.\n\
+                - **Tool Plane (`POST {}` or `oab mcp start`)**: Gives agents tools (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`). Pure HTTP MCP works backend-only for orchestrators & scripts.\n\
                 - **Wake & Session-Binding Plane (`HarnessConnector`)**: Standard MCP is request/response only; an idle coding agent sleeps between turns. Each Harness needs its own local connector (`claude` child env pipe, `omp`/`opencode` host extension pipe, `antigravity` hook+CSRF attach, `codex` app-server WS wrapper, `grok` ACP leader, `dsh` WS plugin) to wake the sleeping LLM and bind exact OS PID + native session ID.\n\n\
                 ## 2. Exact Addressing & Tailscale Cross-Device Mesh\n\
                 `send`, `message_client_session`, `heal_session` and `manage_session` take only the full `agentId` or the full native session id (`sessionId`) from `find_sessions`/`list_agents`. For remote Tailscale peer devices (inspected via `list_peers` or `find_sessions(includePeers=true)`), address remote sessions as `<peerId>::<agentId>`. Remote agents reply back automatically with `reply(message=...)`.\n\n\

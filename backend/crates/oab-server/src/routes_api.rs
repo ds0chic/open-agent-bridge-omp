@@ -21,6 +21,7 @@ pub fn router() -> Router<Arc<AppState>> {
             post(handle_setup_harness),
         )
         .route("/api/v1/sessions", get(handle_list_sessions))
+        .route("/api/v1/sessions/wake", post(handle_wake_session))
         .route("/api/v1/sessions/{agent}/inbox", get(handle_dsh_inbox).post(handle_dsh_read))
         .route("/api/v1/sessions/metadata", post(handle_update_metadata))
         .route("/api/v1/sessions/{target}", delete(handle_remove_session))
@@ -76,6 +77,7 @@ async fn handle_dsh_read(State(state): State<Arc<AppState>>, Path(agent): Path<S
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityQuery {
+    state: Option<oab_protocol::api::LifecycleState>,
     identity: Option<String>,
     query: Option<String>,
     harness: Option<String>,
@@ -156,6 +158,21 @@ async fn handle_setup_harness(
     }
 }
 
+async fn handle_wake_session(
+    State(state): State<Arc<AppState>>,
+    addr: crate::CallerAddress,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<oab_protocol::api::WakeRequest>,
+) -> Response {
+    if !crate::local_wake_allowed(addr, &headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"Wake requires a direct local connection."}))).into_response();
+    }
+    match state.wake_session(req, None).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err((status, reason)) => (status, Json(json!({"error":reason}))).into_response(),
+    }
+}
+
 async fn handle_list_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<IdentityQuery>,
@@ -172,6 +189,9 @@ async fn handle_list_sessions(
         Ok(s) => s,
         Err(e) => return internal(e),
     };
+    if let Some(wanted) = q.state {
+        sessions.retain(|s| s.lifecycle.is_some_and(|l| l.state == wanted));
+    }
     if !q.include_dropped.unwrap_or(true) {
         sessions.retain(|s| s.ws_connected || s.agent_id.is_some());
     }
@@ -192,6 +212,7 @@ async fn handle_list_sessions(
                     .as_deref()
                     .is_some_and(|r| r.to_lowercase().contains(&low))
                 || s.pid.is_some_and(|p| p.to_string() == low)
+                || s.native_session_id.as_deref().is_some_and(|id| id.to_lowercase().contains(&low))
                 || s.agent_id
                     .as_deref()
                     .is_some_and(|a| a.to_lowercase().contains(&low))

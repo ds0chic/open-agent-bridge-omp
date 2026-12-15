@@ -1,6 +1,6 @@
 use oab_sys::proc_tree::ProcessOwner;
 use crate::{
-    build_stable_client_agent_id, BoxFuture, BoundSession, DeliveryEndpoint, DeliveryOutcome,
+    BoxFuture, BoundSession, DeliveryEndpoint, DeliveryOutcome,
     HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
 };
 use anyhow::Result;
@@ -65,6 +65,8 @@ pub struct AgySessionRecord {
 }
 
 pub struct AntigravityConnector;
+
+const RECONNECT: &str = "Reconnect Antigravity MCP in the open cascade. A language-server process does not prove this exact cascade is open.";
 
 fn is_live_agy_ls(snap: &SystemSnapshot, pid: u32) -> bool {
     if snap.proc_snap.by_pid.is_empty() {
@@ -155,7 +157,7 @@ pub fn read_agy_session_record(
     let raw = std::fs::read_to_string(agy_session_record_path(agy_pid, cascade_id, runtime_dir))
         .ok()?;
     let parsed: AgySessionRecord = serde_json::from_str(&raw).ok()?;
-    if !parsed.owner.is_current(agy_pid) || parsed.cascade_id.is_empty() {
+    if !parsed.owner.is_current(agy_pid) || parsed.cascade_id != cascade_id {
         return None;
     }
     Some(parsed)
@@ -349,61 +351,6 @@ pub async fn probe_ls_alive(url: &str, csrf: &str) -> bool {
     )
     .await
     .is_ok()
-}
-
-pub async fn cascade_metadata(
-    url: &str,
-    csrf: &str,
-    cascade_id: &str,
-) -> (Option<String>, Option<String>) {
-    let mut workspace: Option<String> = None;
-    let mut title: Option<String> = None;
-    if let Ok(resp) = ls_rpc(url, csrf, "GetAllCascadeTrajectories", json!({})).await {
-        if let Some(summary_obj) = resp
-            .get("trajectorySummaries")
-            .and_then(|s| s.get(cascade_id))
-        {
-            title = summary_obj
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if let Some(uri) = summary_obj
-                .get("workspaces")
-                .and_then(|w| w.get(0))
-                .and_then(|w| w.get("workspaceFolderAbsoluteUri"))
-                .and_then(|u| u.as_str())
-            {
-                workspace = decode_file_uri(uri);
-            }
-        }
-    }
-    if workspace.is_none() {
-        if let Ok(info) = ls_rpc(url, csrf, "GetWorkspaceInfos", json!({})).await {
-            if let Some(home) = info.get("homeDirPath").and_then(|h| h.as_str()) {
-                workspace = Some(home.to_string());
-            }
-        }
-    }
-    (workspace, title)
-}
-
-pub async fn cascade_workspace_path(url: &str, csrf: &str, cascade_id: &str) -> Option<String> {
-    cascade_metadata(url, csrf, cascade_id).await.0
-}
-
-fn decode_file_uri(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let mut decoded = rest.replace("%20", " ").replace("%3A", ":").replace("%3a", ":");
-    #[cfg(windows)]
-    {
-        if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
-            decoded = decoded[1..].to_string();
-        }
-        decoded = decoded.replace('/', "\\");
-    }
-    Some(decoded)
 }
 
 async fn last_user_turn_config(url: &str, csrf: &str, cascade_id: &str) -> serde_json::Map<String, Value> {
@@ -625,7 +572,6 @@ impl HarnessConnector for AntigravityConnector {
                     continue;
                 }
                 covered_ls_pids.insert(ls_pid);
-                let mut rpc_ok_cached: Option<bool> = None;
 
                 for conv in convs {
                     let live = snap.find_live_session("antigravity", &conv.cascade_id);
@@ -649,6 +595,7 @@ impl HarnessConnector for AntigravityConnector {
                     if let Some(live_entry) = live {
                         let reg = &live_entry.registration;
                         out.push(DiscoveredSession {
+                            lifecycle: None,
                             short_id: short_id_of(&reg.agent_id),
                             agent_id: Some(reg.agent_id.clone()),
                             harness: "antigravity".into(),
@@ -691,15 +638,8 @@ impl HarnessConnector for AntigravityConnector {
                             peer_display_name: None,
                         });
                     } else {
-                        let rpc_ok = match rpc_ok_cached {
-                            Some(ok) => ok,
-                            None => {
-                                let ok = probe_ls_alive(&conv.url, &conv.csrf).await;
-                                rpc_ok_cached = Some(ok);
-                                ok
-                            }
-                        };
                         out.push(DiscoveredSession {
+                            lifecycle: None,
                             short_id: short_id_of(&conv.cascade_id),
                             agent_id: None,
                             harness: "antigravity".into(),
@@ -713,17 +653,9 @@ impl HarnessConnector for AntigravityConnector {
                             pid: Some(ls_pid),
                             host_pid: Some(ls_pid),
                             process_chain: snap.chain_for(Some(ls_pid)),
-                            bridge_state: if rpc_ok {
-                                BridgeState::DroppedRecoverable
-                            } else {
-                                BridgeState::NeedsAttach
-                            },
-                            healable: true,
-                            heal_reason: Some(if rpc_ok {
-                                "Antigravity LS RPC reachable; can mount Hub surrogate".into()
-                            } else {
-                                "Antigravity LS token unreachable; flag for auto-attach".into()
-                            }),
+                            bridge_state: BridgeState::NeedsAttach,
+                            healable: false,
+                            heal_reason: Some(RECONNECT.into()),
                             endpoint_hint: Some(conv.url),
                             sidecar_path: Some(sidecar_display),
                             ws_connected: false,
@@ -751,6 +683,7 @@ impl HarnessConnector for AntigravityConnector {
                     continue;
                 }
                 out.push(DiscoveredSession {
+                    lifecycle: None,
                     short_id: format!("p{}", proc.pid),
                     agent_id: None,
                     harness: "antigravity".into(),
@@ -765,10 +698,8 @@ impl HarnessConnector for AntigravityConnector {
                     host_pid: Some(proc.pid),
                     process_chain: chain,
                     bridge_state: BridgeState::NeedsAttach,
-                    healable: true,
-                    heal_reason: Some(
-                        "LS process has no agy-ls-<pid>.json (new or restarted LS); needs `oab antigravity attach`".into(),
-                    ),
+                    healable: false,
+                    heal_reason: Some(RECONNECT.into()),
                     endpoint_hint: None,
                     sidecar_path: None,
                     ws_connected: false,
@@ -785,7 +716,7 @@ impl HarnessConnector for AntigravityConnector {
     fn heal<'a>(
         &'a self,
         target: &'a DiscoveredSession,
-        snap: &'a SystemSnapshot,
+        _snap: &'a SystemSnapshot,
     ) -> BoxFuture<'a, HealPlan> {
         Box::pin(async move {
             if let Some(aid) = &target.agent_id {
@@ -793,60 +724,9 @@ impl HarnessConnector for AntigravityConnector {
                     return HealPlan::AlreadyOnline { agent_id: aid.clone() };
                 }
             }
-            let ls_pid = target.host_pid.or(target.pid).unwrap_or(0);
-            if ls_pid == 0 || !snap.proc_snap.is_alive(ls_pid) {
-                return HealPlan::Failed {
-                    detail: format!("Antigravity LS process {ls_pid} is not alive"),
-                };
-            }
-            let convs = read_all_agy_conversations(ls_pid, &snap.runtime_dir);
-            let picked = target
-                .native_session_id
-                .as_deref()
-                .and_then(|want| convs.iter().find(|c| c.cascade_id == want))
-                .or_else(|| convs.first())
-                .cloned();
-            if let Some(conv) = picked {
-                if probe_ls_alive(&conv.url, &conv.csrf).await {
-                    let project_path = conv
-                        .project_path
-                        .clone()
-                        .unwrap_or_else(|| target.project_path.clone());
-                    let agent_id = build_stable_client_agent_id(
-                        "antigravity",
-                        &project_path,
-                        &snap.identity,
-                        &conv.cascade_id,
-                    );
-                    return HealPlan::RegisterSurrogate {
-                        agent_id,
-                        harness: "antigravity".into(),
-                        session_id: conv.cascade_id.clone(),
-                        project_path,
-                        pid: ls_pid,
-                        name: target.name.clone().or(conv.title),
-                        endpoint: DeliveryEndpoint::AntigravityLs {
-                            owner: conv.owner,
-                            url: conv.url,
-                            csrf: conv.csrf,
-                            cascade_id: conv.cascade_id,
-                        },
-                        detail: "Antigravity LS RPC verified; mounted Hub surrogate".into(),
-                    };
-                }
-            }
-
-            let flag = agy_need_attach_flag_path(ls_pid, &snap.runtime_dir);
-            if let Some(p) = flag.parent() {
-                let _ = std::fs::create_dir_all(p);
-            }
-            let _ = std::fs::write(&flag, "needs_attach");
-            let _ = std::fs::remove_file(agy_prompted_lock_path(ls_pid, &snap.runtime_dir));
-            HealPlan::NeedsManualOrHook {
-                detail: format!(
-                    "Antigravity LS (pid {ls_pid}) has no CSRF token yet; armed auto-reattach hook flag."
-                ),
-            }
+            // A reachable shared LS (or the first saved cascade) is not an
+            // exact open-tab signal. Do not mount it or arm a reattach hook.
+            HealPlan::Failed { detail: RECONNECT.into() }
         })
     }
 

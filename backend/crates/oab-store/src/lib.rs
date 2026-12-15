@@ -85,6 +85,66 @@ impl BridgeStore {
         }
     }
 
+    /// Re-registering an existing native session must not reset its idle clock.
+    pub fn session_activity(&self, identity: &str, client: &str, sid: &str, initial: i64) -> Result<i64> {
+        Ok(self.session_clock(identity, client, sid, initial)?.0)
+    }
+
+    /// The second value is the greatest dormant threshold this session passed
+    /// since explicit wake. A timestamp correction cannot lower it.
+    pub fn session_clock(&self, identity: &str, client: &str, sid: &str, initial: i64) -> Result<(i64, i64)> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO oab_activity(identity,client,session_id,last_activity_at)
+                 VALUES(?1,?2,?3,?4)",
+                params![identity, client, sid, initial],
+            )?;
+            Ok(conn.query_row(
+                "SELECT last_activity_at, idle_floor_ms FROM oab_activity WHERE identity=?1 AND client=?2 AND session_id=?3",
+                params![identity, client, sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+    }
+
+    pub fn mark_dormant(&self, identity: &str, client: &str, sid: &str, floor: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            let rows = conn.execute(
+                "UPDATE oab_activity SET idle_floor_ms=MAX(idle_floor_ms,?4)
+                 WHERE identity=?1 AND client=?2 AND session_id=?3",
+                params![identity, client, sid, floor],
+            )?;
+            anyhow::ensure!(rows == 1, "missing open-session activity record");
+            Ok(())
+        })
+    }
+
+    /// Explicit reactivation is the only operation allowed to lower the floor.
+    /// Use the corrected clock even if it predates the old last_activity_at.
+    pub fn reactivate_session(&self, identity: &str, client: &str, sid: &str, now: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            let rows = conn.execute(
+                "UPDATE oab_activity SET idle_floor_ms=0, last_activity_at=?4
+                 WHERE identity=?1 AND client=?2 AND session_id=?3",
+                params![identity, client, sid, now],
+            )?;
+            anyhow::ensure!(rows == 1, "missing open-session activity record");
+            Ok(())
+        })
+    }
+
+    pub fn record_activity(&self, identity: &str, client: &str, sid: &str, now: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            let rows = conn.execute(
+                "UPDATE oab_activity SET last_activity_at=MAX(last_activity_at,?4)
+                 WHERE identity=?1 AND client=?2 AND session_id=?3 AND idle_floor_ms=0",
+                params![identity, client, sid, now],
+            )?;
+            anyhow::ensure!(rows == 1, "missing open-session activity record");
+            Ok(())
+        })
+    }
+
     pub fn create_message(&self, msg: ChannelMessage) -> Result<(ChannelMessage, bool)> {
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -418,34 +478,25 @@ impl BridgeStore {
         name: Option<&str>,
         remarks: Option<&str>,
     ) -> Result<ClientSessionMetadata> {
-        let existing = self.get_client_session_metadata(client, identity, session_id)?;
-        let merged_name = name
-            .map(str::to_string)
-            .or_else(|| existing.as_ref().and_then(|e| e.name.clone()));
-        let merged_remarks = remarks
-            .map(str::to_string)
-            .or_else(|| existing.as_ref().and_then(|e| e.remarks.clone()));
         let updated_at = now_ms();
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO client_sessions (client, identity, session_id, name, remarks, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(client, identity, session_id) DO UPDATE SET
-                   name = excluded.name,
-                   remarks = excluded.remarks,
-                   updated_at = excluded.updated_at",
-                params![client, identity, session_id, merged_name, merged_remarks, updated_at],
-            )?;
-            Ok(())
-        })?;
-        Ok(ClientSessionMetadata {
-            client: client.to_string(),
-            identity: identity.to_string(),
-            session_id: session_id.to_string(),
-            name: merged_name,
-            remarks: merged_remarks,
-            updated_at,
-        })
+        self.with_conn(|conn| Ok(conn.query_row(
+            "INSERT INTO client_sessions (client, identity, session_id, name, remarks, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(client, identity, session_id) DO UPDATE SET
+               name = coalesce(excluded.name, client_sessions.name),
+               remarks = coalesce(excluded.remarks, client_sessions.remarks),
+               updated_at = excluded.updated_at
+             RETURNING name, remarks",
+            params![client, identity, session_id, name, remarks, updated_at],
+            |row| Ok(ClientSessionMetadata {
+                client: client.to_string(),
+                identity: identity.to_string(),
+                session_id: session_id.to_string(),
+                name: row.get(0)?,
+                remarks: row.get(1)?,
+                updated_at,
+            }),
+        )?))
     }
 
     /// Identities under which a native session has ever registered (RC-5 ownership).
@@ -580,16 +631,42 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+// Additive and ignored by pre-lifecycle V2 binaries. Keep the existing
+// user_version for rollback; install on current databases as well as upgrades.
+const ACTIVITY_DDL: &str = "
+        -- Only a high-water mark, not an offline session catalog. Never used to
+        -- register, launch, discover or reconnect an agent.
+        CREATE TABLE IF NOT EXISTS oab_activity (
+          identity TEXT NOT NULL,
+          client TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          last_activity_at INTEGER NOT NULL,
+          idle_floor_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (identity, client, session_id)
+        );";
+
 fn open_and_init(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(version <= 2, "Unsupported OAB database schema {version} at {}", path.display());
     conn.execute_batch("PRAGMA journal_mode=WAL")?;
-    if version == 2 { return Ok(conn); }
+    let has_floor = |db: &Connection| db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_activity') WHERE name='idle_floor_ms')",
+        [], |row| row.get::<_,bool>(0),
+    );
+    if version == 2 && has_floor(&conn)? {
+        return Ok(conn);
+    }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let locked_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_,u32>(0))?;
     anyhow::ensure!(locked_version <= 2, "Unsupported OAB database schema {locked_version} at {}", path.display());
+    tx.execute_batch(ACTIVITY_DDL)?;
+    // Recheck under the write lock in case two starters race to update the
+    // timestamp-only table used by the earlier prototype.
+    if !has_floor(&tx)? {
+        tx.execute_batch("ALTER TABLE oab_activity ADD COLUMN idle_floor_ms INTEGER NOT NULL DEFAULT 0")?;
+    }
     if locked_version == 0 {
     tx.execute_batch(
         "
@@ -896,6 +973,49 @@ mod tests {
         conn.execute_batch("PRAGMA user_version=999;").unwrap();
         assert!(BridgeStore::open(&path).is_err());
         assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0)).unwrap(),999);
+    }
+
+    #[test]
+    fn clock_is_added_to_pre_lifecycle_v2_without_changing_messages_or_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("existing-v2.sqlite");
+        {
+            let store = BridgeStore::open(&db).unwrap();
+            store.create_message(rc7_message("old-message")).unwrap();
+            // Simulate a populated release 2.0.2 database in this temp directory.
+            store.exec_raw_batch("DROP TABLE oab_activity").unwrap();
+        }
+        let store = BridgeStore::open(&db).unwrap();
+        assert!(store.get_message("old-message").unwrap().is_some());
+        assert_eq!(store.session_activity("ns", "omp", "s", 10).unwrap(), 10);
+        store.record_activity("ns", "omp", "s", 30).unwrap();
+        store.record_activity("ns", "omp", "s", 20).unwrap();
+        drop(store);
+        let store = BridgeStore::open(&db).unwrap();
+        assert_eq!(store.session_activity("ns", "omp", "s", 99).unwrap(), 30);
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn dormant_floor_survives_upgrade_and_only_wake_resets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("activity.sqlite");
+        {
+            let store = BridgeStore::open(&db).unwrap();
+            store.session_activity("ns", "omp", "s", 100).unwrap();
+            store.exec_raw_batch("ALTER TABLE oab_activity DROP COLUMN idle_floor_ms").unwrap();
+        }
+        let store = BridgeStore::open(&db).unwrap();
+        assert_eq!(store.session_clock("ns","omp","s",0).unwrap(), (100,0));
+        store.mark_dormant("ns","omp","s",300).unwrap();
+        store.mark_dormant("ns","omp","s",200).unwrap();
+        assert!(store.record_activity("ns","omp","s",500).is_err());
+        drop(store);
+        let store = BridgeStore::open(&db).unwrap();
+        assert_eq!(store.session_clock("ns","omp","s",0).unwrap(), (100,300));
+        store.reactivate_session("ns","omp","s",75).unwrap();
+        assert_eq!(store.session_clock("ns","omp","s",0).unwrap(), (75,0));
     }
 
     #[test]

@@ -239,6 +239,13 @@ fn spawn_worker(
                                 UiUpdate::Error(format!("恢复桥接失败: {e}")),
                             ),
                         },
+                        UiAction::WakeSession { target, identity, backend } => {
+                            if backend == client.base_url() {
+                                let outcome = client.wake_session(&target, &identity).await
+                                    .map_err(|err| err.to_string());
+                                emit_update(&update_tx, &shared_ctx, UiUpdate::WakeResult { backend, target, outcome });
+                            }
+                        }
                         UiAction::RunGc { identity: id } => match client.run_gc(&id).await {
                             Ok(gc) => emit_update(
                                 &update_tx,
@@ -467,6 +474,19 @@ fn load_first_available_font(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|p| std::fs::read(p).ok())
 }
 
+#[cfg(target_os = "linux")]
+fn load_user_emoji_font() -> Option<Vec<u8>> {
+    // Allow an unpackaged panel to use a standard per-user font installation.
+    // Noto Color Emoji is not a substitute: this build uses outline emoji glyphs.
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".local/share")))?;
+    ["NotoEmoji-Regular.ttf", "NotoEmoji[wght].ttf"]
+        .iter()
+        .find_map(|name| std::fs::read(data_home.join("fonts").join(name)).ok())
+}
+
 fn configure_cjk_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
@@ -544,7 +564,10 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
         "C:\\Windows\\Fonts\\seguiemj.ttf",
         "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
     ];
-    if let Some(bytes) = load_first_available_font(&emoji_candidates) {
+    let emoji_bytes = load_first_available_font(&emoji_candidates);
+    #[cfg(target_os = "linux")]
+    let emoji_bytes = emoji_bytes.or_else(load_user_emoji_font);
+    if let Some(bytes) = emoji_bytes {
         fonts.font_data.insert(
             "sys_emoji".into(),
             Arc::new(
@@ -649,20 +672,22 @@ impl OabPanelApp {
             && has_dismissible
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            let composer_id = egui::Id::unique("workspace_composer");
-            let restore_composer = ctx.memory(|m| m.had_focus_last_frame(composer_id));
+            let focused_composer = self.state.workspace_target.as_ref()
+                .map(|target| self.state.draft_key(target))
+                .map(|key| crate::state::PanelState::composer_id(&key))
+                .filter(|id| ctx.memory(|m| m.had_focus_last_frame(*id)));
             if popup_open {
                 egui::Popup::close_all(ctx);
             } else if self.state.active_modal != ActiveModal::None {
                 self.state.cancel_modal();
             } else if self.state.selected_reply_to.is_some() {
                 self.state.selected_reply_to = None;
-                if restore_composer {
+                if let Some(composer_id) = focused_composer {
                     ctx.memory_mut(|m| m.request_focus(composer_id));
                 }
             } else if self.state.inspector_open {
                 self.state.inspector_open = false;
-                if restore_composer {
+                if let Some(composer_id) = focused_composer {
                     ctx.memory_mut(|m| m.request_focus(composer_id));
                 }
             }
@@ -837,7 +862,7 @@ mod font_tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {});
         out.textures_delta.clear();
 
-        let required_chars = "●◆↻▲○✓✕↔→🥧中文测试";
+        let required_chars = "●◆↻▲○◐◌✓✕↔→🥧中文测试休眠深睡";
         let lucide_icons_used = [
             lucide_icons::Icon::MessageSquare,
             lucide_icons::Icon::LayoutGrid,
@@ -878,6 +903,12 @@ mod font_tests {
             let prop_id = egui::FontId::proportional(14.0);
             let mono_id = egui::FontId::monospace(14.0);
             let lucide_id = ui::theme::lucide_font(14.0);
+            for ch in ['◐', '◌', '🥧'] {
+                let galley = f.layout_no_wrap(ch.to_string(), prop_id.clone(), egui::Color32::WHITE);
+                assert!(galley.rows.iter().flat_map(|row| &row.glyphs).any(|g| {
+                    g.chr == ch && !g.uv_rect.is_nothing()
+                }), "Glyph {ch} has no rasterized shape");
+            }
             for ch in required_chars.chars() {
                 if !f.has_glyph(&prop_id, ch) {
                     missing_prop.push(format!("{ch} (U+{:04X})", ch as u32));

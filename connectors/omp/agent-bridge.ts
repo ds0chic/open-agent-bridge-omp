@@ -10,13 +10,15 @@
  * 3. Starts the MCP entry installed alongside this extension and exposes its tools.
  */
 
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, createWriteStream, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 interface OmpSessionContext {
   mode?: string;
@@ -56,24 +58,42 @@ type McpTool = { name: string; description?: string; inputSchema: Record<string,
 
 export class McpProcessClient {
   private child: ChildProcessWithoutNullStreams | null = null;
+  private closed = false;
   private buffer = "";
   private nextId = 0;
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   public alive = false;
 
-  constructor(
-    private readonly command: string,
-    private readonly args: string[],
-    private readonly env: NodeJS.ProcessEnv = process.env,
-    private readonly cwd = process.cwd(),
-    private readonly logPath: string | null = join(homedir(), ".omp", "agent", "logs", "open-agent-bridge.log"),
-  ) {}
+  private readonly command: string;
+  private readonly args: string[];
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly cwd: string;
+  private readonly logPath: string | null;
 
-  async start(): Promise<McpTool[]> {
+  constructor(
+    command: string,
+    args: string[],
+    env: NodeJS.ProcessEnv = process.env,
+    cwd = process.cwd(),
+    logPath: string | null = join(homedir(), ".omp", "agent", "logs", "open-agent-bridge.log"),
+  ) {
+    this.command = command;
+    this.args = args;
+    this.env = env;
+    this.cwd = cwd;
+    this.logPath = logPath;
+  }
+
+  async start(signal?: AbortSignal): Promise<McpTool[]> {
+    const timeout = AbortSignal.timeout(10_000);
+    const startup = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    startup.throwIfAborted();
     this.child = spawn(this.command, this.args, { cwd: this.cwd, env: this.env, stdio: "pipe", windowsHide: true });
     this.alive = true;
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
+    this.child.stdin.on("error", (error) => this.failPending(error));
+    this.child.once("close", () => { this.closed = true; });
     this.child.on("error", (error) => {
       this.alive = false;
       this.failPending(error);
@@ -83,14 +103,22 @@ export class McpProcessClient {
       this.failPending(new Error(`MCP server exited (${code ?? signal ?? "unknown"})`));
     });
     this.drainStderr(this.child);
-    await this.request("initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "omp-coding-agent", version: "2.0.0" },
-    });
-    this.notify("notifications/initialized");
-    const result = (await this.request("tools/list", {})) as { tools?: McpTool[] };
-    return result.tools ?? [];
+    const onAbort = () => this.failPending(new Error("OMP MCP startup cancelled or timed out"));
+    startup.addEventListener("abort", onAbort, { once: true });
+    try {
+      await this.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "omp-coding-agent", version: "2.0.0" },
+      });
+      startup.throwIfAborted();
+      this.notify("notifications/initialized");
+      const result = (await this.request("tools/list", {})) as { tools?: McpTool[] };
+      startup.throwIfAborted();
+      return result.tools ?? [];
+    } finally {
+      startup.removeEventListener("abort", onAbort);
+    }
   }
 
   private drainStderr(child: ChildProcessWithoutNullStreams): void {
@@ -116,9 +144,22 @@ export class McpProcessClient {
     const child = this.child;
     this.child = null;
     this.alive = false;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (!child) return;
+    this.failPending(new Error("MCP server closed"));
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    if (this.closed || child.exitCode !== null || child.signalCode !== null) return;
     const { promise, resolve } = Promise.withResolvers<void>();
-    child.once("exit", resolve);
+    const finished = () => {
+      child.off("exit", finished);
+      child.off("close", finished);
+      resolve();
+    };
+    // A failed spawn emits close without exit; an exited child need not wait
+    // for a descendant to close the inherited stdio handles.
+    child.once("exit", finished);
+    child.once("close", finished);
     child.kill();
     await promise;
   }
@@ -178,6 +219,8 @@ export class McpProcessClient {
 
 const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
 const OWNER = randomUUID();
+// Leave time for the bounded MCP handshake within OMP 19.x's 30s startup hook.
+const WINDOWS_FALLBACK_GENERATION_TIMEOUT_MS = 15_000;
 
 function hostInboxSocketPath(hostPid: number): string {
   if (process.platform === "win32") return `${WIN_PIPE_PREFIX}open-agent-bridge-inbox-${hostPid}`;
@@ -196,99 +239,162 @@ export function sessionBindingPath(hostPid: number): string {
 let currentSessionId: string | null = null;
 let currentSessionName: string | undefined;
 
-const RENAME_RETRY_LIMIT = 50;
-const RENAME_RETRY_WAIT_MS = 2;
-const retryCell = new Int32Array(new SharedArrayBuffer(4));
+export function runForGeneration(
+  command: string, args: string[], signal: AbortSignal, timeout: number,
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<string> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    execFile(command, args, {
+      encoding: "utf8", windowsHide: true, maxBuffer: 4096, timeout, signal, ...options,
+    }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+  });
+}
 
-function renameWithRetry(from: string, to: string): void {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      renameSync(from, to);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (attempt >= RENAME_RETRY_LIMIT || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
-      Atomics.wait(retryCell, 0, 0, RENAME_RETRY_WAIT_MS);
-    }
+export function windowsGenerationFailure(error: unknown, signal: AbortSignal): Error {
+  if (signal.aborted) return new DOMException("Windows OMP process generation lookup cancelled", "AbortError");
+  const state = error as { killed?: unknown; code?: unknown; signal?: unknown } | null | undefined;
+  if (state?.killed === true || state?.code === "ETIMEDOUT") {
+    return new Error("Windows OMP process generation lookup exceeded its timeout");
   }
+  if (typeof state?.code === "number" && Number.isInteger(state.code)) {
+    return new Error("Windows OMP process generation lookup exited (" + state.code + ")");
+  }
+  if (state?.code === "ENOENT" || state?.code === "EACCES" || state?.code === "EPERM") {
+    return new Error("Windows OMP process generation lookup could not start (" + state.code + ")");
+  }
+  if (typeof state?.signal === "string") return new Error("Windows OMP process generation lookup was terminated");
+  return new Error("Windows OMP process generation lookup failed");
+}
+
+function windowsGeneration(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^[1-9][0-9]{0,19}$/.test(value)) return undefined;
+  return BigInt(value) <= 0xffff_ffff_ffff_ffffn ? value : undefined;
+}
+
+export function parseWindowsParentOwner(output: string, selfPid: number): string | undefined {
+  try {
+    const value = JSON.parse(output) as { pid?: unknown; procStart?: unknown } | null;
+    return value?.pid === selfPid ? windowsGeneration(value.procStart) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function windowsGenerationCommand(): string {
+  // Bypass PowerShell cmdlet discovery; read the same OS FILETIME for ourselves.
+  return "$ErrorActionPreference='Stop'; $owner=[System.Diagnostics.Process]::GetProcessById(" + process.pid
+    + "); try { [Console]::Out.WriteLine($owner.StartTime.ToUniversalTime().ToFileTimeUtc().ToString("
+    + "[System.Globalization.CultureInfo]::InvariantCulture)) } finally { $owner.Dispose() }";
 }
 
 // Capture once per host process. FILETIME / procfs startticks match oab-sys.
-function hostGeneration(): string {
+async function hostGeneration(entry: BridgeEntry | undefined, signal: AbortSignal): Promise<string> {
   if (process.platform === "win32") {
-    const ps = join(process.env.SystemRoot as string, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    return execFileSync(ps, ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${process.pid}).StartTime.ToUniversalTime().ToFileTimeUtc()`], { encoding: "utf8", windowsHide: true }).trim();
-  }
-  if (process.platform === "linux") {
-    const stat = readFileSync("/proc/self/stat", "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
-  }
-  return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }).trim();
-}
-let procStart: string | undefined;
-
-function writeSessionBinding(ctx: OmpSessionContext | null, projectPath: string | undefined): void {
-  const sessionId = ctx?.sessionManager?.getSessionId?.() ?? currentSessionId;
-  if (!sessionId) return;
-  currentSessionId = sessionId;
-  const name = ctx?.sessionManager?.getSessionName?.() ?? currentSessionName;
-  currentSessionName = name;
-  const path = sessionBindingPath(process.pid);
-  let temporary: string | null = null;
-  try {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    temporary = `${path}.${OWNER}.tmp`;
-    writeFileSync(
-      temporary,
-      `${JSON.stringify(
-        {
-          version: 1,
-          client: "omp",
-          sessionId,
-          ...(name ? { name } : {}),
-          ...(projectPath ? { projectPath } : {}),
-          updatedAt: Date.now(),
-          owner: OWNER,
-          pid: process.pid,
-          pidDomain: `${process.platform}:${(process.env.COMPUTERNAME || process.env.HOSTNAME || "localhost").toLowerCase()}`,
-          procStart: procStart ??= hostGeneration(),
-        },
-        null,
-        2,
-      )}\n`,
-      { mode: 0o600 },
-    );
-    renameWithRetry(temporary, path);
-    temporary = null;
-  } catch (err) {
-    console.error(`[open-agent-bridge] could not publish the OMP session id: ${String(err)}`);
-  } finally {
-    if (temporary) {
+    // Do not run extra argv against arbitrary custom commands, launch scripts or PATH entries.
+    if (
+      entry && entry.env?.OAB_OMP_PARENT_OWNER === entry.command
+      && /^[A-Za-z]:[\\/]/.test(entry.command)
+      && /^(?:oab|open-agent-bridge)\.exe$/i.test(basename(entry.command))
+      && entry.args[0] === "mcp" && entry.args[1] === "start"
+    ) {
       try {
-        rmSync(temporary, { force: true });
+        const proof = await runForGeneration(entry.command, ["omp", "parent-owner"], signal, 1_500, {
+          cwd: dirname(entry.command),
+        });
+        const token = parseWindowsParentOwner(proof, process.pid);
+        if (token !== undefined) return token;
       } catch {
-        // ignore
+        // Older companion, unavailable or failed native lookup; use the same OS value below.
       }
     }
+    signal.throwIfAborted();
+    const systemRoot = process.env.SystemRoot;
+    if (!systemRoot || !isAbsolute(systemRoot)) throw new Error("Windows system directory unavailable");
+    const ps = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const token = windowsGeneration(await runForGeneration(ps, [
+      "-NoProfile", "-NonInteractive", "-Command", windowsGenerationCommand(),
+    ], signal, WINDOWS_FALLBACK_GENERATION_TIMEOUT_MS).catch(error => { throw windowsGenerationFailure(error, signal); }));
+    if (token === undefined) throw new Error("could not verify the OMP process generation");
+    return token;
+  }
+  if (process.platform === "linux") {
+    const stat = await readFile("/proc/self/stat", { encoding: "utf8", signal });
+    const close = stat.lastIndexOf(")");
+    const start = close === -1 ? undefined : stat.slice(close + 1).trim().split(/\s+/)[19];
+    if (!start || !/^[0-9]+$/.test(start)) throw new Error("OMP procfs start time unavailable");
+    return start;
+  }
+  const start = await runForGeneration("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], signal, 5_000, {
+    env: { ...process.env, LC_ALL: "C" },
+  });
+  if (!start) throw new Error("OMP process start time unavailable");
+  return start;
+}
+
+async function publishSessionBinding(
+  sessionId: string, name: string | undefined, projectPath: string, procStart: string,
+  signal: AbortSignal, isCurrent: () => boolean,
+): Promise<boolean> {
+  const path = sessionBindingPath(process.pid);
+  const temporary = path + "." + OWNER + "." + randomUUID() + ".tmp";
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  if (!isCurrent()) return false;
+  const file = await open(temporary, "wx", 0o600);
+  let staged = true;
+  try {
+    try {
+      await file.writeFile(JSON.stringify({
+        version: 1,
+        client: "omp",
+        sessionId,
+        ...(name ? { name } : {}),
+        projectPath,
+        updatedAt: Date.now(),
+        owner: OWNER,
+        pid: process.pid,
+        pidDomain: process.platform + ":" + (process.env.COMPUTERNAME || process.env.HOSTNAME || "localhost").toLowerCase(),
+        procStart,
+      }, null, 2) + "\n");
+    } finally {
+      await file.close();
+    }
+    for (let attempt = 1; isCurrent(); attempt++) {
+      try {
+        await rename(temporary, path);
+        staged = false;
+        return isCurrent();
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (attempt >= 50 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
+        await delay(2, undefined, { signal });
+      }
+    }
+    return false;
+  } finally {
+    // This name belongs to us only after the exclusive open succeeded.
+    if (staged) await rm(temporary, { force: true }).catch(() => {});
   }
 }
 
-function removeSessionBinding(): void {
+async function removeSessionBinding(): Promise<void> {
   const path = sessionBindingPath(process.pid);
+  let record: { owner?: unknown } | null;
   try {
-    const record: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (record && typeof record === "object" && "owner" in record && record.owner !== OWNER) return;
+    record = JSON.parse(await readFile(path, "utf8")) as typeof record;
   } catch {
-    return;
+    return; // Missing or unowned: do not remove it.
   }
-  rmSync(path, { force: true });
-  currentSessionId = null;
+  if (record?.owner === OWNER) await rm(path, { force: true });
 }
+
+type CurrentBinding = { sessionId: string; name?: string; projectPath: string };
 
 function bindHostInbox(
   hostPid: number,
+  isReady: () => boolean,
   onMessage: (content: string) => void,
-  onRebind: () => Promise<{ projectPath?: string }>,
+  onRebind: () => Promise<CurrentBinding>,
 ): Promise<() => void> {
   const path = hostInboxSocketPath(hostPid);
   const isPipe = path.startsWith(WIN_PIPE_PREFIX);
@@ -338,26 +444,31 @@ function bindHostInbox(
       } catch {
         return;
       }
+      // Recovery may repair an unpublished revision. It cannot deliver a turn
+      // or claim a live route until the latest binding has actually published.
+      if (frame.type === "rebind") {
+        void onRebind().then(
+          (info) => {
+            if (isReady() && info.sessionId === currentSessionId) {
+              reply({ type: "rebound", ok: true, ...info });
+            } else {
+              reply({ type: "rejected", reason: "OMP binding is not current" });
+            }
+          },
+          (err) => reply({ type: "rejected", reason: String(err) }),
+        );
+        return;
+      }
+      if (!isReady()) {
+        reply({ type: "rejected", ...(frame.id ? { id: frame.id } : {}), reason: "OMP binding is not current" });
+        return;
+      }
       if (frame.type === "ping") {
         reply({
           type: "pong",
           sessionId: currentSessionId,
           ...(currentSessionName ? { name: currentSessionName } : {}),
         });
-        return;
-      }
-      if (frame.type === "rebind") {
-        void onRebind().then(
-          (info) =>
-            reply({
-              type: "rebound",
-              ok: true,
-              sessionId: currentSessionId,
-              ...(currentSessionName ? { name: currentSessionName } : {}),
-              ...(info.projectPath ? { projectPath: info.projectPath } : {}),
-            }),
-          (err) => reply({ type: "rejected", reason: String(err) }),
-        );
         return;
       }
       if (frame.type !== "user" || typeof frame.message?.content !== "string") return;
@@ -420,20 +531,25 @@ function bindHostInbox(
 
 async function listenHostInbox(
   hostPid: number,
+  signal: AbortSignal,
+  isReady: () => boolean,
   onMessage: (content: string) => void,
-  onRebind: () => Promise<{ projectPath?: string }>,
+  onRebind: () => Promise<CurrentBinding>,
 ): Promise<() => void> {
   for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
     try {
-      return await bindHostInbox(hostPid, onMessage, onRebind);
+      return await bindHostInbox(hostPid, isReady, onMessage, onRebind);
     } catch (err) {
       if (attempt >= 4 || (err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await delay(100, undefined, { signal });
     }
   }
 }
 
-export function readBridgeServer(): { command: string; args: string[]; env?: Record<string, string>; cwd: string } {
+type BridgeEntry = { command: string; args: string[]; env?: Record<string, string>; cwd: string };
+
+export function readBridgeServer(): BridgeEntry {
   // Both global and project setup install extensions/ and mcp.json under the same root.
   const path = fileURLToPath(new URL("../mcp.json", import.meta.url));
   const config = JSON.parse(readFileSync(path, "utf8")) as {
@@ -450,78 +566,200 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
   let close: (() => void) | null = null;
   let projectPath: string | undefined;
   let mcpClient: McpProcessClient | null = null;
+  let lifecycle: AbortController | null = null;
+  let connecting: AbortController | null = null;
+  let procStart: string | undefined;
+  let revision = 0;
+  let published = -1;
+  let pending = Promise.resolve();
 
-  const startBridgeTools = async () => {
-    if (mcpClient?.alive || !projectPath) return;
-    if (mcpClient) {
-      await mcpClient.close().catch(() => {});
-      mcpClient = null;
-    }
-    let client: McpProcessClient | null = null;
-    try {
-      const entry = readBridgeServer();
-      const toolClient = new McpProcessClient(
-        entry.command,
-        entry.args,
-        { ...process.env, ...entry.env, AGENT_BRIDGE_PROJECT: projectPath },
-        entry.cwd,
-      );
-      client = toolClient;
-      mcpClient = toolClient;
-      const tools = await toolClient.start();
-      for (const tool of tools) {
-        const name = `mcp__open_agent_bridge_${tool.name.replace(/[^a-zA-Z0-9_]/g, "_")}`;
-        if (pi.getAllTools().some((existing) => existing.name === name)) continue;
-        pi.registerTool({
-          name,
-          label: tool.name,
-          description: tool.description,
-          parameters: pi.typebox.Type.Unsafe(tool.inputSchema),
-          mcpServerName: "open-agent-bridge",
-          mcpToolName: tool.name,
-          execute: async (_id, params, signal) => {
-            if (signal?.aborted) return { content: [{ type: "text", text: "Cancelled" }], isError: true };
-            if (!mcpClient?.alive) await startBridgeTools();
-            return await (mcpClient ?? toolClient).callTool(tool.name, params);
-          },
-        });
+  // Serialize mutations across session events, pipe rebinds, tool calls, and
+  // teardown. A superseded request cannot advertise a new listener/child.
+  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = pending.then(task);
+    pending = result.then(() => {}, () => {});
+    return result;
+  }
+
+  function reconcile(signal: AbortSignal, wanted: number, refresh = false): Promise<boolean> {
+    return enqueue(async () => {
+      const isCurrent = () => !signal.aborted && wanted === revision;
+      const path = projectPath;
+      const sessionId = currentSessionId;
+      if (!isCurrent() || !path || !sessionId) return false;
+      if (!refresh && published === wanted && close && mcpClient?.alive) return true;
+
+      let entry: BridgeEntry | undefined;
+      let configError: unknown;
+      if (!procStart || !mcpClient?.alive) {
+        try {
+          entry = readBridgeServer();
+        } catch (error) {
+          configError = error;
+        }
       }
-    } catch (err) {
-      mcpClient = null;
-      void client?.close();
-      console.error(`[open-agent-bridge] could not start the OMP MCP connection: ${String(err)}`);
-    }
-  };
-
-  const startOrRebind = async (_event: unknown, ctx: OmpSessionContext) => {
-    if (ctx?.agent?.kind === "sub") return;
-    writeSessionBinding(ctx, projectPath);
-    if (!close) {
       try {
-        close = await listenHostInbox(
-          process.pid,
-          (content) =>
-            pi.sendMessage(
+        if (refresh || published !== wanted) {
+          published = -1;
+          procStart ??= await hostGeneration(entry, signal);
+          if (!isCurrent()) return false;
+          const didPublish = await publishSessionBinding(
+            sessionId, currentSessionName, path, procStart, signal, isCurrent,
+          );
+          if (!didPublish) return false;
+          published = wanted;
+        }
+        if (!close) {
+          const bound = await listenHostInbox(
+            process.pid,
+            signal,
+            () => !signal.aborted && published === revision,
+            (content) => pi.sendMessage(
               { customType: "open-agent-bridge", content, display: true },
               { triggerTurn: true, deliverAs: "followUp" },
             ),
-          async () => {
-            writeSessionBinding(null, projectPath);
-            await startBridgeTools();
-            return { projectPath };
-          },
+            async () => {
+              const wanted = revision;
+              const ready = await reconcile(signal, wanted, true);
+              if (!ready || signal.aborted || published !== wanted || wanted !== revision || !currentSessionId || !projectPath) {
+                throw new Error("OMP binding is not current");
+              }
+              return { sessionId: currentSessionId, name: currentSessionName, projectPath };
+            },
+          );
+          if (!isCurrent()) {
+            bound();
+            return false;
+          }
+          close = bound;
+        }
+        // MCP initialize starts registration. Keep it behind the real sidecar
+        // and live inbox; tools/list is not proof of backend registration.
+        if (!isCurrent()) return false;
+        if (mcpClient?.alive) return true;
+        if (mcpClient) {
+          await mcpClient.close();
+          mcpClient = null;
+        }
+        if (!isCurrent()) return false;
+        if (configError) throw configError;
+        entry ??= readBridgeServer();
+        const client = new McpProcessClient(
+          entry.command,
+          entry.args,
+          { ...process.env, ...entry.env, AGENT_BRIDGE_PROJECT: path },
+          entry.cwd,
         );
-      } catch (err) {
-        console.error(`[open-agent-bridge] could not open the OMP inbox socket: ${String(err)}`);
+        const attempt = new AbortController();
+        connecting = attempt;
+        try {
+          const tools = await client.start(AbortSignal.any([signal, attempt.signal]));
+          if (!isCurrent()) {
+            await client.close();
+            return false;
+          }
+          mcpClient = client;
+          for (const tool of tools) {
+            const name = "mcp__open_agent_bridge_" + tool.name.replace(/[^a-zA-Z0-9_]/g, "_");
+            if (pi.getAllTools().some((existing) => existing.name === name)) continue;
+            pi.registerTool({
+              name,
+              label: tool.name,
+              description: tool.description,
+              parameters: pi.typebox.Type.Unsafe(tool.inputSchema),
+              mcpServerName: "open-agent-bridge",
+              mcpToolName: tool.name,
+              execute: async (_id, params, callerSignal) => {
+                const current = lifecycle;
+                if (callerSignal?.aborted) return { content: [{ type: "text", text: "Cancelled" }], isError: true };
+                if (current && (!mcpClient?.alive || published !== revision)) {
+                  await reconcile(current.signal, revision);
+                }
+                if (callerSignal?.aborted) return { content: [{ type: "text", text: "Cancelled" }], isError: true };
+                if (!current || current.signal.aborted || !mcpClient?.alive || published !== revision) {
+                  throw new Error("OMP MCP bridge is not bound to the current session");
+                }
+                return await mcpClient.callTool(tool.name, params);
+              },
+            });
+          }
+          return true;
+        } catch (error) {
+          mcpClient = null;
+          await client.close();
+          throw error;
+        } finally {
+          connecting = null;
+        }
+      } catch (error) {
+        if (!isCurrent()) return false;
+        throw error;
       }
+    });
+  }
+
+  async function updateBinding(ctx: OmpSessionContext, sessionId: string): Promise<void> {
+    const active = lifecycle;
+    if (!active) return;
+    const sameSession = sessionId === currentSessionId;
+    const name = ctx.sessionManager?.getSessionName?.() ?? (sameSession ? currentSessionName : undefined);
+    const path = ctx.sessionManager?.getCwd?.() ?? ctx.cwd ?? projectPath ?? process.cwd();
+    const changed = !sameSession || name !== currentSessionName || path !== projectPath;
+    if (changed) {
+      currentSessionId = sessionId;
+      currentSessionName = name;
+      projectPath = path;
+      ++revision;
+      connecting?.abort();
     }
-    await startBridgeTools();
+    try {
+      await reconcile(active.signal, revision, !changed && published === revision && !connecting);
+    } catch (error) {
+      if (!active.signal.aborted) console.error("[open-agent-bridge] could not start or refresh the OMP bridge: " + String(error));
+    }
+  }
+
+  function stopCurrent(): Promise<void> {
+    if (!lifecycle) return Promise.resolve();
+    lifecycle.abort();
+    lifecycle = null;
+    projectPath = undefined;
+    currentSessionId = null;
+    currentSessionName = undefined;
+    ++revision;
+    return enqueue(async () => {
+      try {
+        close?.();
+      } finally {
+        close = null;
+        try {
+          await mcpClient?.close();
+        } finally {
+          mcpClient = null;
+          await removeSessionBinding();
+        }
+      }
+    });
+  }
+
+  const startOrRebind = async (_event: unknown, ctx: OmpSessionContext) => {
+    if (ctx?.agent?.kind === "sub") return;
+    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? currentSessionId;
+    if (sessionId) await updateBinding(ctx, sessionId);
   };
 
-  pi.on("session_start", async (event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     if (ctx?.agent?.kind === "sub") return;
-    projectPath = ctx.sessionManager?.getCwd?.() ?? ctx.cwd ?? process.cwd();
-    await startOrRebind(event, ctx);
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    if (!sessionId) {
+      // A new host event without an identity must not inherit the previous route.
+      const stopped = stopCurrent();
+      lifecycle = new AbortController();
+      await stopped;
+      return;
+    }
+    lifecycle ??= new AbortController();
+    await updateBinding(ctx, sessionId);
   });
   pi.on("session_switch", startOrRebind);
   pi.on("session_branch", startOrRebind);
@@ -531,11 +769,6 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
     if (ctx?.agent?.kind === "sub") return;
     const shutdownSessionId = ctx.sessionManager?.getSessionId?.();
     if (shutdownSessionId && currentSessionId && shutdownSessionId !== currentSessionId) return;
-    close?.();
-    close = null;
-    await mcpClient?.close();
-    mcpClient = null;
-    projectPath = undefined;
-    removeSessionBinding();
+    await stopCurrent();
   });
 }

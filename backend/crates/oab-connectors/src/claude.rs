@@ -210,6 +210,7 @@ impl HarnessConnector for ClaudeConnector {
                 if let Some(live_entry) = live {
                     let reg = &live_entry.registration;
                     out.push(DiscoveredSession {
+                        lifecycle: None,
                         short_id: short_id_of(&reg.agent_id),
                         agent_id: Some(reg.agent_id.clone()),
                         harness: "claude".into(),
@@ -243,6 +244,7 @@ impl HarnessConnector for ClaudeConnector {
                         .as_deref()
                         .is_some_and(|p| snap.has_pipe(p));
                     out.push(DiscoveredSession {
+                        lifecycle: None,
                         short_id: short_id_of(&rec.session_id),
                         agent_id: None,
                         harness: "claude".into(),

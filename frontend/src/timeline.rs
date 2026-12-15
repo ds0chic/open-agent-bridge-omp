@@ -13,6 +13,24 @@ pub struct Timeline {
     pub includes_panel: bool,
 }
 
+impl Timeline {
+    pub fn panel_reply_target(&self, message_id: &str) -> Option<&str> {
+        self.messages
+            .iter()
+            .find(|(message, _)| message.message_id == message_id)
+            .and_then(|(message, receipt)| panel_reply_target(message, receipt))
+    }
+}
+
+pub fn panel_reply_target<'a>(message: &'a ChannelMessage, receipt: &AckStepperModel) -> Option<&'a str> {
+    let addressed_to_panel = message.to_agent_id.as_deref().is_none_or(|to| to == "oab-panel");
+    (message.from_agent_id != "oab-panel"
+        && addressed_to_panel
+        && message.expects_response != Some(false)
+        && !receipt.answered)
+        .then_some(message.from_agent_id.as_str())
+}
+
 impl From<ChannelConversationSnapshot> for Timeline {
     fn from(snapshot: ChannelConversationSnapshot) -> Self {
         let mut by_message: HashMap<&str, Vec<&ChannelAck>> = HashMap::new();
@@ -158,6 +176,38 @@ fn build_ack_stepper_model<'a>(
 mod tests {
     use super::*;
     use oab_protocol::compat::PRE_NATIVE_FAILURE;
+
+    #[test]
+    fn panel_can_reply_only_to_its_own_inbound_questions() {
+        let snapshot = serde_json::from_value::<ChannelConversationSnapshot>(serde_json::json!({
+            "conversationId": "thread",
+            "messages": [
+                {"conversationId":"thread","messageId":"direct","content":"question","createdAt":1,
+                 "fromAgentId":"a","toAgentId":"oab-panel"},
+                {"conversationId":"thread","messageId":"internal","content":"question","createdAt":2,
+                 "fromAgentId":"a","toAgentId":"b"},
+                {"conversationId":"thread","messageId":"outgoing","content":"question","createdAt":3,
+                 "fromAgentId":"oab-panel","toAgentId":"a"},
+                {"conversationId":"thread","messageId":"broadcast","content":"question","createdAt":4,
+                 "fromAgentId":"a"},
+                {"conversationId":"thread","messageId":"notice","content":"notice","createdAt":5,
+                 "fromAgentId":"a","toAgentId":"oab-panel","expectsResponse":false},
+                {"conversationId":"thread","messageId":"answered","content":"question","createdAt":6,
+                 "fromAgentId":"a","toAgentId":"oab-panel"}
+            ],
+            "acknowledgements": [
+                {"conversationId":"thread","messageId":"answered","state":"answered",
+                 "actorId":"oab-panel","actorType":"client","timestamp":7}
+            ]
+        }))
+        .unwrap();
+        let timeline = Timeline::from(snapshot);
+        assert_eq!(timeline.panel_reply_target("direct"), Some("a"));
+        assert_eq!(timeline.panel_reply_target("broadcast"), Some("a"));
+        for id in ["internal", "outgoing", "notice", "answered", "missing"] {
+            assert_eq!(timeline.panel_reply_target(id), None);
+        }
+    }
 
     #[test]
     fn timeline_keeps_participants_in_order_and_receipts_on_the_right_message() {

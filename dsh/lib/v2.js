@@ -18,10 +18,18 @@ export function v2Client(call, identity) {
 			const sessions = await call(scoped("/api/v1/sessions"));
 			return sessions.flatMap((row) => {
 				const agentId = row.agentId ?? row.nativeSessionId;
-				const online = row.bridgeState === "online" || row.bridgeState === "surrogate_online";
-				if (!agentId || (!online && !includeOffline)) return [];
+				const bridgeState = row.bridgeState;
+				const transportOnline = bridgeState === "online" || bridgeState === "surrogate_online";
+				const lifecycle = row.lifecycle;
+				const sleeping = lifecycle?.state === "sleeping" || lifecycle?.state === "deep_sleep";
+				const sendable = Boolean(row.agentId && transportOnline && !sleeping);
+				if (!agentId || (!sendable && !includeOffline)) return [];
+				const status = transportOnline
+					? (sleeping ? lifecycle.state : (agents.get(agentId)?.status ?? "online"))
+					: "offline";
 				return [{ agentId, title: row.name, project: row.projectPath, identity: row.identity,
-					kind: row.harness, status: agents.get(agentId)?.status ?? (online ? "online" : "offline"), self: agentId === me }];
+					kind: row.harness, status, bridgeState, ...(lifecycle ? { lifecycle } : {}),
+					sendable, self: agentId === me }];
 			});
 		},
 		async send(fromAgentId, fromAgentName, args) {

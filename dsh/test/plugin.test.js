@@ -169,7 +169,7 @@ test("a session this process has not loaded is resumed before delivery", async (
 		assert.equal(h.ctx.__resumes.length, 1);
 		assert.equal(h.ctx.__resumes[0].resumeSessionId, "sess-cold");
 		assert.equal(h.ctx.__live.get("sess-cold").calls[0][0], "followup");
-		assert.equal(h.store.getMessage(created.message.messageId).state, "accepted");
+		await waitFor(() => h.store.getMessage(created.message.messageId).state === "accepted", { label: "committed standalone delivery receipt" });
 	} finally {
 		await h.stop();
 	}

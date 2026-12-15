@@ -147,6 +147,7 @@ async fn handle_peer_sessions(
                         s.bridge_state,
                         BridgeState::Online | BridgeState::SurrogateOnline
                     ) && s.agent_id.is_some()
+                        && !s.lifecycle.is_some_and(|l| l.state != oab_protocol::api::LifecycleState::Active)
                 })
                 .map(|mut s| {
                     s.healable = false;

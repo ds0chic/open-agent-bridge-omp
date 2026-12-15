@@ -11,10 +11,18 @@ Unified, frontend/backend-separated Rust multi-agent bridge, self-healing hub, a
    - Run `oab-server.exe --headless --port 4999` (or `oab up`) on servers, headless terminals, or orchestrators to expose REST `/api/v1/*`, V1/Herdr compat, WebSocket `/ws`, and **Streamable HTTP MCP (`POST /mcp`)**.
    - `frontend/` (`oab-panel.exe`) is a standalone `egui` desktop panel communicating solely via HTTP/WS and can switch target backend URLs at runtime (`--backend-url`).
 2. **100% Frontend <-> Backend <-> Agent Parity**:
-   - Every control and button in `oab-panel` maps 1:1 to an `/api/v1/*` backend route and an Agent-callable MCP tool on both `POST /mcp` and `oab mcp start` (`hub_status`, `find_sessions`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`).
+   - Every control and button in `oab-panel` maps 1:1 to an `/api/v1/*` backend route and an Agent-callable MCP tool on both `POST /mcp` and `oab mcp start` (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`).
 3. **Explicit Tool Plane vs. Wake Plane Across 7 Harnesses + Pure HTTP MCP**:
    - Supports `claude`, `omp`, `opencode`, `antigravity`, `codex`, `grok`, `dsh`, plus `http-mcp` for pure backend orchestration.
    - Prevents Windows PID reuse false positives via OS process creation timestamps (`FILETIME`) and host executable validation.
+
+## Already-open sessions and fresh CLI launches
+
+[Routing lifecycle](docs/session-lifecycle.md): after 180 minutes without observable OAB activity an open session sleeps; after 7 days it enters deep sleep. Use `oab discover --state sleeping` (or `deep_sleep`), then `oab wake <exact-agentId>`. MCP: `find_sessions(state="sleeping", view="pick")` → `wake_session(target="<agentId>")` → explicit `send`. No replay, history restore or native process termination.
+
+[New CLI](docs/launch-cli.md): `oab launch claude`, `oab launch codex` or `oab launch omp` from a local operator terminal. OpenCode V2 requires explicit `--isolated`. Grok is manual. There is no desktop, HTTP, peer or agent-controlled launch. See [open-session signals](docs/registration-open-only.md) for host limitations.
+
+**Existing OMP installs:** Run `oab setup omp` again with the same project scope, identity and Hub URL, then restart OMP. The managed entry now sets `enabled: false` for OMP's native loader and keeps the legacy `disabled: true` flag, so the extension owns the MCP child. Setup does not change your OMP allowlist; an explicit `enabledServers` override can still activate a second connection.
 
 ## Quick Build & Usage
 

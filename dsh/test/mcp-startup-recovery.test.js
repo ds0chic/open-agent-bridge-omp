@@ -5,7 +5,6 @@ import { rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
-	delay,
 	get,
 	reserveTcpPort,
 	startHub,
@@ -56,7 +55,12 @@ test("stdio adapter reports startup failure and registers once the hub appears",
 		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 
-	await delay(700);
+	// Observe an actual failed attempt before launching the Hub. A fixed
+	// delay can expire before the adapter even starts on a loaded runner.
+	await waitFor(() => /bridge|register|connect|failed|error/i.test(adapter.stderr()), {
+		timeout: RECOVERY_TIMEOUT_MS,
+		label: "adapter reports its startup registration failure",
+	});
 	hub = await startHub(dbPath, port);
 
 	let registered = false;

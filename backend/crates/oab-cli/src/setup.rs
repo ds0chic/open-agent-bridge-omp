@@ -1,6 +1,6 @@
 use anyhow::Result;
 use oab_connectors::{ConnectorRegistry, SystemSnapshot};
-use oab_protocol::api::{ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession};
+use oab_protocol::api::{ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, LifecycleState};
 use oab_sys::proc_tree::find_connectors_dir;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -115,13 +115,17 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
         println!("! Connectors dir not found beside executable");
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::hub_http_builder(base)
         .timeout(Duration::from_secs(15))
         .build()?;
-    let status_res = client.get(format!("{base}/api/v1/status")).send().await;
+    let status_res = client.get(format!("{base}/api/v1/status"))
+        .query(&[("includeSessions", "true")]).send().await;
+    let mut hub_sessions: Option<Vec<DiscoveredSession>> = None;
     let backend_ok = match status_res {
         Ok(r) if r.status().is_success() => {
             let v: serde_json::Value = r.json().await.unwrap_or_default();
+            hub_sessions = v.get("sessions")
+                .and_then(|rows| serde_json::from_value(rows.clone()).ok());
             println!(
                 "✓ Backend online at {base} (HTTP MCP: {})",
                 v.get("httpMcpEndpoint").and_then(|x| x.as_str()).unwrap_or("")
@@ -156,17 +160,25 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
         println!("      wake:   {}", d.wake_mechanism);
     }
 
-    let snap = SystemSnapshot::capture(Vec::new(), "global");
-    let discovered: Vec<DiscoveredSession> = registry.discover_all(&snap).await;
-    println!("\nLocal runtime scan: {} session(s) detected.", discovered.len());
+    let (discovered, source) = match hub_sessions {
+        Some(sessions) => (sessions, "Hub session snapshot"),
+        None => {
+            // Preserve the legacy/offline doctor result without pretending an
+            // unregistered process is online in the configured Hub.
+            let snap = SystemSnapshot::capture(Vec::new(), "global");
+            (registry.discover_all(&snap).await, "Local runtime scan")
+        }
+    };
+    println!("\n{source}: {} session(s) detected.", discovered.len());
     for s in discovered {
         println!(
-            "  - #{:<8} {:<11} {:<18} pid={:<6} state={:?}",
+            "  - #{:<8} {:<11} {:<18} pid={:<6} state={:?}{}",
             s.short_id,
             s.harness,
             s.project_name,
             s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-            s.bridge_state
+            s.bridge_state,
+            doctor_lifecycle_suffix(s.lifecycle.map(|life| life.state)),
         );
     }
     if !backend_ok {
@@ -175,9 +187,26 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
     Ok(())
 }
 
+fn doctor_lifecycle_suffix(lifecycle: Option<LifecycleState>) -> &'static str {
+    match lifecycle {
+        Some(LifecycleState::Active) => " lifecycle=active",
+        Some(LifecycleState::Sleeping) => " lifecycle=sleeping",
+        Some(LifecycleState::DeepSleep) => " lifecycle=deep_sleep",
+        None => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_keeps_transport_state_separate_from_routing_lifecycle() {
+        assert_eq!(doctor_lifecycle_suffix(Some(LifecycleState::Active)), " lifecycle=active");
+        assert_eq!(doctor_lifecycle_suffix(Some(LifecycleState::Sleeping)), " lifecycle=sleeping");
+        assert_eq!(doctor_lifecycle_suffix(Some(LifecycleState::DeepSleep)), " lifecycle=deep_sleep");
+        assert_eq!(doctor_lifecycle_suffix(None), "");
+    }
 
     /// RC-8 (AST-18): one failed harness fails `setup all` and is named in the error.
     #[test]

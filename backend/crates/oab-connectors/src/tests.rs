@@ -91,10 +91,17 @@ async fn antigravity_codex_and_grok_delivery_work() {
     let ws_srv = tokio::spawn(async move {
         let (stream, _) = ws_l.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut phase = 0;
         while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = ws.next().await {
             let v: Value = serde_json::from_str(&txt).unwrap();
-            let id = v["id"].as_u64().unwrap();
             let method = v["method"].as_str().unwrap();
+            assert_eq!(method, ["initialize", "initialized", "thread/read", "turn/start"][phase]);
+            phase += 1;
+            if method == "initialized" {
+                assert_eq!(v, json!({"method":"initialized"}));
+                continue;
+            }
+            let id = v["id"].as_u64().unwrap();
             let reply = match method {
                 "initialize" => json!({ "id": id, "result": {} }),
                 "thread/read" => json!({ "id": id, "result": { "thread": { "id": "t1", "status": { "type": "idle" } } } }),
@@ -156,6 +163,7 @@ async fn recycled_pid_sidecars_and_selector_and_project_setup_work() {
 
     // Selector test
     let s1 = DiscoveredSession {
+        lifecycle: None,
         short_id: "9018d2ad".into(),
         agent_id: Some("client-claude-9018d2ad".into()),
         harness: "claude".into(),
@@ -187,6 +195,7 @@ async fn recycled_pid_sidecars_and_selector_and_project_setup_work() {
 #[test]
 fn rc1_selector_resolves_only_exact_ids() {
     let s = DiscoveredSession {
+        lifecycle: None,
         short_id: "9018d2ad".into(),
         agent_id: Some("client-claude-9018d2ad".into()),
         harness: "claude".into(),
@@ -256,6 +265,7 @@ async fn rc3_omp_heal_without_native_session_id_fails() {
         grok_home_dir: dir.path().join("grok"),
     };
     let target = DiscoveredSession {
+        lifecycle: None,
         short_id: "omp00001".into(),
         agent_id: None,
         harness: "omp".into(),
@@ -501,6 +511,46 @@ fn r4_ast_10_setup_persists_explicit_backend_url_and_identity() {
     assert!(codex_toml.contains("\"--backend-url\"") && codex_toml.contains(custom_url), "{codex_toml}");
     let opencode_ts = std::fs::read_to_string(proj.join(".opencode/plugins/open-agent-bridge.ts")).unwrap();
     assert!(opencode_ts.contains("team-r4") && opencode_ts.contains(custom_url), "{opencode_ts}");
+}
+
+#[test]
+fn omp_setup_disables_the_native_duplicate_and_preserves_other_config() {
+    let root = tempfile::tempdir().unwrap();
+    let cdir = root.path().join("connectors");
+    let proj = root.path().join("project");
+    let bin = root.path().join("oab.exe");
+    let conf = proj.join(".omp/mcp.json");
+    std::fs::create_dir_all(cdir.join("omp")).unwrap();
+    std::fs::create_dir_all(proj.join(".omp")).unwrap();
+    std::fs::write(cdir.join("omp/agent-bridge.ts"), "// OMP extension fixture\n").unwrap();
+    let unrelated = json!({"command":"other-tool","enabled":true,"args":["keep"]});
+    let old = json!({
+        "enabledServers": ["other"],
+        "disabledServers": ["unavailable"],
+        "mcpServers": {
+            "open-agent-bridge": {"command": bin, "args":["mcp","start","--identity","team-a"],"disabled":true},
+            "other": unrelated
+        }
+    });
+    std::fs::write(&conf, serde_json::to_vec(&old).unwrap()).unwrap();
+    let req = project_req(&proj, "team-a");
+    OmpConnector.setup(&req, &bin, Some(&cdir)).unwrap();
+    let written = std::fs::read(&conf).unwrap();
+    let got: Value = serde_json::from_slice(&written).unwrap();
+    let entry = &got["mcpServers"]["open-agent-bridge"];
+    assert_eq!(entry["enabled"], json!(false));
+    assert_eq!(entry["disabled"], json!(true));
+    assert_eq!(entry["args"], json!(["mcp", "start", "--identity", "team-a"]));
+    assert_eq!(got["enabledServers"], old["enabledServers"]);
+    assert_eq!(got["disabledServers"], old["disabledServers"]);
+    assert_eq!(got["mcpServers"]["other"], old["mcpServers"]["other"]);
+    if cfg!(windows) {
+        assert_eq!(entry["env"]["OAB_OMP_PARENT_OWNER"], json!(bin.display().to_string()));
+    } else {
+        assert!(entry.get("env").is_none());
+    }
+    OmpConnector.setup(&req, &bin, Some(&cdir)).unwrap();
+    assert_eq!(std::fs::read(&conf).unwrap(), written);
 }
 
 #[test]

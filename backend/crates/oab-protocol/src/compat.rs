@@ -123,6 +123,8 @@ fn default_unknown() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<crate::api::SessionLifecycle>,
     #[serde(flatten)]
     pub registration: AgentRegistration,
     pub last_heartbeat: i64,

@@ -49,6 +49,20 @@ pub fn normalize_backend_url(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_owned()
 }
 
+/// A wake control may only target a hub on the same machine.
+pub fn is_loopback_backend(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| {
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+    })
+}
+
 /// A non-success answer from the hub, with its status kept for callers that must tell a
 /// refusal from an uncertain outcome.
 #[derive(Debug)]
@@ -254,6 +268,31 @@ impl ApiClient {
             .send()
             .await?;
         self.decode_error_or(res).await
+    }
+
+    pub async fn wake_session(&self, target: &str, identity: &str) -> Result<bool> {
+        anyhow::ensure!(is_loopback_backend(&self.base_url), "只允许唤醒本机 Hub 上的会话");
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WakeReceipt {
+            ok: bool,
+            changed: bool,
+            agent_id: String,
+        }
+        // Even a loopback endpoint must not redirect a wake operation elsewhere.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        let res = http
+            .post(format!("{}/api/v1/sessions/wake", self.base_url))
+            .json(&json!({ "target": target, "identity": identity }))
+            .send()
+            .await?;
+        let receipt: WakeReceipt = self.decode_error_or(res).await?;
+        anyhow::ensure!(receipt.ok && receipt.agent_id == target, "Hub 未确认指定会话");
+        Ok(receipt.changed)
     }
 
     pub async fn run_gc(&self, identity: &str) -> Result<GcReport> {
@@ -588,6 +627,57 @@ mod tests {
         for line in &seen {
             assert!(line.contains("identity=team-b"), "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn hub_lifecycle_notification_triggers_a_view_refresh() {
+        use futures_util::SinkExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}", listener.local_addr().unwrap());
+        let (_url_tx, url_rx) = tokio::sync::watch::channel(backend.clone());
+        let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
+        spawn_ws_watcher(url_rx, "global".into(), notice_tx, None);
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await.unwrap().unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"hub.changed"}"#.into(),
+        )).await.unwrap();
+        let mut refresh = false;
+        for _ in 0..2 {
+            let notice = tokio::time::timeout(Duration::from_secs(3), notice_rx.recv())
+                .await.unwrap().unwrap();
+            if matches!(notice, WsNotice::RefreshNeeded { backend: ref got } if got == &backend) {
+                refresh = true;
+                break;
+            }
+        }
+        assert!(refresh);
+    }
+
+    #[tokio::test]
+    async fn wake_uses_the_exact_local_endpoint_and_checks_the_receipt() {
+        let (base, hub) = scripted_hub(vec![
+            ("200 OK", json!({"ok":true,"changed":true,"agentId":"exact-client"}).to_string()),
+            ("200 OK", json!({"ok":true,"changed":false,"agentId":"exact-client"}).to_string()),
+            ("200 OK", json!({"ok":true,"changed":true,"agentId":"different-client"}).to_string()),
+            ("409 Conflict", json!({"error":"session is no longer connected"}).to_string()),
+        ]).await;
+        let local = ApiClient::new(base);
+        assert!(local.wake_session("exact-client", "lab").await.unwrap());
+        assert!(!local.wake_session("exact-client", "lab").await.unwrap());
+        assert!(local.wake_session("exact-client", "lab").await.is_err());
+        let err = local.wake_session("exact-client", "lab").await.unwrap_err();
+        assert!(err.to_string().contains("session is no longer connected"));
+        for request in hub.await.unwrap() {
+            assert_eq!(request, "POST /api/v1/sessions/wake HTTP/1.1");
+        }
+        assert!(is_loopback_backend("http://localhost:4999"));
+        assert!(is_loopback_backend("http://[::1]:4999"));
+        assert!(!is_loopback_backend("http://127.0.0.1@100.64.0.2:4999"));
+        let err = ApiClient::new("http://192.0.2.1:4999")
+            .wake_session("exact-client", "lab").await.unwrap_err();
+        assert!(err.to_string().contains("本机"));
     }
 
     #[tokio::test]

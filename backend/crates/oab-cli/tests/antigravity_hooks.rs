@@ -150,12 +150,74 @@ fn hook_stop_without_cascade_id_does_not_count_pending_mail() {
 }
 
 #[test]
-fn hook_stop_reports_backend_failure_instead_of_reporting_no_pending_mail() {
+fn hook_stop_does_not_continue_when_backend_inbox_check_fails() {
     let (backend, worker) = stub_backend(vec![(503, json!({ "error": "hub unavailable" }))], Duration::from_secs(5));
     let runtime = tempfile::tempdir().unwrap();
+    // The integration test is the hook subprocess's parent. Preseed the
+    // one-shot marker in its isolated runtime so an independent reattach
+    // prompt can't make the inbox outage look like a continuation.
+    let runtime_dir = runtime.path().join("open-agent-bridge");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let parent = std::process::id();
+    let snapshot = oab_sys::proc_tree::ProcessSnapshot::capture();
+    let owner = snapshot.find_non_shell_ancestor(parent, 8).map_or(parent, |n| n.pid);
+    std::fs::write(
+        oab_connectors::antigravity::agy_prompted_lock_path(owner, &runtime_dir),
+        "prompted",
+    ).unwrap();
     let output = run_hook_stop(&backend, &runtime, r#"{"conversationId":"cascade-x"}"#);
     let requests = worker.join().unwrap();
     assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("/agents?"), "unexpected request: {requests:?}");
     let reason = output["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("503"), "hook hid the backend failure: {output}");
+    assert!(output.get("decision").is_none(), "an inbox lookup failure must not continue the turn: {output}");
+    assert!(reason.is_empty(), "unexpected continuation reason: {output}");
+}
+
+
+#[test]
+fn explicit_attach_does_not_query_language_server_histories() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let finished = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&finished);
+    let worker = thread::spawn(move || {
+        let mut count = 0;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    count += 1;
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut request = [0_u8; 4096];
+                    let _ = stream.read(&mut request).unwrap();
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    );
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if signal.load(Ordering::Acquire) { return count; }
+                    thread::sleep(Duration::from_millis(5));
+                },
+                Err(error) => panic!("accepting local attachment request: {error}"),
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_oab"))
+        .args(["antigravity", "attach"])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("ANTIGRAVITY_LS_ADDRESS", address.to_string())
+        .env("ANTIGRAVITY_CSRF_TOKEN", "synthetic-local-test")
+        .env("ANTIGRAVITY_CONVERSATION_ID", "exact-open-cascade")
+        .output();
+    finished.store(true, Ordering::Release);
+    let requests = worker.join().unwrap();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("cascadeId=exact-open-cascade"));
+    assert_eq!(requests, 0, "explicit attach should not query the language server");
 }

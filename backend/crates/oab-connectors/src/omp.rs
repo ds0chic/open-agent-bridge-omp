@@ -73,6 +73,12 @@ fn read_omp_binding(path: &Path, pid: u32) -> Option<OmpBindingRecord> {
     Some(rec)
 }
 
+/// An owner-checked current binding can disprove a stale registration. A
+/// missing or unreadable sidecar alone is not proof of a matching route.
+pub fn current_session_id(pid: u32, runtime_dir: &Path) -> Option<String> {
+    read_omp_binding(&omp_sidecar_path(pid, runtime_dir), pid).map(|r| r.session_id)
+}
+
 impl HarnessConnector for OmpConnector {
     fn id(&self) -> &'static str {
         "omp"
@@ -109,6 +115,7 @@ impl HarnessConnector for OmpConnector {
                     "open-agent-bridge": {
                         "command": "oab",
                         "args": ["mcp", "start", "--identity", "global"],
+                        "enabled": false,
                         "disabled": true
                     }
                 }
@@ -245,7 +252,7 @@ impl HarnessConnector for OmpConnector {
                 let live = session_id
                     .as_deref()
                     .and_then(|sid| snap.find_live_session("omp", sid))
-                    .or_else(|| snap.find_live_by_pid("omp", pid));
+                    .filter(|e| e.registration.pid.is_none_or(|p| p == pid));
 
                 let project_name = Path::new(&project_path)
                     .file_name()
@@ -257,6 +264,7 @@ impl HarnessConnector for OmpConnector {
                 if let Some(live_entry) = live {
                     let reg = &live_entry.registration;
                     out.push(DiscoveredSession {
+                        lifecycle: None,
                         short_id: short_id_of(&reg.agent_id),
                         agent_id: Some(reg.agent_id.clone()),
                         harness: "omp".into(),
@@ -299,6 +307,7 @@ impl HarnessConnector for OmpConnector {
                         .map(short_id_of)
                         .unwrap_or_else(|| format!("p{pid}"));
                     out.push(DiscoveredSession {
+                        lifecycle: None,
                         short_id: short,
                         agent_id: None,
                         harness: "omp".into(),
@@ -349,6 +358,7 @@ impl HarnessConnector for OmpConnector {
                     continue;
                 }
                 out.push(DiscoveredSession {
+                    lifecycle: None,
                     short_id: format!("p{}", proc.pid),
                     agent_id: None,
                     harness: "omp".into(),
@@ -525,15 +535,19 @@ impl HarnessConnector for OmpConnector {
         let args = crate::config_edit::mcp_start_args(identity, req.backend_url.as_deref());
 
         // Validate and update mcp.json BEFORE replacing the installed extension (R3-06).
-        crate::config_edit::upsert_json_mcp_server(
-            &mcp_path,
-            "open-agent-bridge",
-            json!({
-                "command": oab_bin.display().to_string(),
-                "args": args,
-                "disabled": true
-            }),
-        )?;
+        // The extension owns this companion. OMP 19.x reads enabled, not the legacy disabled key.
+        let mut server = json!({
+            "command": oab_bin.display().to_string(),
+            "args": args,
+            "enabled": false,
+            "disabled": true
+        });
+        // Only setup's own absolute companion opts in. Older and manually
+        // configured entries still use the extension's Windows fallback.
+        if cfg!(windows) && oab_bin.is_absolute() {
+            server["env"] = json!({"OAB_OMP_PARENT_OWNER": oab_bin.display().to_string()});
+        }
+        crate::config_edit::upsert_json_mcp_server(&mcp_path, "open-agent-bridge", server)?;
         if let Err(e) = crate::config_edit::write_atomic(&ext_dest, &ext_src) {
             let rb = match prev_mcp {
                 Some(bytes) => std::fs::write(&mcp_path, bytes),

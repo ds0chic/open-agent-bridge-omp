@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod codex_wrap;
+mod launch;
 pub mod mcp_stdio;
 pub mod setup;
 
@@ -7,7 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oab_connectors::selector::format_candidate;
 use oab_protocol::api::{
-    DiscoveredSession, GcReport, HealReport, PeerBridgeState, ServerStatusResponse,
+    DiscoveredSession, GcReport, HealReport, LifecycleState, PeerBridgeState, ServerStatusResponse,
     TailscaleMeshStatus,
 };
 use oab_protocol::compat::RegistryEntry;
@@ -47,6 +48,8 @@ enum Commands {
     Status {
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
+        identity: String,
         #[arg(long)]
         json: bool,
     },
@@ -54,6 +57,8 @@ enum Commands {
     List {
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
+        identity: String,
         #[arg(long)]
         json: bool,
     },
@@ -70,18 +75,28 @@ enum Commands {
     Discover {
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
-        #[arg(long, default_value = "global")]
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
         #[arg(long)]
         query: Option<String>,
         #[arg(long)]
         harness: Option<String>,
+        #[arg(long, value_parser = ["active", "sleeping", "deep_sleep"])]
+        state: Option<String>,
         #[arg(long)]
         peers: bool,
         #[arg(long)]
         peer: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Reactivate one already-open, local sleeping session by exact ID
+    Wake {
+        target: String,
+        #[arg(long, default_value_t = oab_protocol::default_backend_url())]
+        backend_url: String,
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
+        identity: String,
     },
     /// Recover dropped peer bridges and optionally GC stale sidecars
     Heal {
@@ -92,7 +107,7 @@ enum Commands {
         gc: bool,
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
-        #[arg(long, default_value = "global")]
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
         #[arg(long)]
         json: bool,
@@ -124,7 +139,7 @@ enum Commands {
         broadcast: bool,
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
-        #[arg(long, default_value = "global")]
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
         /// Heal a dropped target before sending (off by default: an offline target fails)
         #[arg(long)]
@@ -136,7 +151,7 @@ enum Commands {
         message: String,
         #[arg(long, default_value_t = oab_protocol::default_backend_url())]
         backend_url: String,
-        #[arg(long, default_value = "global")]
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
     },
     /// Launch the optional decoupled GUI panel (`oab-panel`) pointed at backend_url
@@ -174,6 +189,16 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         sub: McpSub,
+    },
+    /// Open one fresh integrated CLI in this terminal (no history restore)
+    Launch {
+        #[arg(value_enum)]
+        adapter: launch::Adapter,
+        #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
+        identity: String,
+        /// OpenCode only: use a fresh private profile without existing logins/history
+        #[arg(long)]
+        isolated: bool,
     },
     /// Wrap interactive CLIs with wake+thread binding (currently `codex`)
     Wrap {
@@ -263,6 +288,9 @@ enum AgySub {
 
 #[derive(Subcommand)]
 enum OmpSub {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ParentOwner,
     InstallExtension {
         #[arg(long)]
         project: Option<PathBuf>,
@@ -281,10 +309,31 @@ enum OpenCodeSub {
     },
 }
 
-fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?)
+fn is_loopback_http_url(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+fn hub_http_builder(base: &str) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    if is_loopback_http_url(base) {
+        // Do not forward local Hub requests (or a redirect to another host) via
+        // ambient proxy settings. Explicitly configured remote URLs retain defaults.
+        builder.no_proxy().redirect(reqwest::redirect::Policy::none())
+    } else {
+        builder
+    }
+}
+
+fn http_client(base: &str) -> Result<reqwest::Client> {
+    Ok(hub_http_builder(base).timeout(Duration::from_secs(15)).build()?)
 }
 
 async fn backend_online(client: &reqwest::Client, base: &str) -> Result<bool> {
@@ -339,13 +388,13 @@ async fn ensure_backend(client: &reqwest::Client, base: &str, auto_start: bool, 
 async fn cmd_up(backend_url: &str, port: Option<u16>, db: Option<PathBuf>) -> Result<()> {
     let mut url = reqwest::Url::parse(backend_url)?;
     if let Some(port) = port { url.set_port(Some(port)).map_err(|_| anyhow::anyhow!("Invalid backend URL"))?; }
-    ensure_backend(&http_client()?, url.as_str(), true, db).await?;
+    ensure_backend(&http_client(url.as_str())?, url.as_str(), true, db).await?;
     println!("oab-server online at {url}");
     Ok(())
 }
 
 async fn cmd_down(backend_url: &str) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let url = format!("{}/api/v1/shutdown", backend_url.trim_end_matches('/'));
     if !backend_online(&client, backend_url).await? { println!("oab-server is offline"); return Ok(()); }
     match client.post(&url).send().await {
@@ -356,10 +405,10 @@ async fn cmd_down(backend_url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_status(backend_url: &str, json_out: bool) -> Result<()> {
-    let client = http_client()?;
+async fn cmd_status(backend_url: &str, identity: &str, json_out: bool) -> Result<()> {
+    let client = http_client(backend_url)?;
     let url = format!("{}/api/v1/status", backend_url.trim_end_matches('/'));
-    match client.get(&url).send().await {
+    match client.get(&url).query(&[("identity", identity)]).send().await {
         Ok(r) if r.status().is_success() => {
             let s: ServerStatusResponse = r.json().await?;
             if json_out {
@@ -370,8 +419,10 @@ async fn cmd_status(backend_url: &str, json_out: bool) -> Result<()> {
             println!("  Version:    {}", s.version);
             println!("  HTTP MCP:   {}", s.http_mcp_endpoint);
             println!(
-                "  Sessions:   online={} surrogates={} recoverable={} needsAttach={} unbridged={}",
+                "  Sessions:   online={} sleeping={} deep_sleep={} surrogates={} recoverable={} needsAttach={} unbridged={}",
                 s.counts.online,
+                s.counts.sleeping,
+                s.counts.deep_sleep,
                 s.counts.surrogates,
                 s.counts.recoverable,
                 s.counts.needs_attach,
@@ -396,14 +447,20 @@ async fn cmd_status(backend_url: &str, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_list(backend_url: &str, json_out: bool) -> Result<()> {
-    let client = http_client()?;
+fn lifecycle_label(state: LifecycleState) -> &'static str {
+    match state {
+        LifecycleState::Active => "active",
+        LifecycleState::Sleeping => "sleeping",
+        LifecycleState::DeepSleep => "deep_sleep",
+    }
+}
+
+async fn cmd_list(backend_url: &str, identity: &str, json_out: bool) -> Result<()> {
+    let client = http_client(backend_url)?;
     let agents: Vec<RegistryEntry> = client
         .get(format!("{}/agents", backend_url.trim_end_matches('/')))
-        .send()
-        .await?
-        .json()
-        .await?;
+        .query(&[("identity", identity)])
+        .send().await?.error_for_status()?.json().await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&agents)?);
         return Ok(());
@@ -415,8 +472,16 @@ async fn cmd_list(backend_url: &str, json_out: bool) -> Result<()> {
     for a in agents {
         let r = &a.registration;
         let ws = if a.ws_connected.unwrap_or(false) { "ws" } else { "-" };
+        let lifecycle = a.lifecycle.as_ref().map_or_else(String::new, |state| {
+            format!(" lifecycle={}", lifecycle_label(state.state))
+        });
+        let binding = if r.session_status.as_deref() == Some("unbound") {
+            " unbound (not routable)"
+        } else {
+            ""
+        };
         println!(
-            "  {}  {:<18} [{}:{}] pid={:?}",
+            "  {}  {:<18} [{}:{}] pid={:?}{lifecycle}{binding}",
             r.agent_id,
             r.name,
             r.entry_type.as_deref().unwrap_or("agent"),
@@ -428,7 +493,7 @@ async fn cmd_list(backend_url: &str, json_out: bool) -> Result<()> {
 }
 
 async fn cmd_peers(backend_url: &str, refresh: bool, json_out: bool) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let url = format!(
         "{}/api/v1/peers?refresh={refresh}",
         backend_url.trim_end_matches('/')
@@ -478,11 +543,12 @@ async fn cmd_discover(
     identity: &str,
     query: Option<&str>,
     harness: Option<&str>,
+    state: Option<&str>,
     include_peers: bool,
     peer_filter: Option<&str>,
     json_out: bool,
 ) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let mut url = reqwest::Url::parse(&format!(
         "{}/api/v1/sessions",
         backend_url.trim_end_matches('/')
@@ -499,11 +565,23 @@ async fn cmd_discover(
         if let Some(q) = query {
             pairs.append_pair("query", q);
         }
+        if let Some(state) = state {
+            pairs.append_pair("state", state);
+        }
         if let Some(h) = harness {
             pairs.append_pair("harness", h);
         }
     }
-    let list: Vec<DiscoveredSession> = client.get(url).send().await?.json().await?;
+    let mut list: Vec<DiscoveredSession> = client.get(url).send().await?.error_for_status()?.json().await?;
+    if let Some(state) = state {
+        anyhow::ensure!(
+            list.is_empty() || list.iter().any(|session| session.lifecycle.is_some()),
+            "This Hub did not return lifecycle state. Upgrade it or omit --state."
+        );
+        list.retain(|session| {
+            session.lifecycle.as_ref().is_some_and(|session| lifecycle_label(session.state) == state)
+        });
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&list)?);
         return Ok(());
@@ -513,8 +591,37 @@ async fn cmd_discover(
         return Ok(());
     }
     for s in &list {
-        println!("{}", format_candidate(s));
+        let label = format_candidate(s);
+        match &s.lifecycle {
+            Some(lifecycle) => println!(
+                "{label} lifecycle={} wakeable={}",
+                lifecycle_label(lifecycle.state),
+                lifecycle.wakeable,
+            ),
+            None => println!("{label}"),
+        }
     }
+    Ok(())
+}
+
+async fn cmd_wake(backend_url: &str, identity: &str, target: &str) -> Result<()> {
+    let target = target.trim();
+    anyhow::ensure!(!target.is_empty() && !target.contains("::"), "Wake requires one exact local agentId");
+    let backend_url = launch::loopback_base(backend_url)?;
+    let client = launch::local_http_client()?;
+    let res = client
+        .post(format!("{}/api/v1/sessions/wake", backend_url.trim_end_matches('/')))
+        .json(&json!({"identity": identity, "target": target}))
+        .send().await?;
+    let status = res.status();
+    let body: Value = res.json().await?;
+    anyhow::ensure!(status.is_success(), "Wake failed ({status}): {body}");
+    anyhow::ensure!(
+        body.get("ok").and_then(Value::as_bool) == Some(true)
+            && body.get("agentId").and_then(Value::as_str) == Some(target),
+        "Hub did not confirm that the requested exact session woke up"
+    );
+    println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
@@ -526,7 +633,7 @@ async fn cmd_heal(
     identity: &str,
     json_out: bool,
 ) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let res = client
         .post(format!("{}/api/v1/heal", backend_url.trim_end_matches('/')))
         .json(&json!({
@@ -569,7 +676,7 @@ async fn cmd_heal(
 }
 
 async fn cmd_gc(backend_url: &str, json_out: bool) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let rep: GcReport = client
         .post(format!("{}/api/v1/gc", backend_url.trim_end_matches('/')))
         .send()
@@ -589,7 +696,7 @@ async fn cmd_gc(backend_url: &str, json_out: bool) -> Result<()> {
 }
 
 async fn cmd_prune(backend_url: &str, targets: &[String], all: bool) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let base = backend_url.trim_end_matches('/');
     if all && targets.is_empty() {
         let rep: GcReport = client.post(format!("{base}/api/v1/gc")).send().await?.error_for_status()?.json().await?;
@@ -620,7 +727,7 @@ async fn cmd_send(
     identity: &str,
     auto_heal: bool,
 ) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client(backend_url)?;
     let res = client
         .post(format!("{}/api/v1/send", backend_url.trim_end_matches('/')))
         .json(&json!({
@@ -673,8 +780,10 @@ pub async fn run_cli() -> Result<()> {
             db,
         } => cmd_up(&backend_url, port, db).await,
         Commands::Down { backend_url } => cmd_down(&backend_url).await,
-        Commands::Status { backend_url, json } => cmd_status(&backend_url, json).await,
-        Commands::List { backend_url, json } => cmd_list(&backend_url, json).await,
+        Commands::Launch { adapter, identity, isolated } => launch::run(adapter, identity, isolated).await,
+        Commands::Status { backend_url, identity, json } => cmd_status(&backend_url, &identity, json).await,
+        Commands::List { backend_url, identity, json } =>
+            cmd_list(&backend_url, &identity, json).await,
         Commands::Peers {
             refresh,
             json,
@@ -685,6 +794,7 @@ pub async fn run_cli() -> Result<()> {
             identity,
             query,
             harness,
+            state,
             peers,
             peer,
             json,
@@ -694,12 +804,15 @@ pub async fn run_cli() -> Result<()> {
                 &identity,
                 query.as_deref(),
                 harness.as_deref(),
+                state.as_deref(),
                 peers,
                 peer.as_deref(),
                 json,
             )
             .await
         }
+        Commands::Wake { target, backend_url, identity } =>
+            cmd_wake(&backend_url, &identity, &target).await,
         Commands::Heal {
             target,
             all,
@@ -811,6 +924,13 @@ pub async fn run_cli() -> Result<()> {
             } => antigravity::cmd_hook_stop(&backend_url, project, &identity).await,
         },
         Commands::Omp { sub } => match sub {
+            #[cfg(windows)]
+            OmpSub::ParentOwner => {
+                let owner = oab_sys::proc_tree::direct_parent_owner()
+                    .ok_or_else(|| anyhow::anyhow!("could not verify the OMP parent process"))?;
+                println!("{}", serde_json::json!({"pid": owner.pid, "procStart": owner.proc_start}));
+                Ok(())
+            }
             OmpSub::InstallExtension { project, identity } => {
                 setup::cmd_setup("omp", project, &identity, false, &oab_protocol::default_backend_url())
             }
@@ -866,7 +986,7 @@ mod tests {
             let body = r#"{"status":"ok","product":"fixture","protocolMajor":2}"#;
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         });
-        let error = ensure_backend(&http_client().unwrap(), &base, true, None).await.unwrap_err();
+        let error = ensure_backend(&http_client(&base).unwrap(), &base, true, None).await.unwrap_err();
         assert!(error.to_string().contains("does not serve"));
         server.await.unwrap();
     }

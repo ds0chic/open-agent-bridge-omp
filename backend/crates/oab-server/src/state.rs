@@ -1,4 +1,9 @@
+mod lifecycle;
+mod native_presence;
+use native_presence::Presence;
 mod message_status;
+use lifecycle::asleep;
+use oab_protocol::api::LifecycleState;
 
 use crate::tailscale::{AuthorizedPeer, TailscaleConfig, TailscaleManager};
 use axum::http::StatusCode;
@@ -48,6 +53,8 @@ pub fn is_exact_harness(client: &str) -> bool {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentQuery {
+    /// Optional WS-only registration view for fast native launch polling.
+    pub transport: Option<String>,
     pub skill: Option<String>,
     pub project: Option<String>,
     pub entry_type: Option<String>,
@@ -55,8 +62,9 @@ pub struct AgentQuery {
     pub identity: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurrogateTarget {
+    pub mount_id: Uuid,
     pub harness: String,
     pub endpoint: DeliveryEndpoint,
     pub pid: u32,
@@ -149,6 +157,10 @@ pub struct AppState {
     pub next_ws_id: AtomicUsize,
     pub shutdown_tx: mpsc::UnboundedSender<()>,
     pub started_at_ms: i64,
+    #[cfg(test)]
+    pub(crate) test_activity_clock: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    pub(crate) test_inbox: std::sync::Mutex<HashMap<String, oab_sys::pipe_io::HostPingReply>>,
     pub backend_base_url: RwLock<String>,
     pub isolated_dirs: Option<PathBuf>,
     pub tailscale: Arc<TailscaleManager>,
@@ -219,6 +231,10 @@ impl AppState {
             next_ws_id: AtomicUsize::new(1),
             shutdown_tx,
             started_at_ms: now_ms(),
+            #[cfg(test)]
+            test_activity_clock: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            test_inbox: std::sync::Mutex::new(HashMap::new()),
             backend_base_url: RwLock::new("http://127.0.0.1:4999".to_string()),
             isolated_dirs,
             tailscale,
@@ -370,23 +386,27 @@ impl AppState {
             .filter(|id| id != &reg.agent_id)
             .collect();
         let mut guard = self.agents.write().await;
+        let lifecycle = self.initial_lifecycle(&reg)?;
         for (existing_id, existing) in guard.iter() {
             if existing_id == &reg.agent_id || removed.contains(existing_id) {
                 continue;
             }
             let reg_is_client = reg.entry_type.as_deref() == Some("client");
             let ex_is_client = existing.registration.entry_type.as_deref() == Some("client");
+            let same_client_label = existing.registration.client_info.as_ref().map(|c| &c.client_name)
+                == reg.client_info.as_ref().map(|c| &c.client_name);
             let same_client = reg_is_client
                 && ex_is_client
-                && existing.registration.client_info.as_ref().map(|c| &c.client_name)
-                    == reg.client_info.as_ref().map(|c| &c.client_name)
                 && existing.registration.identity.as_deref().unwrap_or("global")
                     == reg.identity.as_deref().unwrap_or("global")
                 && reg.session_status.as_deref() != Some("unbound")
                 && existing.registration.session_status.as_deref() != Some("unbound")
                 && match (&reg.session, &existing.registration.session) {
-                    (Some(rs), Some(es)) => rs.client == es.client && rs.id == es.id,
-                    (None, None) => existing.registration.project_path == reg.project_path,
+                    // Native identity is the durable activity key. A different
+                    // MCP client label must not split it into two live routes.
+                    (Some(rs), Some(es)) => rs.client == es.client && rs.id == es.id
+                        && (same_client_label || (!rs.client.trim().is_empty() && !rs.id.trim().is_empty())),
+                    (None, None) => same_client_label && existing.registration.project_path == reg.project_path,
                     _ => false,
                 };
             let same_project_agent = reg.entry_type.as_deref().unwrap_or("agent") == "agent"
@@ -401,13 +421,16 @@ impl AppState {
         for id in &removed {
             guard.remove(id);
         }
-        let entry = RegistryEntry {
+        let mut entry = RegistryEntry {
+            lifecycle,
             registration: reg.clone(),
             last_heartbeat: now_ms(),
             healthy: true,
             ws_connected: None,
         };
         guard.insert(reg.agent_id.clone(), entry.clone());
+        // Registration alone is not proof of a working transport.
+        entry.lifecycle = None;
         drop(guard);
 
         let identity = reg.identity.as_deref().unwrap_or("global");
@@ -512,7 +535,11 @@ impl AppState {
     /// replaces the heartbeat check for them.
     pub async fn surrogate_liveness(&self, agent_id: &str) -> Option<Result<(), String>> {
         let surr = self.surrogates.read().await.get(agent_id).cloned()?;
-        Some(self.check_surrogate(&surr))
+        Some(match self.checked_mount(agent_id, &surr).await {
+            Presence::Verified => Ok(()),
+            Presence::Gone => Err("the mounted native session is no longer open".into()),
+            Presence::Unknown => Err("unable to verify this exact native session; reconnect its client".into()),
+        })
     }
 
     pub async fn is_agent_ws_live(&self, agent_id: &str) -> bool {
@@ -523,8 +550,8 @@ impl AppState {
         if self.agent_ws.read().await.contains_key(agent_id) {
             return true;
         }
-        if self.surrogates.read().await.contains_key(agent_id) {
-            return true;
+        if let Some(result) = self.surrogate_liveness(agent_id).await {
+            return result.is_ok();
         }
         let dsh_conns = self.dsh_conns.read().await;
         dsh_conns.values().any(|c| {
@@ -533,7 +560,16 @@ impl AppState {
     }
 
     pub async fn list_agents_enriched(&self, filter: &AgentQuery) -> Vec<RegistryEntry> {
-        let entries: Vec<RegistryEntry> = self.agents.read().await.values().cloned().collect();
+        let entries: Vec<RegistryEntry> = self.observed_agents().await.values().cloned().collect();
+        let ws_only = filter.transport.as_deref() == Some("ws");
+        let proofs = if ws_only {
+            HashMap::new()
+        } else {
+            self.mount_snapshot(entries.iter().map(|e| &e.registration)
+                .filter(|r| r.url == SURROGATE_URL && filter.identity.as_deref()
+                    .is_none_or(|ns| r.identity.as_deref().unwrap_or("global") == ns))
+                .cloned().collect()).await
+        };
         let mut out = Vec::with_capacity(entries.len());
         for mut entry in entries {
             let reg = &entry.registration;
@@ -566,23 +602,44 @@ impl AppState {
                     continue;
                 }
             }
-            let (ws_conn, live) = match self.surrogate_liveness(&reg.agent_id).await {
-                Some(check) => (true, check.is_ok()),
-                None => {
-                    let reg_ident = reg.identity.as_deref().unwrap_or("global");
-                    let ws_conn = self.is_agent_ws_live_in(&reg.agent_id, Some(reg_ident)).await;
-                    let live = if reg.entry_type.as_deref() == Some("client") {
-                        entry.healthy && ws_conn
-                    } else {
-                        entry.healthy
-                    };
-                    (ws_conn, live)
+            if ws_only && (reg.url == SURROGATE_URL || reg.url == "dsh://ws"
+                || reg.entry_type.as_deref() != Some("client")
+                || !self.agent_ws.read().await.contains_key(&reg.agent_id)) {
+                continue;
+            }
+            let (ws_conn, live) = if reg.url == SURROGATE_URL {
+                let presence = proofs.get(&reg.agent_id).copied().unwrap_or(Presence::Unknown);
+                let dormant = asleep(&entry);
+                if let Some(l) = entry.lifecycle.as_mut() {
+                    l.wakeable = dormant && presence == Presence::Verified;
                 }
+                // An inconclusive mount can be shown as dormant and non-wakeable,
+                // never as an active route. Confirmed departures are offline.
+                let present = presence == Presence::Verified || (dormant && presence == Presence::Unknown);
+                (present, present)
+            } else {
+                let reg_ident = reg.identity.as_deref().unwrap_or("global");
+                let ws_conn = if reg.url == "dsh://ws" {
+                    self.live_dsh_owner(&reg.agent_id, reg_ident).await.is_some()
+                } else {
+                    self.agent_ws.read().await.contains_key(&reg.agent_id)
+                };
+                let live = if reg.entry_type.as_deref() == Some("client") {
+                    entry.healthy && ws_conn
+                        && reg.session_status.as_deref() != Some("unbound")
+                        && (reg.url == "dsh://ws" || now_ms().saturating_sub(entry.last_heartbeat) <= 60_000)
+                } else {
+                    entry.healthy
+                };
+                (ws_conn, live && !self.omp_switched(reg))
             };
             entry.ws_connected = Some(ws_conn);
             entry.healthy = live;
+            if !live || !ws_conn {
+                entry.lifecycle = None;
+            }
             if let Some(wanted_healthy) = filter.healthy {
-                if entry.healthy != wanted_healthy {
+                if live != wanted_healthy || asleep(&entry) {
                     continue;
                 }
             }
@@ -603,16 +660,17 @@ impl AppState {
                 Err((_, msg)) => Ok(Some(msg)),
             };
         }
-        {
-            let dsh_conns = self.dsh_conns.read().await;
-            if dsh_conns
-                .values()
-                .any(|c| c.identity == identity && c.sessions.contains(target_id))
-            {
+        if let Some(reason) = self.transport_error(target_id, identity).await? {
+            return Ok(Some(reason));
+        }
+        Ok(self.sleep_error(target_id, identity).await)
+    }
+
+    async fn transport_error(&self, target_id: &str, identity: &str) -> anyhow::Result<Option<String>> {
+        if self.store.known_dsh_session(target_id)? {
+            if self.live_dsh_owner(target_id, identity).await.is_some() {
                 return Ok(None);
             }
-        }
-        if self.store.known_dsh_session(target_id)? {
             return Ok(Some(format!("DSH session {target_id} is offline in this namespace; the message was not stored.")));
         }
         let target = self.agents.read().await.get(target_id).cloned();
@@ -633,7 +691,12 @@ impl AppState {
         if target.registration.entry_type.as_deref() != Some("client") {
             return Ok(None);
         }
-        if let Some(check) = self.surrogate_liveness(target_id).await {
+        if self.omp_switched(&target.registration) {
+            return Ok(Some(format!("Client session {target_id} is no longer open on that OMP host.")));
+        }
+        if target.registration.url == SURROGATE_URL {
+            let check = self.surrogate_liveness(target_id).await
+                .unwrap_or_else(|| Err("mount no longer exists".into()));
             return Ok(check.err().map(|why| {
                 format!("Client session {target_id} is offline ({why}); the message was not stored or replayed.")
             }));
@@ -659,6 +722,20 @@ impl AppState {
         Ok(None)
     }
 
+    // A catalog entry or a previous hello is not enough. Use the current
+    // session-to-WS owner, not the first connection to mention a native id.
+    async fn live_dsh_owner(&self, id: &str, identity: &str) -> Option<usize> {
+        let dsh = self.dsh_conns.read().await;
+        let owner = *self.dsh_session_ws.read().await.get(id)?;
+        let conn = dsh.get(&owner)?;
+        if conn.identity != identity || !conn.sessions.contains(id) {
+            return None;
+        }
+        let agents = self.agents.read().await;
+        let reg = &agents.get(id)?.registration;
+        (reg.url == "dsh://ws" && reg.identity.as_deref().unwrap_or("global") == identity).then_some(owner)
+    }
+
     pub async fn message_target_liveness(&self, msg: &ChannelMessage) -> (bool, Option<String>) {
         let Some(to_agent_id) = msg.to_agent_id.as_deref() else {
             return (false, Some("Broadcast message has no single target.".into()));
@@ -676,14 +753,9 @@ impl AppState {
             };
         }
         let msg_ident = message_identity(msg);
-        if self
-            .dsh_conns
-            .read()
-            .await
-            .values()
-            .any(|c| c.identity == msg_ident && c.sessions.contains(to_agent_id))
-        {
-            return (true, None);
+        if self.live_dsh_owner(to_agent_id, msg_ident).await.is_some() {
+            let reason = self.sleep_error(to_agent_id, msg_ident).await;
+            return (reason.is_none(), reason);
         }
         let target = self.agents.read().await.get(to_agent_id).cloned();
         let Some(target) = target else {
@@ -695,16 +767,15 @@ impl AppState {
         if target.registration.entry_type.as_deref() != Some("client") {
             return (true, None);
         }
-        match self.surrogate_liveness(to_agent_id).await {
-            Some(Err(why)) => {
-                return (false, Some(format!("Original target {to_agent_id} is offline ({why}).")))
+        if self.omp_switched(&target.registration) {
+            return (false, Some(format!("Original target {to_agent_id} is no longer open on that OMP host.")));
+        }
+        if target.registration.url == SURROGATE_URL {
+            if !matches!(self.surrogate_liveness(to_agent_id).await, Some(Ok(()))) {
+                return (false, Some(format!("Original target {to_agent_id} is no longer verifiably open.")));
             }
-            Some(Ok(())) => {}
-            None => {
-                if !target.healthy || now_ms() - target.last_heartbeat > 60_000 {
-                    return (false, Some(format!("Original target {to_agent_id} is offline.")));
-                }
-            }
+        } else if !target.healthy || now_ms() - target.last_heartbeat > 60_000 {
+            return (false, Some(format!("Original target {to_agent_id} is offline.")));
         }
         if target.registration.session_status.as_deref() == Some("unbound")
             || target.registration.session.as_ref().is_none_or(|s| s.id.is_empty())
@@ -730,13 +801,14 @@ impl AppState {
                 );
             }
         }
-        if !self.is_agent_ws_live(to_agent_id).await {
+        if target.registration.url != SURROGATE_URL && !self.is_agent_ws_live(to_agent_id).await {
             return (
                 false,
                 Some(format!("Original target {to_agent_id} is not connected to this registry.")),
             );
         }
-        (true, None)
+        let reason = self.sleep_error(to_agent_id, msg_ident).await;
+        (reason.is_none(), reason)
     }
 
     pub async fn dispatch_message_to_targets(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<()> {
@@ -749,10 +821,45 @@ impl AppState {
         msg: &ChannelMessage,
         route: Route,
     ) -> anyhow::Result<ChannelDeliveryState> {
+        let result = self.dispatch_checked(msg, route).await?;
+        self.record_routed_activity(msg, &result).await;
+        Ok(result)
+    }
+
+    // Fan-out copies also have an exact recipient. Use the same preflight and
+    // handoff, but never confuse those internal copies with direct activity.
+    async fn dispatch_checked(
+        self: &Arc<Self>,
+        msg: &ChannelMessage,
+        route: Route,
+    ) -> anyhow::Result<ChannelDeliveryState> {
+        if self.reject_sleeping_dispatch(msg).await? {
+            return Ok(ChannelDeliveryState::Failed);
+        }
+        self.dispatch_ready(msg, route).await
+    }
+
+    // A clock boundary can fall between preflight and the persisted write.
+    // Never hand off an already sleeping target or replay on wake.
+    async fn reject_sleeping_dispatch(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+        let Some(to) = msg.to_agent_id.as_deref() else { return Ok(false) };
+        let Some(reason) = self.sleep_error(to, message_identity(msg)).await else { return Ok(false) };
+        self.record_and_broadcast_ack(ChannelAck {
+            conversation_id: msg.conversation_id.clone(), message_id: msg.message_id.clone(),
+            state: ChannelDeliveryState::Failed, actor_id: to.into(), actor_type: "bridge".into(),
+            timestamp: now_ms(), detail: Some(format!("{PRE_NATIVE_FAILURE} {reason}")),
+            attempt_count: msg.attempt_count,
+        })?;
+        Ok(true)
+    }
+
+    async fn dispatch_ready(
+        self: &Arc<Self>, msg: &ChannelMessage, route: Route,
+    ) -> anyhow::Result<ChannelDeliveryState> {
         if let Some(to_id) = msg.to_agent_id.as_deref() {
             let surr = self.surrogates.read().await.get(to_id).cloned();
             if let Some(surr) = surr {
-                if !self.prepare_surrogate_delivery(&surr, msg, to_id)? {
+                if !self.prepare_surrogate_delivery(&surr, msg, to_id).await? {
                     return Ok(ChannelDeliveryState::Failed);
                 }
                 let state = Arc::clone(self);
@@ -767,9 +874,7 @@ impl AppState {
             }
 
             let identity = message_identity(msg);
-            let dsh_ws_id = self.dsh_conns.read().await.iter().find_map(|(id, c)| {
-                (c.identity == identity && c.sessions.contains(to_id)).then_some(*id)
-            });
+            let dsh_ws_id = self.live_dsh_owner(to_id, identity).await;
             if let Some(ws_id) = dsh_ws_id {
                 let tx = self.ws_clients.read().await.get(&ws_id).cloned();
                 let frame = json!({
@@ -806,15 +911,24 @@ impl AppState {
             }
             return self.push_to_agent(msg, to_id, route).await;
         }
-        // An untargeted message goes to every identified agent of its namespace.
-        let identity = msg.identity.as_deref().unwrap_or("global");
-        self.publish(identity, None, "channel.message", json!(msg));
+        // Legacy V1 untargeted events have no per-session target. Exclude
+        // a mixed WS as a whole rather than leak a broadcast into a sleeper.
+        let identity = message_identity(msg);
+        let ws = self.agent_ws.read().await;
+        let agents = self.observed_agents().await;
+        let blocked: HashSet<usize> = ws.iter()
+            .filter(|(id, _)| agents.get(*id).is_some_and(asleep))
+            .map(|(_, conn)| *conn).collect();
+        let audience = (!blocked.is_empty()).then(|| ws.iter()
+            .filter(|(_, conn)| !blocked.contains(conn))
+            .map(|(id, _)| id.clone()).collect());
+        self.publish(identity, audience, "channel.message", json!(msg));
         Ok(ChannelDeliveryState::Queued)
     }
 
-    /// Validate surrogate binding/liveness and persist the pre-native `DeliveredToBridge`
-    /// receipt synchronously so a pre-native DB failure fails `send` with zero native calls (OPUS-14).
-    fn prepare_surrogate_delivery(&self, surr: &SurrogateTarget, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<bool> {
+    /// Recheck the exact mount immediately before its delivery receipt. A
+    /// read-only liveness ping is not a user turn. A failed write sends none.
+    async fn prepare_surrogate_delivery(&self, surr: &SurrogateTarget, msg: &ChannelMessage, to_id: &str) -> anyhow::Result<bool> {
         let target_sid = msg
             .meta
             .as_ref()
@@ -825,7 +939,10 @@ impl AppState {
                 "message targets session {sid}, but the surrogate is mounted on session {}; a different session is never substituted",
                 surr.session_id
             )),
-            _ => self.check_surrogate(surr).err(),
+            _ if surr.identity != message_identity(msg) => Some("different session namespace".into()),
+            _ if self.checked_mount(to_id, surr).await != Presence::Verified =>
+                Some("the exact mounted native session cannot be confirmed open".into()),
+            _ => self.sleep_error(to_id, message_identity(msg)).await,
         };
         if let Some(why) = refusal {
             self.record_and_broadcast_ack(ChannelAck {
@@ -1020,8 +1137,25 @@ impl AppState {
     ) -> anyhow::Result<Vec<DiscoveredSession>> {
         let identity = snap.identity.as_str();
         let mut out = Vec::new();
+        let registered: HashMap<_, _> = snap.live_agents.iter()
+            .map(|e| (e.registration.agent_id.as_str(), e)).collect();
         for mut s in self.connectors.discover_all(snap).await {
-            if s.agent_id.is_some() {
+            if let Some(id) = s.agent_id.as_deref() {
+                if let Some(entry) = registered.get(id) {
+                    if entry.registration.session_status.as_deref() == Some("unbound") {
+                        continue;
+                    }
+                    if entry.healthy && entry.ws_connected == Some(true)
+                        && matches!(s.bridge_state, BridgeState::Online | BridgeState::SurrogateOnline) {
+                        s.lifecycle = entry.lifecycle;
+                        if asleep(entry) && entry.lifecycle.is_some_and(|l| !l.wakeable) {
+                            s.heal_reason = Some("Cannot confirm this exact open session. Reconnect the client; a live process alone is insufficient.".into());
+                        }
+                    } else if matches!(s.bridge_state, BridgeState::Online | BridgeState::SurrogateOnline) {
+                        s.healthy = false;
+                        s.bridge_state = BridgeState::Unbridged;
+                    }
+                }
                 out.push(s);
                 continue;
             }
@@ -1062,6 +1196,11 @@ impl AppState {
         let sessions = self.discover_sessions(identity).await?;
         let mut counts = StatusCounts::default();
         for s in &sessions {
+            match s.lifecycle.map(|l| l.state) {
+                Some(LifecycleState::Sleeping) => { counts.sleeping += 1; continue; }
+                Some(LifecycleState::DeepSleep) => { counts.deep_sleep += 1; continue; }
+                _ => {}
+            }
             match s.bridge_state {
                 BridgeState::Online => counts.online += 1,
                 BridgeState::SurrogateOnline => counts.surrogates += 1,
@@ -1103,31 +1242,17 @@ impl AppState {
         })
     }
 
-    /// Fast O(1) in-memory live session count for `/api/v1/peer/hello` (avoids OS process scans).
+    /// Reuse the bounded registry projection, not a full process discovery.
+    /// Counting a mounted PID here would advertise closed tabs as routable.
     pub async fn online_session_count_fast(&self) -> usize {
-        let now = now_ms();
-        let ws_map = self.agent_ws.read().await;
-        let surr_map = self.surrogates.read().await;
-        let agents = self.agents.read().await;
-        let mut count = agents
-            .iter()
-            .filter(|(aid, entry)| {
-                entry.registration.entry_type.as_deref() == Some("client")
-                    && entry.registration.session_status.as_deref() != Some("unbound")
-                    && entry
-                        .registration
-                        .session
-                        .as_ref()
-                        .is_none_or(|s| !s.id.trim().is_empty())
-                    && (surr_map.contains_key(*aid)
-                        || (entry.healthy
-                            && now - entry.last_heartbeat <= 60_000
-                            && ws_map.contains_key(*aid)))
-            })
-            .count();
-        let dsh = self.dsh_conns.read().await;
-        count += dsh.values().map(|c| c.sessions.len()).sum::<usize>();
-        count
+        self.list_agents_enriched(&AgentQuery {
+            entry_type: Some("client".into()),
+            healthy: Some(true),
+            ..Default::default()
+        }).await.into_iter().filter(|entry| {
+            entry.ws_connected == Some(true)
+                && entry.registration.session.as_ref().is_none_or(|s| !s.id.trim().is_empty())
+        }).count()
     }
 
     pub async fn discover_sessions_federated(
@@ -1191,6 +1316,7 @@ impl AppState {
                             if let Some(aid) = s.agent_id.take() {
                                 s.agent_id = Some(qualify_peer_target(&pid, &aid));
                             }
+                            if let Some(l) = s.lifecycle.as_mut() { l.wakeable = false; }
                             s.peer_id = Some(pid.clone());
                             s.peer_display_name = Some(pdisp.clone());
                             s.healable = false;
@@ -1443,6 +1569,7 @@ impl AppState {
             .filter_map(|item| {
                 let id = item.agent_id.as_deref()?;
                 if id == from_id
+                    || item.lifecycle.is_some_and(|l| l.state != LifecycleState::Active)
                     || !matches!(
                         item.bridge_state,
                         BridgeState::Online | BridgeState::SurrogateOnline
@@ -1520,7 +1647,7 @@ impl AppState {
                 };
                 let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
                 if created
-                    && self.dispatch_with_receipt(&saved, route).await.map_err(internal_error)?
+                    && self.dispatch_checked(&saved, route).await.map_err(internal_error)?
                         == ChannelDeliveryState::Failed
                 {
                     failed += 1;
@@ -1630,8 +1757,7 @@ impl AppState {
         }
 
         let matches: Vec<RegistryEntry> = self
-            .agents
-            .read()
+            .observed_agents()
             .await
             .values()
             .filter(|e| {
@@ -1666,20 +1792,13 @@ impl AppState {
                             .filter(|s| !s.is_empty());
                         return Ok((aid, sid, self.route_for(entry)));
                     }
+                    Some(err) if asleep(entry) || entry.registration.url == SURROGATE_URL => {
+                        return Err((StatusCode::CONFLICT, err));
+                    }
                     Some(err) => err,
                 }
             }
             None => {
-                if !session_only
-                    && self
-                        .dsh_conns
-                        .read()
-                        .await
-                        .values()
-                        .any(|c| c.identity == identity && c.sessions.contains(query))
-                {
-                    return Ok((query.to_string(), None, Route::NativeOnly));
-                }
                 format!(
                     "No live session in identity `{identity}` has agentId or native session id exactly `{query}`; the message was not stored. Prefixes, names, PIDs and projects are not resolved."
                 )
@@ -2098,14 +2217,12 @@ impl AppState {
     /// (its successor registers anew); any other entry is marked unhealthy. A successor that
     /// already holds the id on another connection is left alone (RC-4).
     pub async fn release_agent_connection(&self, agent_id: &str, conn_id: usize) {
-        {
+        let removed_client = {
             let mut map = self.agent_ws.write().await;
             if map.get(agent_id) != Some(&conn_id) {
                 return;
             }
             map.remove(agent_id);
-        }
-        let removed_client = {
             let mut agents = self.agents.write().await;
             if agents
                 .get(agent_id)
@@ -2245,21 +2362,22 @@ impl AppState {
                     endpoint,
                     detail,
                 } => {
-                    let mounted = self
-                        .mount_surrogate(
-                            &agent_id,
-                            SurrogateTarget {
-                                harness: harness.clone(),
-                                endpoint,
-                                pid,
-                                identity: identity.to_string(),
-                                session_id,
-                                sidecar_path: item.sidecar_path.as_ref().map(PathBuf::from),
-                            },
-                            &project_path,
-                            name,
-                        )
-                        .await;
+                    let candidate = SurrogateTarget {
+                        mount_id: Uuid::new_v4(),
+                        harness: harness.clone(), endpoint, pid,
+                        identity: identity.to_string(), session_id,
+                        sidecar_path: item.sidecar_path.as_ref().map(PathBuf::from),
+                    };
+                    // A repair plan is not a receipt. Recheck the original exact
+                    // session before registering it, just as for active send/wake.
+                    let mounted = if item.native_session_id.as_deref()
+                        .is_some_and(|sid| sid != candidate.session_id)
+                        || self.exact_presence(&candidate).await != Presence::Verified
+                    {
+                        Err(anyhow::anyhow!("Cannot confirm the exact open session; reconnect its MCP client"))
+                    } else {
+                        self.mount_surrogate(&agent_id, candidate, &project_path, name).await
+                    };
                     match mounted {
                         Ok(_) => {
                             healed_count += 1;
@@ -2332,25 +2450,38 @@ impl AppState {
             .map(|p| format!("removed stale sidecar {p}"))
             .collect();
 
-        let to_remove_agents: Vec<String> = self
+        let candidates: Vec<_> = self
             .surrogates
             .read()
             .await
             .iter()
-            .filter(|(_, surr)| self.check_surrogate(surr).is_err())
-            .map(|(aid, _)| aid.clone())
+            .filter(|(_, mount)| mount.identity == identity)
+            .map(|(aid, mount)| (aid.clone(), mount.clone()))
             .collect();
-        if !to_remove_agents.is_empty() {
+        let stale: Vec<_> = candidates
+            .into_iter()
+            .filter(|(_, mount)| self.check_surrogate(mount).is_err())
+            .collect();
+        let mut removed = Vec::new();
+        if !stale.is_empty() {
+            // Match lifecycle/native presence: mounts before registrations.
+            let mut mounts = self.surrogates.write().await;
             let mut agents = self.agents.write().await;
-            let mut surr = self.surrogates.write().await;
-            for aid in to_remove_agents {
-                // The surrogate may have been unmounted between the read above and this lock.
-                let Some(gone) = surr.remove(&aid) else { continue };
+            for (aid, mount) in stale {
+                if mounts.get(&aid) != Some(&mount)
+                    || agents.get(&aid).is_none_or(|entry| !mount.matches(&entry.registration))
+                {
+                    continue;
+                }
+                mounts.remove(&aid);
                 agents.remove(&aid);
-                removed_agents += 1;
-                details.push(format!("removed stale surrogate {aid}"));
-                self.publish(&gone.identity, None, "agent.deregistered", json!({ "agentId": aid }));
+                removed.push((aid, mount.identity));
             }
+        }
+        for (aid, caller_identity) in removed {
+            removed_agents += 1;
+            details.push(format!("removed stale surrogate {aid}"));
+            self.publish(&caller_identity, None, "agent.deregistered", json!({ "agentId": aid }));
         }
 
         GcReport {
@@ -2545,6 +2676,7 @@ impl AppState {
                     attempt_count: Some(1),
                 })
                 .map_err(internal_error)?;
+                self.record_routed_activity(&saved, &peer_resp.delivery_state).await;
                 Ok(Submission::direct(&saved, Some(remote_peer_id), peer_resp.delivery_state))
             }
         }
@@ -2666,6 +2798,7 @@ impl AppState {
         })
         .map_err(internal_error)?;
 
+        self.record_routed_activity(&saved, &peer_resp.delivery_state).await;
         Ok(Submission::direct(&saved, Some(remote_peer_id), peer_resp.delivery_state))
     }
 
@@ -2740,7 +2873,9 @@ impl AppState {
                 }
             }
         };
+        let outcome = ack.state.clone();
         self.record_and_broadcast_ack(ack).map_err(internal_error)?;
+        self.record_routed_activity(msg, &outcome).await;
         Ok(())
     }
 
@@ -2816,34 +2951,14 @@ impl AppState {
                     "messageId is already bound to a different conversation or identity.".into(),
                 ));
             }
-            if existing.from_agent_id != qualified_from {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "messageId belongs to a different sender.".into(),
-                ));
-            }
+            check_peer_message_sender(&existing, &qualified_from)?;
             let cur_attempt = existing.attempt_count.unwrap_or(1);
             let latest = self.stored_ack_for_attempt(&existing).map_err(internal_error)?;
             let last_failed_resendable = latest.as_ref().is_some_and(|a| {
                 a.state == ChannelDeliveryState::Failed && is_resendable_failure(a.detail.as_deref())
             });
             if !last_failed_resendable || req.attempt_count <= cur_attempt {
-                let state = latest
-                    .map(|a| a.state)
-                    .unwrap_or(ChannelDeliveryState::DisplayedToClient);
-                let target_sid = existing
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("targetSessionId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                return Ok(PeerDeliverResponse {
-                    accepted: state != ChannelDeliveryState::Failed,
-                    delivery_state: state,
-                    detail: Some("idempotent replay".into()),
-                    resolved_agent_id: existing.to_agent_id,
-                    target_session_id: target_sid,
-                });
+                return Ok(peer_replay_response(existing, latest));
             }
 
             let (live, reason) = self.message_target_liveness(&existing).await;
@@ -2897,7 +3012,7 @@ impl AppState {
                 conversation_id: req.conversation_id,
                 message_id: req.message_id,
                 reply_to: None,
-                from_agent_id: qualified_from,
+                from_agent_id: qualified_from.clone(),
                 from_agent_name: req
                     .from_agent_name
                     .or_else(|| Some(authed.display_name.clone())),
@@ -2913,7 +3028,14 @@ impl AppState {
                 expects_response: Some(req.expects_response),
                 identity: Some(identity.to_string()),
             };
-            let (saved, _) = self.store.create_message(msg).map_err(store_write_error)?;
+            let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
+            // The preflight read can race a duplicate request during target resolution.
+            // Only the insert winner owns the native dispatch for this attempt.
+            if !created {
+                check_peer_message_sender(&saved, &qualified_from)?;
+                let latest = self.stored_ack_for_attempt(&saved).map_err(internal_error)?;
+                return Ok(peer_replay_response(saved, latest));
+            }
             let (st, det) = self
                 .dispatch_peer_inbound_and_await_ack(&saved, route, &mut ev_rx)
                 .await?;
@@ -3074,32 +3196,21 @@ impl AppState {
             return Err((StatusCode::BAD_REQUEST, "Missing local target id".into()));
         };
 
-        // 1. Inline surrogate delivery (deterministic synchronous receipt)
+        // 1. Inline surrogate delivery. A fire-and-forget pipe write stays at the bridge.
         let surr = self.surrogates.read().await.get(to_id).cloned();
         if let Some(surr) = surr {
-            let is_claude_pipe = matches!(surr.endpoint, DeliveryEndpoint::ClaudePipe { .. });
+            if self.reject_sleeping_dispatch(msg).await.map_err(internal_error)? {
+                return Ok(self.latest_ack_for_attempt(msg));
+            }
             if self
                 .prepare_surrogate_delivery(&surr, msg, to_id)
+                .await
                 .map_err(internal_error)?
             {
+                self.record_routed_activity(msg, &ChannelDeliveryState::DeliveredToBridge).await;
                 self.finish_surrogate_delivery(&surr, msg, to_id)
                     .await
                     .map_err(internal_error)?;
-                if is_claude_pipe
-                    && self.latest_ack_for_attempt(msg).0 == ChannelDeliveryState::DeliveredToBridge
-                {
-                    // Confirm bridge pipe write as DisplayedToClient so origin peer doesn't expire due timer
-                    let _ = self.record_and_broadcast_ack(ChannelAck {
-                        conversation_id: msg.conversation_id.clone(),
-                        message_id: msg.message_id.clone(),
-                        state: ChannelDeliveryState::DisplayedToClient,
-                        actor_id: to_id.to_string(),
-                        actor_type: "bridge".into(),
-                        timestamp: now_ms(),
-                        detail: Some("Delivered to Claude inbox pipe".into()),
-                        attempt_count: msg.attempt_count,
-                    });
-                }
             }
             return Ok(self.latest_ack_for_attempt(msg));
         }
@@ -3151,6 +3262,37 @@ impl AppState {
             ChannelDeliveryState::DeliveredToBridge,
             Some("Dispatched to local session WS".into()),
         )
+    }
+}
+
+fn check_peer_message_sender(msg: &ChannelMessage, sender: &str) -> Result<(), (StatusCode, String)> {
+    if msg.from_agent_id != sender {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "messageId belongs to a different sender.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn peer_replay_response(msg: ChannelMessage, latest: Option<ChannelAck>) -> PeerDeliverResponse {
+    let (delivery_state, detail) = match latest {
+        Some(ack) if ack.state == ChannelDeliveryState::Failed => (ack.state, ack.detail),
+        Some(ack) => (ack.state, Some("idempotent replay".into())),
+        None => (ChannelDeliveryState::Queued, Some("idempotent replay".into())),
+    };
+    let target_session_id = msg
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("targetSessionId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    PeerDeliverResponse {
+        accepted: delivery_state != ChannelDeliveryState::Failed,
+        delivery_state,
+        detail,
+        resolved_agent_id: msg.to_agent_id,
+        target_session_id,
     }
 }
 
@@ -3222,6 +3364,123 @@ pub fn sibling_oab_bin() -> anyhow::Result<PathBuf> {
     } else {
         anyhow::bail!("sibling oab CLI executable not found at {}", candidate.display())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_peer_duplicates_dispatch_once() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("hub.sqlite")).unwrap());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, tx, dir.path().to_owned());
+    let registration = serde_json::from_value(json!({
+        "agentId": "native", "name": "native", "entryType": "client",
+        "session": {"id": "sid", "client": "codex"}, "sessionStatus": "bound"
+    }))
+    .unwrap();
+    state.register_agent(registration).await.unwrap();
+    state.agent_ws.write().await.insert("native".into(), 1);
+    let (tx, mut frames) = mpsc::channel(4);
+    state.ws_clients.write().await.insert(1, tx);
+
+    let peer = AuthorizedPeer {
+        peer_id: "fixture-peer".into(),
+        display_name: "Fixture Peer".into(),
+    };
+    let request: PeerDeliverRequest = serde_json::from_value(json!({
+        "conversationId": "thread", "messageId": "sample", "identity": "global",
+        "originPeerId": "fixture-peer", "fromAgentId": "sender", "target": "native",
+        "content": "hello", "expectsResponse": false, "autoHeal": false,
+        "isReply": false, "attemptCount": 1
+    }))
+    .unwrap();
+
+    let first = state.receive_peer_delivery(&peer, request.clone());
+    let second = state.receive_peer_delivery(&peer, request);
+    tokio::pin!(first, second);
+    // Park both requests after their initial missing-row lookup, at exact-target resolution.
+    let registry = state.agents.write().await;
+    poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(state.store.get_message("sample").unwrap().is_none());
+    drop(registry);
+
+    let acknowledge = async {
+        let raw = tokio::time::timeout(Duration::from_secs(3), frames.recv())
+            .await
+            .expect("target received a frame")
+            .unwrap();
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(frame["data"]["messageId"], "sample");
+        state
+            .record_and_broadcast_ack(ChannelAck {
+                conversation_id: "thread".into(),
+                message_id: "sample".into(),
+                state: ChannelDeliveryState::DisplayedToClient,
+                actor_id: "native".into(),
+                actor_type: "client".into(),
+                timestamp: now_ms(),
+                detail: Some("fixture client acknowledged".into()),
+                attempt_count: Some(1),
+            })
+            .unwrap();
+    };
+    let (first, second, ()) = tokio::join!(first, second, acknowledge);
+    let replies = [first.unwrap(), second.unwrap()];
+    assert!(replies.iter().all(|receipt| {
+        receipt.accepted
+            && receipt.resolved_agent_id.as_deref() == Some("native")
+            && receipt.target_session_id.as_deref() == Some("sid")
+    }));
+    assert_eq!(
+        replies.iter()
+            .filter(|receipt| receipt.detail.as_deref() == Some("idempotent replay"))
+            .count(),
+        1
+    );
+    assert!(replies
+        .iter()
+        .any(|receipt| receipt.detail.as_deref() == Some("fixture client acknowledged")));
+    assert!(matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[cfg(test)]
+#[test]
+fn peer_replay_preserves_receipt_evidence() {
+    let msg: ChannelMessage = serde_json::from_value(json!({
+        "conversationId": "thread", "messageId": "sample", "toAgentId": "native",
+        "fromAgentId": "fixture-peer::sender", "createdAt": 1, "content": "hello"
+    }))
+    .unwrap();
+    let pending = peer_replay_response(msg.clone(), None);
+    assert!(pending.accepted);
+    assert_eq!(pending.delivery_state, ChannelDeliveryState::Queued);
+
+    let detail = format!("{DELIVERY_UNKNOWN} response unavailable");
+    let failure = peer_replay_response(
+        msg,
+        Some(ChannelAck {
+            conversation_id: "thread".into(),
+            message_id: "sample".into(),
+            state: ChannelDeliveryState::Failed,
+            actor_id: "native".into(),
+            actor_type: "client".into(),
+            timestamp: 2,
+            detail: Some(detail.clone()),
+            attempt_count: Some(1),
+        }),
+    );
+    assert!(!failure.accepted);
+    assert_eq!(failure.delivery_state, ChannelDeliveryState::Failed);
+    assert_eq!(failure.detail.as_deref(), Some(detail.as_str()));
 }
 
 #[cfg(test)]

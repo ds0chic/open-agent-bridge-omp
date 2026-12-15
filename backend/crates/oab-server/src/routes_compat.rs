@@ -153,9 +153,18 @@ async fn handle_heartbeat(
 ) -> Response {
     let mut guard = state.agents.write().await;
     if let Some(entry) = guard.get_mut(&id) {
-        entry.last_heartbeat = now_ms();
+        let now = now_ms();
+        let revived = !entry.healthy || now.saturating_sub(entry.last_heartbeat) > 60_000;
+        entry.last_heartbeat = now;
         entry.healthy = true;
-        return Json(entry.clone()).into_response();
+        if revived {
+            let identity = entry.registration.identity.as_deref().unwrap_or("global");
+            state.publish(identity, Some(vec![]), "session.lifecycle", serde_json::Value::Null);
+        }
+        // A heartbeat is not a routing check. Consult discovery for availability.
+        let mut response = entry.clone();
+        response.lifecycle = None;
+        return Json(response).into_response();
     }
     (
         StatusCode::NOT_FOUND,

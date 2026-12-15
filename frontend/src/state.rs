@@ -2,7 +2,7 @@ use crate::timeline::Timeline;
 use std::rc::Rc;
 use oab_protocol::api::{
     BridgeState, ConnectorSetupRequest, DiscoveredSession, HarnessDescriptor, HealReport,
-    MetadataUpdateRequest, PeerBridgeState, ReplyRequest, SendRequest, ServerStatusResponse,
+    LifecycleState, MetadataUpdateRequest, PeerBridgeState, ReplyRequest, SendRequest, ServerStatusResponse,
     TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
@@ -24,8 +24,23 @@ pub enum PrimaryView {
 pub enum SessionQuickFilter {
     All,
     LiveOnly,
+    Sleeping,
+    DeepSleep,
     PendingReply,
     Recoverable,
+}
+
+impl SessionQuickFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::LiveOnly => "在线",
+            Self::Sleeping => "休眠",
+            Self::DeepSleep => "深睡",
+            Self::PendingReply => "待回",
+            Self::Recoverable => "可恢复",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +171,11 @@ pub enum UiAction {
     RunGc {
         identity: String,
     },
+    WakeSession {
+        target: String,
+        identity: String,
+        backend: String,
+    },
     UpdateMetadata(MetadataUpdateRequest),
     RemoveSession {
         target: String,
@@ -202,6 +222,11 @@ pub enum UiUpdate {
         conversations: Vec<ChannelConversationListEntry>,
         agent_conversations: Option<Result<Vec<ChannelConversationListEntry>, String>>,
         detail: Option<ChannelConversationSnapshot>,
+    },
+    WakeResult {
+        backend: String,
+        target: String,
+        outcome: Result<bool, String>,
     },
     ConversationArchiveChanged {
         backend: String,
@@ -282,6 +307,7 @@ pub struct PanelState {
 
     pub drafts: HashMap<String, String>,
     pub sending_in_flight: bool,
+    waking_sessions: HashSet<String>,
     pub inspector_open: bool,
     pub dark_mode: bool,
     pub auto_heal_on_send: bool,
@@ -356,6 +382,7 @@ impl PanelState {
             inspected_msg_status: None,
             drafts: HashMap::new(),
             sending_in_flight: false,
+            waking_sessions: HashSet::new(),
             inspector_open: false,
             dark_mode: true,
             auto_heal_on_send: false,
@@ -380,6 +407,10 @@ impl PanelState {
             connection_error: None,
             local_hostname: detect_local_hostname(),
         }
+    }
+
+    pub fn composer_id(draft_key: &str) -> egui::Id {
+        egui::Id::unique(("workspace_composer", draft_key))
     }
 
     pub fn draft_key(&self, target: &WorkspaceTarget) -> String {
@@ -431,6 +462,7 @@ impl PanelState {
         self.selected_reply_to = None;
         self.inspected_msg_status = None;
         self.sending_in_flight = false;
+        self.waking_sessions.clear();
         self.active_modal = ActiveModal::None;
         self.broadcast_history.clear();
         self.pending_actions.clear();
@@ -523,9 +555,11 @@ impl PanelState {
             }) {
                 return Some(found.clone());
             }
+            // An exact target disappeared. Never substitute a row sharing a display id.
+            return None;
         }
         pool.iter()
-            .find(|s| s.peer_id == *peer_id && s.short_id == *short_id)
+            .find(|s| s.peer_id == *peer_id && s.short_id == *short_id && session_exact_id(s).is_none())
             .cloned()
     }
 
@@ -881,11 +915,11 @@ impl PanelState {
                     if let Some(first_live) = self
                         .sessions
                         .iter()
-                        .find(|s| is_live_bridge_state(&s.bridge_state))
+                        .find(|s| session_is_sendable(s))
                         .or_else(|| {
                             self.remote_sessions
                                 .iter()
-                                .find(|s| is_live_bridge_state(&s.bridge_state))
+                                .find(|s| session_is_sendable(s))
                         })
                         .or_else(|| self.sessions.first())
                         .cloned()
@@ -973,7 +1007,7 @@ impl PanelState {
                     if let Some(first_remote) = self
                         .remote_sessions
                         .iter()
-                        .find(|s| is_live_bridge_state(&s.bridge_state))
+                        .find(|s| session_is_sendable(s))
                         .cloned()
                     {
                         let prev_view = self.primary_view;
@@ -1139,6 +1173,19 @@ impl PanelState {
                 }
                 true
             }
+            UiUpdate::WakeResult { backend, target, outcome } => {
+                if backend != self.backend_url {
+                    return false;
+                }
+                self.waking_sessions.remove(&target);
+                match outcome {
+                    Ok(true) => self.push_toast(false, "会话已唤醒，可以派发消息。"),
+                    Ok(false) => self.push_toast(false, "会话已经在线。"),
+                    Err(err) => self.push_toast(true, format!("唤醒未获确认：{err}")),
+                }
+                // The operation or a concurrent routing change may have completed.
+                true
+            }
             UiUpdate::Info {
                 message,
                 trigger_refresh,
@@ -1158,6 +1205,32 @@ impl PanelState {
                 false
             }
         }
+    }
+
+    pub fn is_waking(&self, target: &str) -> bool {
+        self.waking_sessions.contains(target)
+    }
+
+    pub fn begin_wake(&mut self, target: &str) -> Option<UiAction> {
+        let eligible = self.sessions.iter().any(|s| {
+            session_wake_target(s, &self.backend_url) == Some(target)
+        });
+        if !eligible || !self.waking_sessions.insert(target.to_owned()) {
+            return None;
+        }
+        Some(UiAction::WakeSession {
+            target: target.to_owned(),
+            identity: self.identity.clone(),
+            backend: self.backend_url.clone(),
+        })
+    }
+
+    pub fn target_is_dormant(&self, id: &str) -> bool {
+        self.sessions.iter().chain(&self.remote_sessions).any(|s| {
+            dormant_state(s).is_some()
+                && (session_exact_id(s).as_deref() == Some(id)
+                    || (s.peer_id.is_none() && s.native_session_id.as_deref() == Some(id)))
+        })
     }
 
     pub fn pending_agent_ids(&self) -> HashSet<String> {
@@ -1204,6 +1277,39 @@ pub fn session_friendly_title(s: &DiscoveredSession) -> String {
 
 pub fn is_live_bridge_state(st: &BridgeState) -> bool {
     matches!(st, BridgeState::Online | BridgeState::SurrogateOnline)
+}
+
+pub fn dormant_state(s: &DiscoveredSession) -> Option<LifecycleState> {
+    // If a route no longer exists, presence takes priority over the idle annotation.
+    if !is_live_bridge_state(&s.bridge_state) {
+        return None;
+    }
+    s.lifecycle.as_ref().map(|l| l.state).filter(|state| {
+        matches!(state, LifecycleState::Sleeping | LifecycleState::DeepSleep)
+    })
+}
+
+pub fn session_is_sendable(s: &DiscoveredSession) -> bool {
+    is_live_bridge_state(&s.bridge_state) && dormant_state(s).is_none()
+}
+
+pub fn session_wake_target<'a>(s: &'a DiscoveredSession, backend: &str) -> Option<&'a str> {
+    if s.peer_id.is_some()
+        || !crate::api_client::is_loopback_backend(backend)
+        || dormant_state(s).is_none()
+        || !s.lifecycle.as_ref().is_some_and(|l| l.wakeable)
+    {
+        return None;
+    }
+    s.agent_id.as_deref().filter(|id| !id.trim().is_empty() && !id.contains("::"))
+}
+
+pub fn session_status_rank(s: &DiscoveredSession) -> u8 {
+    match dormant_state(s) {
+        Some(LifecycleState::Sleeping) => 5,
+        Some(LifecycleState::DeepSleep) => 6,
+        _ => bridge_state_rank(&s.bridge_state),
+    }
 }
 
 pub fn is_panel_1to1_entry(entry: &ChannelConversationListEntry, exact_id: &str) -> bool {
@@ -1273,8 +1379,8 @@ pub fn group_sessions_by_device<'a>(
             .into_iter()
             .map(|(project_name, mut list)| {
                 list.sort_by(|a, b| {
-                    bridge_state_rank(&a.bridge_state)
-                        .cmp(&bridge_state_rank(&b.bridge_state))
+                    session_status_rank(a)
+                        .cmp(&session_status_rank(b))
                         .then_with(|| session_friendly_title(a).cmp(&session_friendly_title(b)))
                 });
                 ProjectGroup {
@@ -1285,7 +1391,7 @@ pub fn group_sessions_by_device<'a>(
             .collect();
         projs.sort_by(|a, b| {
             let tier = |p: &ProjectGroup<'_>| -> u8 {
-                if p.sessions.iter().any(|s| is_live_bridge_state(&s.bridge_state)) {
+                if p.sessions.iter().any(|s| session_is_sendable(s)) {
                     0
                 } else if p.sessions.iter().any(|s| {
                     matches!(
@@ -1348,6 +1454,8 @@ pub fn filter_sessions<'a>(
                 return true;
             }
             s.short_id.to_lowercase().contains(&q_low)
+                || s.agent_id.as_deref().is_some_and(|id| id.to_lowercase().contains(&q_low))
+                || s.native_session_id.as_deref().is_some_and(|id| id.to_lowercase().contains(&q_low))
                 || s.harness.to_lowercase().contains(&q_low)
                 || s.harness_display.to_lowercase().contains(&q_low)
                 || s.project_name.to_lowercase().contains(&q_low)
@@ -1377,21 +1485,32 @@ pub fn filter_workspace_tree_sessions<'a>(
 ) -> Vec<&'a DiscoveredSession> {
     filter_sessions(sessions, query, "all", true)
         .into_iter()
-        .filter(|s| match chip {
-            SessionQuickFilter::All => true,
-            SessionQuickFilter::LiveOnly => is_live_bridge_state(&s.bridge_state),
-            SessionQuickFilter::PendingReply => session_exact_id(s)
-                .is_some_and(|eid| pending_agents.contains(&eid)),
-            SessionQuickFilter::Recoverable => {
-                s.peer_id.is_none()
-                    && (s.healable
-                        || matches!(
-                            s.bridge_state,
-                            BridgeState::DroppedRecoverable | BridgeState::NeedsAttach
-                        ))
-            }
-        })
+        .filter(|s| matches_session_filter(s, chip, pending_agents))
         .collect()
+}
+
+pub fn matches_session_filter(
+    s: &DiscoveredSession,
+    chip: SessionQuickFilter,
+    pending_agents: &HashSet<String>,
+) -> bool {
+    match chip {
+        SessionQuickFilter::All => true,
+        SessionQuickFilter::LiveOnly => session_is_sendable(s),
+        SessionQuickFilter::Sleeping => dormant_state(s) == Some(LifecycleState::Sleeping),
+        SessionQuickFilter::DeepSleep => dormant_state(s) == Some(LifecycleState::DeepSleep),
+        SessionQuickFilter::PendingReply => session_exact_id(s)
+            .is_some_and(|eid| pending_agents.contains(&eid)),
+        SessionQuickFilter::Recoverable => {
+            s.peer_id.is_none()
+                && dormant_state(s).is_none()
+                && (s.healable
+                    || matches!(
+                        s.bridge_state,
+                        BridgeState::DroppedRecoverable | BridgeState::NeedsAttach
+                    ))
+        }
+    }
 }
 
 pub fn parity_tooltip(rest_endpoint: &str, mcp_tool: &str) -> String {
@@ -1424,6 +1543,7 @@ mod tests {
             host_pid: Some(pid),
             process_chain: vec![],
             bridge_state: state,
+            lifecycle: None,
             healable: false,
             heal_reason: None,
             endpoint_hint: None,
@@ -1433,6 +1553,87 @@ mod tests {
             peer_id: None,
             peer_display_name: None,
         }
+    }
+
+    #[test]
+    fn lifecycle_filters_distinguish_active_dormant_offline_and_legacy_routes() {
+        use oab_protocol::api::SessionLifecycle;
+        let legacy = sample_session("legacy", "omp", BridgeState::Online, 1);
+        let mut active = sample_session("active", "omp", BridgeState::Online, 1);
+        active.lifecycle = Some(SessionLifecycle { state: LifecycleState::Active, last_activity_at: 10, wakeable: false });
+        let mut sleeping = sample_session("sleeping", "codex", BridgeState::Online, 2);
+        sleeping.lifecycle = Some(SessionLifecycle { state: LifecycleState::Sleeping, last_activity_at: 10, wakeable: true });
+        let mut deep = sample_session("deep", "antigravity", BridgeState::SurrogateOnline, 3);
+        deep.lifecycle = Some(SessionLifecycle { state: LifecycleState::DeepSleep, last_activity_at: 10, wakeable: true });
+        let mut offline = sleeping.clone();
+        offline.short_id = "offline".into();
+        offline.bridge_state = BridgeState::DroppedRecoverable;
+        let sessions = [legacy, active, sleeping, deep, offline];
+        let pending = HashSet::new();
+        let only = |chip| filter_workspace_tree_sessions(&sessions, "", chip, &pending)
+            .iter().map(|s| s.short_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(only(SessionQuickFilter::LiveOnly), ["legacy", "active"]);
+        assert_eq!(only(SessionQuickFilter::Sleeping), ["sleeping"]);
+        assert_eq!(only(SessionQuickFilter::DeepSleep), ["deep"]);
+        assert_eq!(only(SessionQuickFilter::Recoverable), ["offline"]);
+        assert_eq!(filter_workspace_tree_sessions(&sessions, "SID-DEEP", SessionQuickFilter::DeepSleep, &pending).len(), 1);
+    }
+
+    #[test]
+    fn waking_needs_a_connected_dormant_exact_local_agent() {
+        use oab_protocol::api::SessionLifecycle;
+        let local = "http://127.0.0.1:4999";
+        let mut s = sample_session("exact", "opencode", BridgeState::Online, 1);
+        assert_eq!(session_wake_target(&s, local), None);
+        s.lifecycle = Some(SessionLifecycle { state: LifecycleState::Sleeping, last_activity_at: 10, wakeable: true });
+        assert_eq!(session_wake_target(&s, local), Some("client-opencode-exact"));
+        assert_eq!(session_wake_target(&s, "http://100.64.0.2:4999"), None);
+        s.peer_id = Some("office".into());
+        assert_eq!(session_wake_target(&s, local), None);
+        s.peer_id = None;
+        s.lifecycle.as_mut().unwrap().wakeable = false;
+        assert_eq!(session_wake_target(&s, local), None);
+        s.lifecycle.as_mut().unwrap().wakeable = true;
+        s.agent_id = None;
+        assert_eq!(session_wake_target(&s, local), None);
+    }
+
+    #[test]
+    fn wake_click_is_deduplicated_and_scoped_to_the_current_hub() {
+        use oab_protocol::api::SessionLifecycle;
+        let backend = "http://127.0.0.1:4999".to_owned();
+        let mut panel = PanelState::new(backend.clone());
+        let mut s = sample_session("exact", "dsh", BridgeState::Online, 1);
+        s.lifecycle = Some(SessionLifecycle {
+            state: LifecycleState::DeepSleep, last_activity_at: 0, wakeable: true,
+        });
+        panel.sessions = vec![s];
+        assert!(panel.begin_wake("exact").is_none());
+        let target = "client-dsh-exact".to_owned();
+        assert!(matches!(panel.begin_wake(&target), Some(UiAction::WakeSession { .. })));
+        assert!(panel.begin_wake(&target).is_none());
+        assert!(!panel.apply_update(UiUpdate::WakeResult {
+            backend: "http://127.0.0.1:5000".into(),
+            target: target.clone(),
+            outcome: Ok(true),
+        }));
+        assert!(panel.is_waking(&target));
+        assert!(panel.apply_update(UiUpdate::WakeResult {
+            backend,
+            target: target.clone(),
+            outcome: Err("route lost".into()),
+        }));
+        assert!(!panel.is_waking(&target));
+    }
+
+    #[test]
+    fn selected_exact_id_cannot_fall_back_to_a_different_row_with_the_same_short_id() {
+        let mut panel = PanelState::new("http://127.0.0.1:4999".into());
+        let mut other = sample_session("same", "omp", BridgeState::Online, 1);
+        other.agent_id = Some("not-selected".into());
+        panel.sessions = vec![other];
+        panel.select_session_node(Some("missing".into()), "same".into(), None);
+        assert!(panel.resolve_selected_session().is_none());
     }
 
     fn make_conv_entry(

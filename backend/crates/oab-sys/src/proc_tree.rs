@@ -177,6 +177,10 @@ impl ProcessSnapshot {
         Self { by_pid }
     }
 
+    pub fn parent_of(&self, pid: u32) -> u32 {
+        self.by_pid.get(&pid).map(|node| node.ppid).unwrap_or(0)
+    }
+
     pub fn is_alive(&self, pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -233,45 +237,75 @@ impl ProcessSnapshot {
 }
 
 #[cfg(windows)]
-fn capture_platform_snapshot() -> ProcessSnapshot {
+fn find_windows_process_entry<T>(
+    mut visit: impl FnMut(&windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W) -> Option<T>,
+) -> Option<T> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
 
-    let mut by_pid = HashMap::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return ProcessSnapshot { by_pid };
+            return None;
         }
+        let mut found = None;
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                by_pid.insert(
-                    entry.th32ProcessID,
-                    ProcessNode {
-                        pid: entry.th32ProcessID,
-                        ppid: entry.th32ParentProcessID,
-                        exe_name,
-                    },
-                );
-                if Process32NextW(snap, &mut entry) == 0 {
+                found = visit(&entry);
+                if found.is_some() || Process32NextW(snap, &mut entry) == 0 {
                     break;
                 }
             }
         }
         CloseHandle(snap);
+        found
     }
+}
+
+#[cfg(windows)]
+fn capture_platform_snapshot() -> ProcessSnapshot {
+    let mut by_pid = HashMap::new();
+    let _: Option<()> = find_windows_process_entry(|entry| {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        by_pid.insert(
+            entry.th32ProcessID,
+            ProcessNode {
+                pid: entry.th32ProcessID,
+                ppid: entry.th32ParentProcessID,
+                exe_name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+            },
+        );
+        None
+    });
     ProcessSnapshot { by_pid }
+}
+
+/// The OMP bootstrap only resolves its own direct parent, without building an
+/// executable-name map or accepting a PID supplied by the caller.
+#[cfg(windows)]
+pub fn direct_parent_owner() -> Option<ProcessOwner> {
+    let me = std::process::id();
+    let pid = find_windows_process_entry(|entry| {
+        (entry.th32ProcessID == me).then_some(entry.th32ParentProcessID)
+    })?;
+    if pid == 0 || pid == me {
+        return None;
+    }
+    let parent = ProcessOwner::capture(pid)?;
+    let parent_started = parent.proc_start.parse::<u64>().ok()?;
+    let self_started = process_creation_token(me)?.parse::<u64>().ok()?;
+    // A recycled PID created after this child is not its original parent.
+    (parent_started != 0 && parent_started <= self_started && parent.is_current(pid))
+        .then_some(parent)
 }
 
 #[cfg(not(windows))]
@@ -395,9 +429,7 @@ pub fn list_named_pipes() -> Vec<String> {
 }
 
 pub fn parent_pid() -> u32 {
-    let me = std::process::id();
-    let snap = ProcessSnapshot::capture();
-    snap.by_pid.get(&me).map(|n| n.ppid).unwrap_or(0)
+    ProcessSnapshot::capture().parent_of(std::process::id())
 }
 
 #[cfg(test)]
