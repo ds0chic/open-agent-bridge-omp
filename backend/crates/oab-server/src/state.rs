@@ -144,6 +144,13 @@ impl Submission {
     }
 }
 
+/// An exact native registration proven on a particular WebSocket.
+pub(crate) struct ManagedWsBinding {
+    pub connection: usize,
+    pub identity: String,
+    pub session: String,
+}
+
 pub struct AppState {
     pub(crate) drain: std::sync::OnceLock<Arc<crate::drain::Drain>>,
     pub(crate) managed_instance: std::sync::OnceLock<Uuid>,
@@ -154,6 +161,7 @@ pub struct AppState {
     pub agents: RwLock<HashMap<String, RegistryEntry>>,
     pub ws_clients: RwLock<HashMap<usize, mpsc::Sender<String>>>,
     pub agent_ws: RwLock<HashMap<String, usize>>,
+    pub(crate) managed_ws_bindings: RwLock<HashMap<String, ManagedWsBinding>>,
     pub dsh_conns: RwLock<HashMap<usize, DshConnState>>,
     pub dsh_session_ws: RwLock<HashMap<String, usize>>,
     pub surrogates: RwLock<HashMap<String, SurrogateTarget>>,
@@ -232,6 +240,7 @@ impl AppState {
             agents: RwLock::new(HashMap::new()),
             ws_clients: RwLock::new(HashMap::new()),
             agent_ws: RwLock::new(HashMap::new()),
+            managed_ws_bindings: RwLock::new(HashMap::new()),
             dsh_conns: RwLock::new(HashMap::new()),
             dsh_session_ws: RwLock::new(HashMap::new()),
             surrogates: RwLock::new(HashMap::new()),
@@ -675,6 +684,19 @@ impl AppState {
     }
 
     async fn transport_error(&self, target_id: &str, identity: &str) -> anyhow::Result<Option<String>> {
+        if self.drain.get().is_some() {
+            let entry = self.agents.read().await.get(target_id).cloned();
+            if self.store.known_dsh_session(target_id)?
+                || entry.as_ref().is_some_and(|entry| {
+                    let reg = &entry.registration;
+                    reg.url == SURROGATE_URL || reg.url == "dsh://ws"
+                        || (reg.entry_type.as_deref() == Some("client")
+                            && !reg.session.as_ref().is_some_and(|s| s.client == "omp"))
+                })
+            {
+                return Ok(Some("Managed preview delivers natively only to an OMP adapter with an exact terminal ACK; the message was not stored.".into()));
+            }
+        }
         if self.store.known_dsh_session(target_id)? {
             if self.live_dsh_owner(target_id, identity).await.is_some() {
                 return Ok(None);
@@ -1096,32 +1118,55 @@ impl AppState {
         let identity = msg.identity.as_deref().unwrap_or("global");
         // Anonymous watchers of the namespace learn that something changed, not what.
         self.publish(identity, Some(Vec::new()), "channel.message", Value::Null);
-        let conn = self.agent_ws.read().await.get(to_id).copied();
-        let tx = match conn {
-            Some(id) => self.ws_clients.read().await.get(&id).cloned(),
-            None => None,
-        };
-        let frame = json!(RegistryEvent {
+        let mut frame = json!(RegistryEvent {
             event_type: "channel.message".into(),
             timestamp: chrono::Utc::now().to_rfc3339(),
             data: json!(msg),
-        })
-        .to_string();
-        if let Some(tx) = tx {
-            if let Some(drain) = self.drain.get() {
-                if route != Route::NativeOnly {
-                    return self.reject_managed_route(msg, to_id, "unverified live delivery is not supported by the managed Hub preview");
+        });
+        if let Some(drain) = self.drain.get() {
+            if route == Route::NativeOnly {
+                // Lock order matches WS confirmation and cleanup. The exact
+                // registry and socket cannot change before try_send commits.
+                let routes = self.agent_ws.read().await;
+                let bindings = self.managed_ws_bindings.read().await;
+                let agents = self.agents.read().await;
+                let clients = self.ws_clients.read().await;
+                if let Some(binding) = bindings.get(to_id).filter(|b| {
+                    routes.get(to_id) == Some(&b.connection) && b.identity == identity
+                        && agents.get(to_id).is_some_and(|e| e.healthy
+                            && now_ms().saturating_sub(e.last_heartbeat) <= 60_000
+                            && e.registration.url.is_empty()
+                            && e.registration.identity.as_deref().unwrap_or("global") == identity
+                            && e.registration.session_status.as_deref() == Some("bound")
+                            && e.registration.session.as_ref().is_some_and(|s| s.client == "omp" && s.id == b.session))
+                        && msg.meta.as_ref().and_then(|m| m.get("targetSessionId")).and_then(Value::as_str)
+                            .is_none_or(|sid| sid == b.session)
+                }) {
+                    if let Some(tx) = clients.get(&binding.connection) {
+                        let key = crate::drain::NativeReceipt::for_message(msg)
+                            .ok_or_else(|| anyhow::anyhow!("managed live delivery requires an explicit attempt"))?;
+                        let proof = drain.reserve_native(&key).ok_or_else(|| anyhow::anyhow!(
+                            "managed Hub native handoff limit reached or attempt already active; no new handoff"))?;
+                        frame["managedReceipt"] = json!({
+                            "proof":proof.to_string(), "nativeSessionId":binding.session,
+                            "instanceId":self.managed_instance.get().map(Uuid::to_string),
+                        });
+                        if tx.try_send(frame.to_string()).is_ok() {
+                            return Ok(ChannelDeliveryState::Queued);
+                        }
+                        drain.reject_native(&key);
+                    }
                 }
-                let key = crate::drain::NativeReceipt::for_message(msg)
-                    .ok_or_else(|| anyhow::anyhow!("managed live delivery requires an explicit attempt"))?;
-                // Register before queue insertion: a fast client can ACK immediately.
-                anyhow::ensure!(drain.reserve_native(&key),
-                    "managed Hub native handoff limit reached or attempt already active; no new handoff");
-                if tx.try_send(frame).is_ok() {
-                    return Ok(ChannelDeliveryState::Queued);
-                }
-                drain.reject_native(&key);
-            } else if tx.try_send(frame).is_ok() {
+            }
+            // No managed live route falls back to an unrelated WS. Stored
+            // non-session inboxes retain their independent V1 semantics.
+        } else {
+            let conn = self.agent_ws.read().await.get(to_id).copied();
+            let tx = match conn {
+                Some(id) => self.ws_clients.read().await.get(&id).cloned(),
+                None => None,
+            };
+            if tx.is_some_and(|tx| tx.try_send(frame.to_string()).is_ok()) {
                 return Ok(ChannelDeliveryState::Queued);
             }
         }
@@ -2277,6 +2322,7 @@ impl AppState {
             }
             map.remove(agent_id);
             if self.drain.get().is_some() {
+                self.managed_ws_bindings.write().await.remove(agent_id);
                 // A fresh HTTP registration can arrive before the prior
                 // connection's cleanup. Route loss is already offline; never
                 // delete a managed registration here on an old socket's behalf.

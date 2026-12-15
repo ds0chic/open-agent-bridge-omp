@@ -62,7 +62,8 @@ fn frame_for(scope: &ConnScope, ev: &HubEvent) -> Option<String> {
 
 fn native_binding(registration: &AgentRegistration) -> Option<(&str, &str, &str)> {
     let session = registration.session.as_ref()?;
-    if registration.entry_type.as_deref() != Some("client")
+    if session.client != "omp"
+        || registration.entry_type.as_deref() != Some("client")
         || registration.session_status.as_deref() != Some("bound")
         || !registration.url.is_empty() || registration.client_info.is_none()
         || session.id.trim().is_empty() || session.client.trim().is_empty()
@@ -197,6 +198,7 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 }
                 let mut requested = HashSet::new();
                 let mut map = state.agent_ws.write().await;
+                let mut bindings = state.managed_ws_bindings.write().await;
                 let registry = state.agents.read().await;
                 let live_clients = state.ws_clients.read().await;
                 let exact = raw.iter().all(|claim| {
@@ -223,10 +225,16 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 for retired in identified_agent_ids.difference(&requested) {
                     if map.get(retired) == Some(&conn_id) {
                         map.remove(retired);
+                        bindings.remove(retired);
                     }
                 }
-                for aid in &requested {
-                    map.insert(aid.clone(), conn_id);
+                for claim in raw {
+                    let aid = claim["agentId"].as_str().expect("validated agent id");
+                    let session = claim["nativeSessionId"].as_str().expect("validated native session");
+                    map.insert(aid.to_owned(), conn_id);
+                    bindings.insert(aid.to_owned(), crate::state::ManagedWsBinding {
+                        connection: conn_id, identity: identity.to_owned(), session: session.to_owned(),
+                    });
                 }
                 scope_tx.send_modify(|scope| {
                     scope.identity = identity.to_owned();
@@ -236,6 +244,7 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 identified_agent_ids = requested;
                 drop(live_clients);
                 drop(registry);
+                drop(bindings);
                 drop(map);
                 if changed { state.publish(identity, Some(vec![]), "session.lifecycle", Value::Null); }
             }

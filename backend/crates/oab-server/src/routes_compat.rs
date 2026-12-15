@@ -98,6 +98,7 @@ struct AckReq {
     timestamp: Option<i64>,
     detail: Option<String>,
     attempt_count: Option<u32>,
+    managed_receipt_proof: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -345,12 +346,20 @@ async fn handle_ack_message(
         )
             .into_response();
     }
+    let actor_type = req.actor_type.unwrap_or_else(|| "client".into());
+    let managed_proof = if let Some(drain) = state.drain.get().filter(|_| actor_type == "client") {
+        let proof = req.managed_receipt_proof.as_deref().and_then(|v| Uuid::parse_str(v).ok());
+        if req.attempt_count != msg.attempt_count || !proof.is_some_and(|p| drain.owns_native(&msg, p)) {
+            return (StatusCode::CONFLICT, Json(json!({"error":"Managed native receipt is absent, expired, or does not match this handoff"}))).into_response();
+        }
+        proof
+    } else { None };
     let ack = ChannelAck {
         conversation_id: msg.conversation_id.clone(),
         message_id: req.message_id,
         state: req.state,
         actor_id,
-        actor_type: req.actor_type.unwrap_or_else(|| "client".into()),
+        actor_type,
         timestamp: req.timestamp.unwrap_or_else(now_ms),
         detail: req.detail,
         attempt_count: req.attempt_count,
@@ -359,10 +368,8 @@ async fn handle_ack_message(
         Ok(r) => r,
         Err(e) => return internal(e),
     };
-    if created && saved.actor_type == "client" {
-        if let Some(drain) = state.drain.get() {
-            drain.persisted_native(&msg, &saved);
-        }
+    if let (Some(drain), Some(proof)) = (state.drain.get(), managed_proof) {
+        drain.persisted_native(&msg, &saved, proof);
     }
     if created {
         if let Err(e) = state.publish_ack(&saved) {
