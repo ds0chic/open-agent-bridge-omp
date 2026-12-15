@@ -65,7 +65,7 @@ pub fn normalize_pipe_path(raw: &str) -> String {
 }
 
 #[cfg(windows)]
-async fn open_pipe_with_retry(
+pub(crate) async fn open_pipe_with_retry(
     path: &str,
     owner: &ProcessOwner,
     timeout: Duration,
