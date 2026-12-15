@@ -95,7 +95,7 @@ function requestPipe(path, frame) {
   });
 }
 
-async function withStartupFixture(stall, run) {
+async function withStartupFixture(stall, run, onMessage = () => {}) {
   const root = await mkdtemp(join(tmpdir(), 'oab-omp-start-'));
   const keys = ['XDG_RUNTIME_DIR', 'HOME', 'USERPROFILE'];
   const previous = keys.map(key => process.env[key]);
@@ -137,7 +137,7 @@ async function withStartupFixture(stall, run) {
     const mod = await import(pathToFileURL(ext).href);
     mod.default({
       on: (event, handler) => handlers.set(event, handler),
-      sendMessage: msg => { accepted.push(msg.content); },
+      sendMessage: msg => { accepted.push(msg.content); return onMessage(msg.content); },
       registerTool: tool => { tools.set(tool.name, tool); },
       getAllTools: () => Array.from(tools.values()),
       typebox: { Type: { Unsafe: schema => schema } },
@@ -199,6 +199,36 @@ test('OMP cold startup initializes only after the exact latest sidecar and inbox
     await assert.rejects(access(binding), { code: 'ENOENT' });
     assert.ok(!(await readdir(join(root, 'open-agent-bridge'))).some(name => name.endsWith('.tmp')));
   });
+});
+
+test('OMP session switch preserves receipt attribution and scopes duplicate IDs by session', { timeout: 15_000 }, async () => {
+  let release, entered;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const enteredOldCallback = new Promise(resolve => { entered = resolve; });
+  try {
+    await withStartupFixture(false, async ({ pipe, emit, accepted }) => {
+      const frame = (sessionId, id, content) => ({ type: 'user', sessionId, id, message: { content } });
+      await emit('session_start', 'native-a');
+      const before = await requestPipe(pipe, frame('native-a', 'dedupe', 'completed in a'));
+      assert.deepEqual(before, { type: 'ack', id: 'dedupe', ok: true, sessionId: 'native-a' });
+
+      const pending = requestPipe(pipe, frame('native-a', 'crossing', 'slow in a'));
+      await enteredOldCallback;
+      await emit('session_switch', 'native-b');
+      assert.deepEqual(await requestPipe(pipe, frame('native-b', 'dedupe', 'completed in b')),
+        { type: 'ack', id: 'dedupe', ok: true, sessionId: 'native-b' });
+      release();
+      assert.deepEqual(await pending, { type: 'rejected', id: 'crossing', sessionId: 'native-a',
+        reason: 'delivery unknown: OMP session binding changed during handoff' });
+
+      await emit('session_switch', 'native-a');
+      assert.deepEqual(await requestPipe(pipe, frame('native-a', 'dedupe', 'no duplicate callback')), before);
+      assert.equal((await requestPipe(pipe, frame('native-a', 'crossing', 'no ambiguous replay'))).type, 'rejected');
+      assert.deepEqual(accepted, ['completed in a', 'slow in a', 'completed in b']);
+    }, content => { if (content === 'slow in a') { entered(); return delayed; } });
+  } finally {
+    release();
+  }
 });
 
 test('OMP shutdown cancels an in-progress handshake without tools, stale sidecar or a second child', async () => {

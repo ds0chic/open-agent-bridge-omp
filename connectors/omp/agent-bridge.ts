@@ -392,7 +392,7 @@ type CurrentBinding = { sessionId: string; name?: string; projectPath: string };
 
 function bindHostInbox(
   hostPid: number,
-  isReady: () => boolean,
+  readyRevision: () => number | undefined,
   onMessage: (content: string) => void,
   onRebind: () => Promise<CurrentBinding>,
 ): Promise<() => void> {
@@ -402,8 +402,14 @@ function bindHostInbox(
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     rmSync(path, { force: true });
   }
-  const accepted = new Set<string>();
+  const settled = new Map<string, string | undefined>();
   const inflight = new Map<string, Promise<string | undefined>>();
+  const binding = () => {
+    const revision = readyRevision();
+    const sessionId = currentSessionId;
+    return revision !== undefined && sessionId ? { revision, sessionId } : undefined;
+  };
+  const isReady = () => binding() !== undefined;
   const server = createServer((conn) => {
     let buf = "";
     conn.setEncoding("utf8");
@@ -413,26 +419,39 @@ function bindHostInbox(
       if (conn.writableLength >= 1_048_576) { conn.destroy(); return; }
       conn.write(`${JSON.stringify(frame)}\n`);
     };
-    const deliver = (id: string | undefined, content: string): Promise<string | undefined> => {
-      if (id) {
-        const pending = inflight.get(id);
+    const deliver = (key: string | undefined, content: string, original: NonNullable<ReturnType<typeof binding>>): Promise<string | undefined> => {
+      if (key) {
+        const pending = inflight.get(key);
         if (pending) return pending;
       }
       const attempt = (async () => {
+        // Keep the result associated with the published binding we admitted.
+        // If that revision changes while the host callback runs, neither an
+        // ACK for the new session nor a replay of the old work is safe.
+        const bindingChanged = () => {
+          const active = binding();
+          return !active || active.sessionId !== original.sessionId || active.revision !== original.revision;
+        };
+        let reason: string | undefined;
         try {
           await onMessage(content);
-          if (id) {
-            accepted.add(id);
-            if (accepted.size > 500) accepted.delete(accepted.values().next().value as string);
-          }
-          return undefined;
         } catch (err) {
-          return err instanceof Error ? err.message : String(err);
+          reason = err instanceof Error ? err.message : String(err);
         }
+        const unknown = bindingChanged();
+        if (unknown) reason = "delivery unknown: OMP session binding changed during handoff";
+        if (key && (reason === undefined || unknown)) {
+          settled.set(key, reason);
+          if (settled.size > 500) {
+            const oldest = settled.keys().next().value;
+            if (oldest !== undefined) settled.delete(oldest);
+          }
+        }
+        return reason;
       })();
-      if (id) {
-        inflight.set(id, attempt);
-        void attempt.finally(() => inflight.delete(id));
+      if (key) {
+        inflight.set(key, attempt);
+        void attempt.finally(() => inflight.delete(key));
       }
       return attempt;
     };
@@ -473,32 +492,28 @@ function bindHostInbox(
       }
       if (frame.type !== "user" || typeof frame.message?.content !== "string") return;
       const id = frame.id;
-      if (frame.sessionId !== undefined && frame.sessionId !== currentSessionId) {
+      const original = binding();
+      if (!original || (frame.sessionId !== undefined && frame.sessionId !== original.sessionId)) {
         reply({
           type: "rejected",
           ...(id ? { id } : {}),
-          reason: `frame targets session ${frame.sessionId}; live session is ${currentSessionId ?? "unbound"}`,
+          reason: `frame targets session ${frame.sessionId}; live session is ${original?.sessionId ?? "unbound"}`,
         });
         return;
       }
-      if (id && accepted.has(id)) {
-        reply({ type: "ack", id, ok: true, ...(currentSessionId ? { sessionId: currentSessionId } : {}) });
+      const key = id ? JSON.stringify([original.sessionId, id]) : undefined;
+      const finish = (reason: string | undefined) => reply(reason === undefined
+        ? { type: "ack", ...(id ? { id } : {}), ok: true, sessionId: original.sessionId }
+        : { type: "rejected", ...(id ? { id } : {}), reason, sessionId: original.sessionId });
+      if (key && settled.has(key)) {
+        finish(settled.get(key));
         return;
       }
       if (pendingFrames >= 16) { reply({ type: "rejected", id, reason: "inbox is busy" }); return; }
       pendingFrames++;
-      void deliver(id, frame.message.content).then((reason) => {
+      void deliver(key, frame.message.content, original).then((reason) => {
         pendingFrames--;
-        if (reason === undefined) {
-          reply({
-            type: "ack",
-            ...(id ? { id } : {}),
-            ok: true,
-            ...(currentSessionId ? { sessionId: currentSessionId } : {}),
-          });
-        } else {
-          reply({ type: "rejected", ...(id ? { id } : {}), reason: `OMP did not accept the frame: ${reason}` });
-        }
+        finish(reason);
       });
     };
     const processFrames = (flush: boolean) => {
@@ -532,14 +547,14 @@ function bindHostInbox(
 async function listenHostInbox(
   hostPid: number,
   signal: AbortSignal,
-  isReady: () => boolean,
+  readyRevision: () => number | undefined,
   onMessage: (content: string) => void,
   onRebind: () => Promise<CurrentBinding>,
 ): Promise<() => void> {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     try {
-      return await bindHostInbox(hostPid, isReady, onMessage, onRebind);
+      return await bindHostInbox(hostPid, readyRevision, onMessage, onRebind);
     } catch (err) {
       if (attempt >= 4 || (err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
       await delay(100, undefined, { signal });
@@ -613,7 +628,7 @@ export default function openAgentBridge(pi: OmpExtensionApi): void {
           const bound = await listenHostInbox(
             process.pid,
             signal,
-            () => !signal.aborted && published === revision,
+            () => !signal.aborted && published === revision ? revision : undefined,
             (content) => pi.sendMessage(
               { customType: "open-agent-bridge", content, display: true },
               { triggerTurn: true, deliverAs: "followUp" },
