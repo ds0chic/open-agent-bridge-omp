@@ -531,18 +531,28 @@ impl BridgeRuntime {
                         .trim_end_matches('/')
                         .replacen("http", "ws", 1)
                 );
-                if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
-                    backoff_ms = 250;
+                if let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+                    Duration::from_secs(5), tokio_tungstenite::connect_async(&ws_url)
+                ).await {
                     let _ = rt_ws.refresh_host_binding().await;
-                    // The hub dropped this client's registration(s) when the previous
-                    // connection closed; register again before identifying (RC-4, OPUS-16).
-                    match rt_ws.register_with_backend().await {
-                        Ok(()) => rt_ws.registered.store(true, Ordering::SeqCst),
-                        Err(e) => eprintln!("[oab-mcp] register: {e:#}"),
+                    // WS transport is not a proof that the current Hub has the registration.
+                    rt_ws.registered.store(false, Ordering::SeqCst);
+                    if let Err(e) = rt_ws.register_with_backend().await {
+                        eprintln!("[oab-mcp] register: {e:#}");
+                        drop(ws);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        continue;
                     }
+                    rt_ws.registered.store(true, Ordering::SeqCst);
                     if let Some(frame) = rt_ws.identify_frame().await {
-                        let _ = ws.send(WsMsg::Text(frame.into())).await;
+                        if ws.send(WsMsg::Text(frame.into())).await.is_err() {
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(5_000);
+                            continue;
+                        }
                     }
+                    backoff_ms = 250;
                     let mut hb = tokio::time::interval(Duration::from_secs(15));
                     loop {
                         tokio::select! {
@@ -706,10 +716,20 @@ impl BridgeRuntime {
                 }
             }
         }
+        let submission = matches!(name, "send" | "reply" | "resend_message");
         match req.send().await {
             Ok(res) => {
                 let status = res.status();
-                let val: Value = res.json().await.unwrap_or_default();
+                let val: Value = match res.json().await {
+                    Ok(val) => val,
+                    Err(_) if submission => return submission_unknown(),
+                    Err(_) => Value::Null,
+                };
+                if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && val.get("code").and_then(Value::as_str) == Some("hub_draining")
+                {
+                    return json!({"content":[{"type":"text","text":"Hub maintenance: this request was not admitted."}],"isError":true});
+                }
                 if status.is_success() {
                     decode_backend_tool_result(val)
                 } else {
@@ -719,12 +739,20 @@ impl BridgeRuntime {
                     })
                 }
             }
+            Err(_) if submission => submission_unknown(),
             Err(e) => json!({
                 "content": [{ "type": "text", "text": format!("Backend /mcp unreachable ({}): {e}", self.opts.backend_url) }],
                 "isError": true
             }),
         }
     }
+}
+
+fn submission_unknown() -> Value {
+    json!({
+        "content": [{"type":"text","text":"Hub response lost or unavailable. Submission outcome is unknown; inspect the original conversation or message status before considering a resend."}],
+        "isError": true
+    })
 }
 
 pub async fn run_mcp_stdio(opts: McpOptions) -> Result<()> {

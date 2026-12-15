@@ -172,29 +172,6 @@ pub async fn cmd_hook_stop(
 ) -> Result<()> {
     let payload = read_stdin_payload();
     let (attached, agy_pid, _) = record_agy_conversation(&payload, project_opt, None);
-    let runtime_dir = session_runtime_dir();
-    let should_prompt_reattach = if !attached {
-        if let Some(pid) = agy_pid {
-            let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
-            let creds_exist = read_agy_ls_credentials(pid, &runtime_dir).is_some();
-            let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
-            if (!creds_exist || need_flag.exists()) && !prompted_lock.exists() {
-                if let Some(p) = prompted_lock.parent() {
-                    let _ = std::fs::create_dir_all(p);
-                }
-                let _ = std::fs::write(&prompted_lock, "prompted");
-                let _ = std::fs::remove_file(&need_flag);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
     let out = match fetch_pending_for_cascade(
         backend_url,
         payload.conversation_id.as_deref(),
@@ -202,10 +179,35 @@ pub async fn cmd_hook_stop(
     )
     .await
     {
-        Ok(pending) => build_stop_output(&pending, should_prompt_reattach),
+        Ok(pending) => {
+            let runtime_dir = session_runtime_dir();
+            let should_prompt_reattach = if !attached {
+                if let Some(pid) = agy_pid {
+                    let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
+                    let creds_exist = read_agy_ls_credentials(pid, &runtime_dir).is_some();
+                    let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
+                    if (!creds_exist || need_flag.exists()) && !prompted_lock.exists() {
+                        if let Some(p) = prompted_lock.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        let _ = std::fs::write(&prompted_lock, "prompted");
+                        let _ = std::fs::remove_file(&need_flag);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            build_stop_output(&pending, should_prompt_reattach)
+        },
         Err(_) => {
             eprintln!("open-agent-bridge: pending channel messages unavailable; leaving them queued.");
-            build_stop_output(&[], should_prompt_reattach)
+            build_stop_output(&[], false)
         }
     };
     print!("{}", serde_json::to_string(&out)?);

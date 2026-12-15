@@ -60,6 +60,14 @@ fn frame_for(scope: &ConnScope, ev: &HubEvent) -> Option<String> {
     }
 }
 
+fn bound_identity(registration: &AgentRegistration) -> Option<&str> {
+    if registration.session_status.as_deref() == Some("unbound")
+        || !registration.session.as_ref().is_some_and(|session| !session.id.trim().is_empty()) {
+        return None;
+    }
+    Some(registration.identity.as_deref().unwrap_or("global"))
+}
+
 async fn handle_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -174,16 +182,35 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 // the holder's close frees it for a reconnecting successor.
                 let taken = {
                     let mut map = state.agent_ws.write().await;
-                    let held_elsewhere = match map.get(aid).copied() {
-                        Some(holder) if holder != conn_id => {
-                            state.ws_clients.read().await.contains_key(&holder)
+                    if state.drain.get().is_some() {
+                        let registry = state.agents.read().await;
+                        if !registry.get(aid).is_some_and(|entry| entry.healthy
+                            && bound_identity(&entry.registration).is_some()) {
+                            drop(registry);
+                            drop(map);
+                            let _ = tx.try_send(json!({"type":"error","error":"Live bound registration required before identify"}).to_string());
+                            continue;
                         }
-                        _ => false,
-                    };
-                    if !held_elsewhere {
-                        map.insert(aid.to_string(), conn_id);
+                        // Keep the registry read guard through the route insertion.
+                        let holder = map.get(aid).copied();
+                        let elsewhere = match holder {
+                            Some(id) if id != conn_id => state.ws_clients.read().await.contains_key(&id),
+                            _ => false,
+                        };
+                        if !elsewhere { map.insert(aid.to_string(), conn_id); }
+                        elsewhere
+                    } else {
+                        let held_elsewhere = match map.get(aid).copied() {
+                            Some(holder) if holder != conn_id => {
+                                state.ws_clients.read().await.contains_key(&holder)
+                            }
+                            _ => false,
+                        };
+                        if !held_elsewhere {
+                            map.insert(aid.to_string(), conn_id);
+                        }
+                        held_elsewhere
                     }
-                    held_elsewhere
                 };
                 if taken {
                     let _ = tx.send(
@@ -229,6 +256,11 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 let Some(raw_ids) = frame.get("agentIds").and_then(|v| v.as_array()) else {
                     continue;
                 };
+                let managed = state.drain.get().is_some();
+                if managed && raw_ids.len() > MAX_MULTI_IDS {
+                    let _ = tx.try_send(json!({"type":"error","error":"Session identification exceeds 64 IDs"}).to_string());
+                    continue;
+                }
                 let mut desired: Vec<String> = Vec::new();
                 for v in raw_ids {
                     let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -245,6 +277,17 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 let mut rejected: Vec<String> = Vec::new();
                 {
                     let mut map = state.agent_ws.write().await;
+                    let registry = if managed { Some(state.agents.read().await) } else { None };
+                    if let Some(registry) = registry.as_ref() {
+                        let mut ids = desired.iter().map(|id| registry.get(id)
+                            .filter(|entry| entry.healthy)
+                            .and_then(|entry| bound_identity(&entry.registration)));
+                        let scope = ids.next().flatten();
+                        if !desired.is_empty() && (scope.is_none() || ids.any(|other| other != scope)) {
+                            let _ = tx.try_send(json!({"type":"error","error":"All IDs must have a live bound registration in one identity"}).to_string());
+                            continue;
+                        }
+                    }
                     let live_clients = state.ws_clients.read().await;
                     for aid in &desired {
                         let held_elsewhere = match map.get(aid.as_str()).copied() {
