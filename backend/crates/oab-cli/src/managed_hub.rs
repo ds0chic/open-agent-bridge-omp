@@ -257,7 +257,7 @@ pub(crate) async fn bootstrap(url: &str, port: Option<u16>, db: Option<&Path>, s
 }
 
 fn configured_target(url: &str, db: Option<&Path>) -> Result<Option<Target>> {
-    if port_for(url, None).is_err() || !default_db_path().is_file() {
+    if port_for(url, None).is_err() || !default_db_path().parent().is_some_and(Path::exists) {
         return Ok(None);
     }
     let canonical = canonical_db(&default_db_path())?;
@@ -272,7 +272,7 @@ fn configured_target(url: &str, db: Option<&Path>) -> Result<Option<Target>> {
     Ok(Some(Target::new(url, None, db)?))
 }
 
-pub(crate) async fn verify_existing_if_configured(url: &str, db: Option<&Path>) -> Result<()> {
+pub(crate) async fn verify_existing_if_configured(url: &str, db: Option<&Path>) -> Result<Option<String>> {
     if let Some(target) = configured_target(url, db)? {
         let deployment = target.layout.deployment()?.context("managed Hub journal disappeared")?;
         target.check_port(&deployment)?;
@@ -282,8 +282,9 @@ pub(crate) async fn verify_existing_if_configured(url: &str, db: Option<&Path>) 
         ensure!(deployment.active_instance.as_deref() == Some(live.id.to_string().as_str()),
             "healthy Hub instance differs from the activation journal");
         ensure!(health["status"] == "ok", "managed Hub is not ready");
+        return Ok(Some(live.id.to_string()));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) async fn start_if_configured(url: &str, db: Option<&Path>) -> Result<bool> {

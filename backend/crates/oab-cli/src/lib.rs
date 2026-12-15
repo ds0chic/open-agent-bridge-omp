@@ -376,7 +376,7 @@ async fn backend_online(client: &reqwest::Client, base: &str) -> Result<bool> {
 async fn ensure_backend(client: &reqwest::Client, base: &str, auto_start: bool, db: Option<PathBuf>) -> Result<()> {
     if backend_online(client, base).await? {
         #[cfg(windows)]
-        managed_hub::verify_existing_if_configured(base, db.as_deref()).await?;
+        let _ = managed_hub::verify_existing_if_configured(base, db.as_deref()).await?;
         return Ok(());
     }
     let url = reqwest::Url::parse(base)?;

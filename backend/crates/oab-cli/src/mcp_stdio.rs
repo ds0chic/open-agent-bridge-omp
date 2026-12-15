@@ -332,7 +332,15 @@ impl BridgeRuntime {
         }).transpose()
     }
 
+    async fn expected_managed_generation(&self) -> Result<Option<String>> {
+        #[cfg(windows)]
+        return crate::managed_hub::verify_existing_if_configured(&self.opts.backend_url, None).await;
+        #[cfg(not(windows))]
+        Ok(None)
+    }
+
     async fn register_with_backend(&self) -> Result<()> {
+        let _ = self.expected_managed_generation().await?;
         let regs = self.build_registrations().await;
         if regs.is_empty() {
             return Ok(());
@@ -595,16 +603,6 @@ impl BridgeRuntime {
                 if let Ok(Ok((mut ws, _))) = tokio::time::timeout(
                     Duration::from_secs(5), tokio_tungstenite::connect_async(&ws_url)
                 ).await {
-                    let _ = rt_ws.refresh_host_binding().await;
-                    // WS transport is not a proof that the current Hub has the registration.
-                    rt_ws.registered.store(false, Ordering::SeqCst);
-                    if let Err(e) = rt_ws.register_with_backend().await {
-                        eprintln!("[oab-mcp] register: {e:#}");
-                        drop(ws);
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(5_000);
-                        continue;
-                    }
                     // The first frame is the existing server snapshot. Only
                     // the managed server adds its generation; no extra HTTP lookup.
                     let snapshot = match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
@@ -619,6 +617,25 @@ impl BridgeRuntime {
                             continue;
                         }
                     };
+                    match rt_ws.expected_managed_generation().await {
+                        Ok(expected) if expected == generation => {},
+                        _ => {
+                            rt_ws.registered.store(false, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(5_000);
+                            continue;
+                        }
+                    }
+                    let _ = rt_ws.refresh_host_binding().await;
+                    // WS transport is not a proof that the current Hub has the registration.
+                    rt_ws.registered.store(false, Ordering::SeqCst);
+                    if let Err(e) = rt_ws.register_with_backend().await {
+                        eprintln!("[oab-mcp] register: {e:#}");
+                        drop(ws);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        continue;
+                    }
                     // This flag means HTTP registration only. Managed WS routing
                     // is confirmed separately by the generation + exact tuple.
                     rt_ws.registered.store(true, Ordering::SeqCst);

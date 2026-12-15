@@ -116,12 +116,16 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
     if let Some(instance) = state.managed_instance.get() {
         snapshot["managedHubInstanceId"] = json!(instance.to_string());
     }
-    let _ = tx.try_send(snapshot.to_string());
     drop(snapshot_permit);
 
     let writer_drain = state.drain.get().cloned();
     let mut writer_task = tokio::spawn(async move {
         let write = async {
+            // The subscriber may have buffered broadcast events while we
+            // built the snapshot, but the initial snapshot must come first.
+            if ws_sender.send(WsMessage::Text(snapshot.to_string().into())).await.is_err() {
+                return;
+            }
             loop {
                 tokio::select! {
                     Some(direct_msg) = rx.recv() => {
