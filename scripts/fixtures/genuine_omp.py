@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -53,15 +54,25 @@ class Omp:
             f"providers:\n  fixture:\n    baseUrl: http://127.0.0.1:{port}/v1\n"
             f"    auth: none\n    api: openai-completions\n    models:\n      - id: {MODEL}\n"
             "        name: Fixture\n        contextWindow: 32768\n        maxTokens: 4096\n", encoding="utf-8")
-        (profile / "mcp.json").write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
+        self.config = profile / "mcp.json"
+        self.oab = oab
+        self.project = project
+        self.base = base
+        self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
             "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
             "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
             "env":{"OAB_OMP_PARENT_OWNER":str(oab)}}}}),encoding="utf-8")
         allow = {"systemroot","windir","comspec","pathext","path","temp","tmp","localappdata",
+                 "computername","hostname",
                  "xdg_runtime_dir","agent_bridge_state_dir","oab_db","oab_no_tailscale"}
         child_env = {k:v for k,v in env.items() if k.lower() in allow}
         child_env.update(HOME=str(home),USERPROFILE=str(home),APPDATA=str(home),
                          PI_CODING_AGENT_DIR=str(profile),PI_NO_TITLE="1")
+        # The native owner check uses the same local PID domain in all processes.
+        # Keep host identity in the subprocess environment, never in the logs.
+        hub_env = {key.upper(): value for key, value in env.items()}
+        self.pid_domain = "win32:" + hub_env.get("COMPUTERNAME", hub_env.get("HOSTNAME", "localhost")).lower()
+        self.runtime = Path(hub_env["XDG_RUNTIME_DIR"])
         self.stderr_path = root / "omp.stderr"
         stderr = stack.enter_context(self.stderr_path.open("wb"))
         self.notice_count = 0
@@ -153,6 +164,69 @@ class Omp:
             raise AssertionError(f"genuine OMP refused {command}")
         return frame["data"]
 
+    def route_diagnostics(self, http):
+        sidecar = self.runtime / "open-agent-bridge" / f"omp-session-{self.child.pid}.json"
+        binding_exists = sidecar.is_file()
+        def read_small_object(path):
+            try:
+                with path.open("rb") as stream:
+                    data = stream.read(16385)
+                if len(data) <= 16384:
+                    value = json.loads(data)
+                    if isinstance(value, dict):
+                        return value
+            except (OSError, ValueError):
+                pass
+            return {}
+
+        binding = read_small_object(sidecar)
+        entry = read_small_object(self.config).get("mcpServers", {}).get("open-agent-bridge", {})
+        config_ok = (
+            entry.get("command") == str(self.oab) and entry.get("cwd") == str(self.project)
+            and entry.get("disabled") is True and entry.get("enabled") is False
+            and entry.get("args") == ["mcp", "start", "--identity", self.identity, "--project",
+                                      str(self.project), "--backend-url", self.base, "--no-auto-start"]
+            and entry.get("env") == {"OAB_OMP_PARENT_OWNER": str(self.oab)}
+        )
+        print(f"genuine-omp route binding exists={binding_exists} parsed={bool(binding)} "
+              f"pid={binding.get('pid') == self.child.pid} sid={binding.get('sessionId') == self.sid} "
+              f"domain={binding.get('pidDomain') == self.pid_domain} config_exact={config_ok} "
+              f"companion={self.companion_status()}", flush=True)
+        for label, query in (("identity", ""), ("ws", "&transport=ws")):
+            try:
+                rows = http(f"/agents?identity={self.identity}{query}")
+            except Exception:
+                print(f"genuine-omp route rows view={label} unavailable", flush=True)
+                continue
+            if not isinstance(rows, list):
+                print(f"genuine-omp route rows view={label} invalid_shape", flush=True)
+                continue
+            own = [row for row in rows if isinstance(row, dict) and row.get("pid") == self.child.pid]
+            sessions = [row["session"] for row in own if isinstance(row.get("session"), dict)]
+            print(f"genuine-omp route rows view={label} total={len(rows)} own_pid={len(own)} "
+                  f"omp={sum(sess.get('client') == 'omp' for sess in sessions)} "
+                  f"sid={sum(sess.get('id') == self.sid for sess in sessions)} "
+                  f"healthy={sum(row.get('healthy') is True for row in own)} "
+                  f"connected={sum(row.get('wsConnected') is True for row in own)}", flush=True)
+
+    def companion_status(self):
+        # Read-only, direct children of this owned fixture OMP only. No raw process rows.
+        powershell = (Path(os.environ["SystemRoot"]) / "System32" /
+                      "WindowsPowerShell" / "v1.0" / "powershell.exe")
+        script = (
+            "$ErrorActionPreference='Stop'; "
+            f"$rows=Get-CimInstance Win32_Process -Filter 'ParentProcessId={self.child.pid}'; "
+            "$exact=@($rows | Where-Object { $_.ExecutablePath -eq $env:OAB_FIXTURE_EXE }); "
+            "if ($exact.Count -gt 0) { exit 0 }; exit 3"
+        )
+        try:
+            result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                env={**os.environ, "OAB_FIXTURE_EXE": str(self.oab)},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return "unavailable"
+        return {0:"present", 3:"not-observed"}.get(result.returncode, "unavailable")
+
     def route(self, http, first):
         if first:
             self.receive(lambda f:f.get("type")=="ready","ready")
@@ -173,6 +247,7 @@ class Omp:
                     return
             time.sleep(.2)
         self.diagnostics("native-route")
+        self.route_diagnostics(http)
         raise AssertionError("no native WS route for genuine OMP pid/SID")
 
     def deliver(self, http, markers):
