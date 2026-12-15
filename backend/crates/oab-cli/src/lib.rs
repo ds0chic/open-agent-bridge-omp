@@ -374,6 +374,10 @@ async fn backend_online(client: &reqwest::Client, base: &str) -> Result<bool> {
 }
 
 async fn ensure_backend(client: &reqwest::Client, base: &str, auto_start: bool, db: Option<PathBuf>) -> Result<()> {
+    #[cfg(windows)]
+    if auto_start && managed_hub::start_if_configured(base, db.as_deref()).await? {
+        return Ok(());
+    }
     if backend_online(client, base).await? {
         #[cfg(windows)]
         let _ = managed_hub::verify_existing_if_configured(base, db.as_deref()).await?;
@@ -385,10 +389,6 @@ async fn ensure_backend(client: &reqwest::Client, base: &str, auto_start: bool, 
              else { host.parse().map_err(|_| anyhow::anyhow!("Backend {base} is unreachable"))? };
     anyhow::ensure!(auto_start && ip.is_loopback() && url.scheme() == "http" && url.path() == "/", "Backend {base} is unreachable");
     let port = url.port_or_known_default().ok_or_else(|| anyhow::anyhow!("Missing backend port"))?;
-    #[cfg(windows)]
-    if managed_hub::start_if_configured(base, db.as_deref()).await? {
-        return Ok(());
-    }
     let make_cmd = |flags: u32| {
         let mut cmd = std::process::Command::new(sibling_bin("oab-server"));
         cmd.args(["--port", &port.to_string(), "--host", &ip.to_string(), "--headless"]);

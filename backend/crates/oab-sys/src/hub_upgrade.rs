@@ -31,6 +31,29 @@ use windows_sys::Win32::{
     System::Threading::{GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
+/// Test whether the IPv4 port can be reserved without listening. A wildcard
+/// exclusive probe is conservative: WinSock can allow a specific bind to
+/// coexist with an existing wildcard bind under the same user.
+pub fn probe_ipv4_port(port: u16) -> io::Result<()> {
+    use std::{net::{Ipv4Addr, SocketAddrV4}, os::windows::io::AsRawSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET,
+    };
+
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    let enabled: i32 = 1; // WinSock BOOL
+    // The socket owns its handle and has not been bound. WinSock reads the
+    // initialized option bytes synchronously; we retain ownership throughout.
+    let rc = unsafe {
+        setsockopt(socket.as_raw_socket() as SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            (&enabled as *const i32).cast(), std::mem::size_of_val(&enabled) as i32)
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    socket.bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
+}
+
 pub use oab_protocol::compat::MANAGED_HUB_FORMAT as FORMAT;
 pub const SCHEMA: u32 = 2;
 pub const MAX_CONTROL: usize = 16 * 1024;
@@ -339,4 +362,23 @@ pub async fn request_control(instance: &Instance, reservation: Option<Uuid>) -> 
     };
     tokio::time::timeout(DRAIN_BUDGET + Duration::from_secs(2), exchange)
         .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hub drain outcome is not known"))?
+}
+
+
+#[cfg(test)]
+mod vacancy_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[tokio::test]
+    async fn refuses_occupied_ipv4_port_and_recognizes_free_port() {
+        for addr in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let existing = TcpListener::bind((addr, 0)).unwrap();
+            let port = existing.local_addr().unwrap().port();
+            assert!(probe_ipv4_port(port).is_err());
+            assert_eq!(existing.local_addr().unwrap().port(), port);
+            drop(existing);
+            probe_ipv4_port(port).unwrap();
+        }
+    }
 }

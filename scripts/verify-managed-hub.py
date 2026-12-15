@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -63,7 +64,20 @@ def smoke(args, root):
         return child, frames
 
     try:
-        result = cli("up", "--managed-hub", "--hub-sha256", args.baseline_sha256, "--backend-url", base, "--db", str(db))
+        enroll = ("up", "--managed-hub", "--hub-sha256", args.baseline_sha256,
+                  "--backend-url", base, "--db", str(db))
+        # Same port and protocol family; the blocker is an owned ordinary
+        # listener, never a service or a process installed on this runner.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+            blocker.bind(("127.0.0.1", 4999))
+            blocker.listen(1)
+            blocked = cli(*enroll)
+            require(blocked.returncode != 0 and "could not exclusively bind IPv4 port" in blocked.stderr,
+                    "occupied listener was not identified by local bind: " + blocked.stderr)
+            require(not db.exists(), "occupied listener allowed the managed database to be opened")
+            require(blocker.getsockname()[1] == 4999, "the owned listener was unexpectedly altered")
+
+        result = cli(*enroll)
         require(result.returncode == 0, "could not enroll managed test Hub: " + result.stderr)
         old = http("/health")
         old_id = old["managedHub"]["instanceId"]

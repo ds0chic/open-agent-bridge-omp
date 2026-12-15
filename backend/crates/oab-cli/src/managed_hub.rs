@@ -235,9 +235,12 @@ async fn launch(target: &Target, deployment: &mut Deployment, reserved: &Reserva
         .context("activation was committed but readiness readback is pending")?
 }
 
-async fn prove_vacant(target: &Target) -> Result<()> {
-    ensure!(target.health().await?.is_none(), "Hub port is occupied; no replacement was started");
+fn prove_vacant(target: &Target) -> Result<()> {
+    hub_upgrade::probe_ipv4_port(target.port)
+        .with_context(|| format!("could not exclusively bind IPv4 port {}; no existing listener was stopped", target.port))?;
     drop(writer_lease(&target.db).context("previous Hub has not released the database")?);
+    // The probe must release the port. The child separately binds the actual
+    // loopback address before opening SQLite and must prove its identity.
     Ok(())
 }
 
@@ -246,7 +249,7 @@ pub(crate) async fn bootstrap(url: &str, port: Option<u16>, db: Option<&Path>, s
     let _switch = try_lease(&target.layout.switch_lock).context("another Hub start or upgrade is in progress")?;
     ensure!(target.layout.deployment()?.is_none(),
         "this database is already enrolled; use oab up or oab upgrade-hub");
-    prove_vacant(&target).await.context("stop any legacy/unmanaged Hub in a maintenance window before enrollment")?;
+    prove_vacant(&target).context("stop any legacy/unmanaged Hub in a maintenance window before enrollment")?;
     target.layout.ensure()?;
     let artifact = stage(&target.layout, &crate::setup::sibling_bin("oab-server"), sha).await?;
     let mut deployment = Deployment { format: FORMAT, port: target.port, current: None, active_instance: None, pending: None };
@@ -294,14 +297,14 @@ pub(crate) async fn start_if_configured(url: &str, db: Option<&Path>) -> Result<
     target.check_port(&deployment)?;
     ensure!(deployment.pending.is_none(), "managed Hub has an unfinished operation; use oab upgrade-hub --recover");
     let artifact = deployment.current.clone().context("no previously approved active Hub")?;
-    if let Some(health) = target.health().await? {
+    if let Err(vacancy) = prove_vacant(&target) {
+        let health = target.health().await?.ok_or(vacancy)?;
         let live = target.check_live(&health, &artifact)?;
         ensure!(deployment.active_instance.as_deref() == Some(live.id.to_string().as_str()),
             "healthy Hub instance differs from the activation journal");
         ensure!(health["status"] == "ok", "managed Hub is not ready");
         return Ok(true);
     }
-    prove_vacant(&target).await?;
     let reserved = reserve(&target, &mut deployment, artifact, false)?;
     launch(&target, &mut deployment, &reserved).await?;
     Ok(true)
@@ -352,7 +355,7 @@ pub(crate) async fn upgrade(url: &str, db: Option<&Path>, binary: &Path, sha: &s
         }
     }
     wait_for_exit(&old_exit).await?;
-    prove_vacant(&target).await?;
+    prove_vacant(&target)?;
 
     if let Err(error) = launch(&target, &mut deployment, &reserved).await {
         let mut actual = target.layout.deployment()?.context("managed Hub journal disappeared")?;
@@ -361,7 +364,7 @@ pub(crate) async fn upgrade(url: &str, db: Option<&Path>, binary: &Path, sha: &s
         {
             return Err(error).context("activation outcome changed; no automatic rollback");
         }
-        prove_vacant(&target).await.context("cannot prove replacement stopped; no rollback was started")?;
+        prove_vacant(&target).context("cannot prove replacement stopped; no rollback was started")?;
         let rollback = reserve(&target, &mut actual, old, false)?;
         launch(&target, &mut actual, &rollback).await
             .with_context(|| format!("candidate failed ({error:#}); rollback also failed; recovery record preserved"))?;
@@ -380,7 +383,8 @@ pub(crate) async fn recover(url: &str, db: Option<&Path>) -> Result<()> {
     let pending = deployment.pending.clone().context("no interrupted operation; use oab up")?;
     ensure!(!pending.coordinator.is_current(pending.coordinator.pid),
         "the recorded coordinator is still running; no recovery was attempted");
-    if let Some(health) = target.health().await? {
+    if let Err(vacancy) = prove_vacant(&target) {
+        let health = target.health().await?.ok_or(vacancy)?;
         if let Some(old) = deployment.current.as_ref() {
             // Recovery never signals a live process. Clear a prepared record
             // only when the prior active instance is still demonstrably healthy.
@@ -397,7 +401,6 @@ pub(crate) async fn recover(url: &str, db: Option<&Path>) -> Result<()> {
         }
         anyhow::bail!("wait for the uncommitted managed Hub to exit before recovery");
     }
-    prove_vacant(&target).await?;
     let initialize_db = deployment.current.is_none() && pending.initialize_db;
     let artifact = deployment.current.clone().unwrap_or(pending.artifact);
     let reserved = reserve(&target, &mut deployment, artifact, initialize_db)?;
