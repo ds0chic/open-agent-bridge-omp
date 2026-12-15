@@ -60,12 +60,16 @@ fn frame_for(scope: &ConnScope, ev: &HubEvent) -> Option<String> {
     }
 }
 
-fn bound_identity(registration: &AgentRegistration) -> Option<&str> {
-    if registration.session_status.as_deref() == Some("unbound")
-        || !registration.session.as_ref().is_some_and(|session| !session.id.trim().is_empty()) {
+fn native_binding(registration: &AgentRegistration) -> Option<(&str, &str, &str)> {
+    let session = registration.session.as_ref()?;
+    if registration.entry_type.as_deref() != Some("client")
+        || registration.session_status.as_deref() != Some("bound")
+        || !registration.url.is_empty() || registration.client_info.is_none()
+        || session.id.trim().is_empty() || session.client.trim().is_empty()
+    {
         return None;
     }
-    Some(registration.identity.as_deref().unwrap_or("global"))
+    Some((registration.identity.as_deref().unwrap_or("global"), session.client.as_str(), session.id.as_str()))
 }
 
 async fn handle_ws(
@@ -107,7 +111,11 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
             ..Default::default()
         })
         .await;
-    let _ = tx.try_send(json!({ "type": "snapshot", "agents": snapshot_agents }).to_string());
+    let mut snapshot = json!({ "type": "snapshot", "agents": snapshot_agents });
+    if let Some(instance) = state.managed_instance.get() {
+        snapshot["managedHubInstanceId"] = json!(instance.to_string());
+    }
+    let _ = tx.try_send(snapshot.to_string());
     drop(snapshot_permit);
 
     let writer_drain = state.drain.get().cloned();
@@ -174,7 +182,68 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
         };
 
         match frame_type {
+            "identify_managed" => {
+                let Some(instance) = state.managed_instance.get() else { continue };
+                let generation = instance.to_string();
+                let reject = || {
+                    let _ = tx.try_send(json!({"type":"managed_route_refused","instanceId":generation}).to_string());
+                };
+                let Some(identity) = frame.get("identity").and_then(|v| v.as_str()) else { reject(); continue; };
+                let Some(raw) = frame.get("sessions").and_then(|v| v.as_array()) else { reject(); continue; };
+                if raw.is_empty() || raw.len() > 64
+                    || frame.get("instanceId").and_then(|v| v.as_str()) != Some(generation.as_str()) {
+                    reject();
+                    continue;
+                }
+                let mut requested = HashSet::new();
+                let mut map = state.agent_ws.write().await;
+                let registry = state.agents.read().await;
+                let live_clients = state.ws_clients.read().await;
+                let exact = raw.iter().all(|claim| {
+                    let Some(aid) = claim.get("agentId").and_then(|v| v.as_str()) else { return false };
+                    let Some(harness) = claim.get("client").and_then(|v| v.as_str()) else { return false };
+                    let Some(sid) = claim.get("nativeSessionId").and_then(|v| v.as_str()) else { return false };
+                    requested.insert(aid.to_owned())
+                        && registry.get(aid).is_some_and(|e| e.healthy
+                            && now_ms().saturating_sub(e.last_heartbeat) <= 60_000
+                            && matches!(state.route_for(e), crate::state::Route::NativeOnly)
+                            && native_binding(&e.registration) == Some((identity, harness, sid)))
+                        && map.get(aid).is_none_or(|owner| *owner == conn_id || !live_clients.contains_key(owner))
+                });
+                if !exact {
+                    reject();
+                    continue;
+                }
+                // Queue acceptance before any new route can be selected.
+                // No await or network write holds the registry locks.
+                if tx.try_send(json!({"type":"identified_managed","instanceId":generation,
+                    "identity":identity,"sessions":raw}).to_string()).is_err() {
+                    break 'frames;
+                }
+                for retired in identified_agent_ids.difference(&requested) {
+                    if map.get(retired) == Some(&conn_id) {
+                        map.remove(retired);
+                    }
+                }
+                for aid in &requested {
+                    map.insert(aid.clone(), conn_id);
+                }
+                scope_tx.send_modify(|scope| {
+                    scope.identity = identity.to_owned();
+                    scope.agent_ids = requested.clone();
+                });
+                let changed = requested != identified_agent_ids;
+                identified_agent_ids = requested;
+                drop(live_clients);
+                drop(registry);
+                drop(map);
+                if changed { state.publish(identity, Some(vec![]), "session.lifecycle", Value::Null); }
+            }
             "identify" => {
+                if state.drain.get().is_some() {
+                    let _ = tx.try_send(json!({"type":"managed_route_refused"}).to_string());
+                    continue;
+                }
                 let Some(aid) = frame.get("agentId").and_then(|v| v.as_str()) else {
                     continue;
                 };
@@ -182,15 +251,6 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 // the holder's close frees it for a reconnecting successor.
                 let taken = {
                     let mut map = state.agent_ws.write().await;
-                    let registry = if state.drain.get().is_some() { Some(state.agents.read().await) } else { None };
-                    if registry.as_ref().is_some_and(|agents| {
-                        !agents.get(aid).is_some_and(|entry| entry.healthy
-                            && bound_identity(&entry.registration).is_some())
-                    }) {
-                        let _ = tx.try_send(json!({"type":"error","error":"Live bound registration required before identify"}).to_string());
-                        continue;
-                    }
-                    // When managed, keep the registry guard through the insertion.
                     let held_elsewhere = match map.get(aid).copied() {
                         Some(holder) if holder != conn_id => state.ws_clients.read().await.contains_key(&holder),
                         _ => false,
@@ -237,6 +297,10 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 let _ = tx.send(json!({ "type": "identified", "agentId": aid }).to_string()).await;
             }
             "identify_sessions" => {
+                if state.drain.get().is_some() {
+                    let _ = tx.try_send(json!({"type":"managed_route_refused"}).to_string());
+                    continue;
+                }
                 // Multi-session host frame (e.g. Antigravity multi-cascade LS, OpenCode 2.x):
                 // claims the desired set of agentIds on this connection without retiring active
                 // sibling ids, while still enforcing AST-03 ownership isolation against other connections.
@@ -244,11 +308,6 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 let Some(raw_ids) = frame.get("agentIds").and_then(|v| v.as_array()) else {
                     continue;
                 };
-                let managed = state.drain.get().is_some();
-                if managed && raw_ids.len() > MAX_MULTI_IDS {
-                    let _ = tx.try_send(json!({"type":"error","error":"Session identification exceeds 64 IDs"}).to_string());
-                    continue;
-                }
                 let mut desired: Vec<String> = Vec::new();
                 for v in raw_ids {
                     let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -265,17 +324,6 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 let mut rejected: Vec<String> = Vec::new();
                 {
                     let mut map = state.agent_ws.write().await;
-                    let registry = if managed { Some(state.agents.read().await) } else { None };
-                    if let Some(registry) = registry.as_ref() {
-                        let mut ids = desired.iter().map(|id| registry.get(id)
-                            .filter(|entry| entry.healthy)
-                            .and_then(|entry| bound_identity(&entry.registration)));
-                        let scope = ids.next().flatten();
-                        if !desired.is_empty() && (scope.is_none() || ids.any(|other| other != scope)) {
-                            let _ = tx.try_send(json!({"type":"error","error":"All IDs must have a live bound registration in one identity"}).to_string());
-                            continue;
-                        }
-                    }
                     let live_clients = state.ws_clients.read().await;
                     for aid in &desired {
                         let held_elsewhere = match map.get(aid.as_str()).copied() {

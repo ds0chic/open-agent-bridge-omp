@@ -1047,7 +1047,7 @@ impl AppState {
     }
 
     /// Exact-harness clients are reachable only through their live WS connection.
-    fn route_for(&self, entry: &RegistryEntry) -> Route {
+    pub(crate) fn route_for(&self, entry: &RegistryEntry) -> Route {
         if entry.registration.entry_type.as_deref() == Some("client")
             && entry
                 .registration
@@ -2276,6 +2276,12 @@ impl AppState {
                 return;
             }
             map.remove(agent_id);
+            if self.drain.get().is_some() {
+                // A fresh HTTP registration can arrive before the prior
+                // connection's cleanup. Route loss is already offline; never
+                // delete a managed registration here on an old socket's behalf.
+                return;
+            }
             let mut agents = self.agents.write().await;
             if agents
                 .get(agent_id)

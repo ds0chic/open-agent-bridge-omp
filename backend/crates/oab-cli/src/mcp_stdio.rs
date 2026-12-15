@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use oab_connectors::prompt::build_injection_prompt;
 use oab_connectors::{
@@ -19,6 +19,7 @@ use std::time::Duration;
 use tokio::io::{ AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify, RwLock};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct McpOptions {
@@ -305,6 +306,27 @@ impl BridgeRuntime {
         }
     }
 
+    async fn managed_identify(&self, instance: &str) -> Option<Value> {
+        let sessions: Vec<Value> = self.build_registrations().await.into_iter().filter_map(|reg| {
+            let session = reg.session?;
+            (reg.session_status.as_deref() == Some("bound") && !session.id.trim().is_empty())
+                .then(|| json!({"agentId":reg.agent_id, "client":session.client, "nativeSessionId":session.id}))
+        }).collect();
+        (!sessions.is_empty() && sessions.len() <= 64).then(|| json!({
+            "type": "identify_managed", "instanceId": instance,
+            "identity": self.opts.identity, "sessions": sessions,
+        }))
+    }
+
+    fn ws_generation(snapshot: &Value) -> Result<Option<String>> {
+        anyhow::ensure!(snapshot["type"] == "snapshot", "Hub did not send its initial snapshot");
+        snapshot.get("managedHubInstanceId").map(|v| {
+            let id = v.as_str().and_then(|s| Uuid::parse_str(s).ok())
+                .context("managed Hub snapshot is missing its instance")?;
+            Ok(id.to_string())
+        }).transpose()
+    }
+
     async fn register_with_backend(&self) -> Result<()> {
         let regs = self.build_registrations().await;
         if regs.is_empty() {
@@ -544,27 +566,57 @@ impl BridgeRuntime {
                         backoff_ms = (backoff_ms * 2).min(5_000);
                         continue;
                     }
-                    rt_ws.registered.store(true, Ordering::SeqCst);
-                    if let Some(frame) = rt_ws.identify_frame().await {
-                        if ws.send(WsMsg::Text(frame.into())).await.is_err() {
+                    // The first frame is the existing server snapshot. Only
+                    // the managed server adds its generation; no extra HTTP lookup.
+                    let snapshot = match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                        Ok(Some(Ok(WsMsg::Text(txt)))) => serde_json::from_str::<Value>(&txt).ok(),
+                        _ => None,
+                    };
+                    let generation = match snapshot.as_ref().map(Self::ws_generation).transpose() {
+                        Ok(Some(m)) => m,
+                        Ok(None) | Err(_) => {
                             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                             backoff_ms = (backoff_ms * 2).min(5_000);
                             continue;
                         }
-                    }
-                    backoff_ms = 250;
+                    };
+                    // This flag means HTTP registration only. Managed WS routing
+                    // is confirmed separately by the generation + exact tuple.
+                    rt_ws.registered.store(true, Ordering::SeqCst);
+                    let mut managed_expected: Option<Value> = None;
+                    let mut managed_confirmed = false;
                     let mut hb = tokio::time::interval(Duration::from_secs(15));
+                    let mut verify = None;
+                    if generation.is_none() {
+                        backoff_ms = 250;
+                    }
                     loop {
                         tokio::select! {
-                            _ = rt_ws.rebound.notified() => {
-                                if let Some(frame) = rt_ws.identify_frame().await {
-                                    if ws.send(WsMsg::Text(frame.into())).await.is_err() {
+                            _ = async {
+                                if let Some(deadline) = verify {
+                                    tokio::time::sleep_until(deadline).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => break,
+                            _ = async {
+                                tokio::select! {
+                                    _ = rt_ws.rebound.notified() => {},
+                                    _ = hb.tick() => {},
+                                }
+                            }, if verify.is_none() => {
+                                if let Some(id) = generation.as_deref() {
+                                    if let Some(claim) = rt_ws.managed_identify(id).await {
+                                        if ws.send(WsMsg::Text(claim.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                        managed_expected = Some(claim);
+                                        verify = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                    } else if managed_expected.is_some() {
+                                        // Retire a formerly bound route on a now unbound connection.
                                         break;
                                     }
-                                }
-                            }
-                            _ = hb.tick() => {
-                                if let Some(frame) = rt_ws.identify_frame().await {
+                                } else if let Some(frame) = rt_ws.identify_frame().await {
                                     if ws.send(WsMsg::Text(frame.into())).await.is_err() {
                                         break;
                                     }
@@ -578,7 +630,22 @@ impl BridgeRuntime {
                                             if ev == "error" {
                                                 eprintln!("[oab-mcp] hub refused a frame: {}", v["error"]);
                                             }
+                                            if ev == "managed_route_refused" && generation.is_some() {
+                                                rt_ws.registered.store(false, Ordering::SeqCst);
+                                                break;
+                                            }
+                                            if ev == "identified_managed" && generation.is_some() {
+                                                if !managed_expected.as_ref().is_some_and(|claim| {
+                                                    ["instanceId", "identity", "sessions"].iter().all(|k| v[*k] == claim[*k])
+                                                }) {
+                                                    break;
+                                                }
+                                                managed_confirmed = true;
+                                                verify = None;
+                                                backoff_ms = 250;
+                                            }
                                             if ev == "channel.message" {
+                                                if generation.is_some() && !managed_confirmed { break; }
                                                 if let Ok(msg) = serde_json::from_value::<ChannelMessage>(v["data"].clone()) {
                                                     rt_ws.handle_incoming_message(msg, false).await;
                                                 }
