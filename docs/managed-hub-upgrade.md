@@ -9,7 +9,10 @@ resident supervisor is installed.
 
 ## Opt in during one maintenance window
 
-Install the reviewed Dev build through its normal path. Stop an existing
+Install the reviewed Dev build through its normal path. The first enrollment
+requires the matching adapter; reconnect a legacy harness MCP entry once during
+maintenance if it still has the old adapter process. Engine-only upgrades from
+that managed baseline do not restart the adapter or harness. Stop an existing
 unmanaged Hub using its own lifecycle command and confirm that both the endpoint
 and the database have no old Hub owners. Temporarily prevent legacy launchers
 from starting the old executable during enrollment. Legacy processes cannot
@@ -20,8 +23,9 @@ database, or a different port is not silently taken over.
     oab upgrade-hub --binary <local-oab-server.exe> --sha256 <verified-executable-sha256>
     oab upgrade-hub --recover
 
-Supply the same --backend-url and --db to each command when using a nondefault
-local endpoint or database. The SHA-256 is for the executable, not the ZIP; use a
+Use the default IPv4 loopback endpoint (127.0.0.1:4999) and the adapter's
+default database in the same state directory. A different port or custom DB
+is not supported in this preview. The SHA-256 is for the executable, not the ZIP; use a
 trusted reviewed release to obtain it. These commands do not download anything;
 the digest verifies bytes, not the publisher. The packaged DLL/EXE signing
 policy is unchanged.
@@ -33,7 +37,12 @@ active peer listener is deliberately unsupported. Normal non-managed Hub and
 Tailscale behavior remain separate. Do not launch unmanaged/legacy binaries,
 hard-linked DB aliases, or other app owners concurrently with this managed DB
 or port. Retain existing harness and panel configuration. Hub-only replacement
-does not ask Antigravity to relaunch or OMP to reinitialize.
+does not ask Antigravity to relaunch or OMP to reinitialize. Connector setup
+from the managed Hub is refused: keep the already installed adapter and
+resources. Hub surrogates, DSH delivery, legacy live identification and
+untargeted live broadcast cannot provide this preview's terminal receipt
+contract and are deliberately not used for managed delivery. Ordinary durable
+V1 inbox records remain distinct from live native handoffs.
 
 ## What happens
 
@@ -47,13 +56,19 @@ does not ask Antigravity to relaunch or OMP to reinitialize.
   The existing public shutdown response is not proof of exit.
 - Managed drain refuses new work before any side effects, admits existing ACK
   handling until it seals, and counts HTTP operations, expiry writes, WS
-  operations and detached surrogate work. If work does not drain, the old Hub
-  resumes accepting requests; no old Hub is forcibly killed. A socket-level
-  queue or intermediate bridge acknowledgement is not a native receipt.
+  operations and native handoffs. Native queue admission reserves one bounded
+  receipt slot (cap 1,024); a rejected queue insertion releases its slot.
+  Matching persisted final native ACKs release reservations, but queued and
+  intermediate receipts do not. If a disconnect leaves delivery unknown, or
+  the deadline expires, the old Hub resumes accepting work without replay.
+  Inconclusive old attempts are retained for that process lifetime; resolve
+  them out of band or use a deliberate maintenance window, not an automated
+  restart or retry.
 - On verified exit and free DB/listener, the staged Hub boots on the same
   endpoint. Its startup health record permits coordination but it accepts no
-  business traffic before durable activation. It opens the current complete
-  schema 2 WAL database without migrations. A failed **unactivated** candidate
+  business traffic before durable activation. Instance and database identity
+  must match the expected endpoint. A read-only schema check runs before drain;
+  the successor rechecks the current schema 2 WAL database without migrations. A failed **unactivated** candidate
   may be replaced by the previous verified executable using the current DB.
   Once activation is committed, loss of the health response does not trigger a
   blind rollback or traffic replay. No snapshot overwrites newer records.
@@ -65,7 +80,9 @@ does not ask Antigravity to relaunch or OMP to reinitialize.
 - Only real, newly registered bound connections rebuild native routes; historical
   rows, an OMP surrogate alone, or a surviving desktop process do not establish
   a live WS route. Managed multi-ID identification requires a single identity
-  and at most 64 IDs. Panel watchers re-fetch their state on reconnection.
+  and at most 64 IDs. The adapter confirms the exact generation, identity,
+  agent ID, harness, and native session ID before accepting the first delivery.
+  Panel watchers re-fetch their state on reconnection.
   An Antigravity Stop lookup failure does not consume genuine attachment flags.
 - Mutation responses lost after admission remain unknown. Do not replay sends,
   replies, resends, or native side effects. Consult the original ID/attempt and
@@ -77,8 +94,10 @@ does not ask Antigravity to relaunch or OMP to reinitialize.
 On GitHub-hosted Windows x64, build once per intended reviewed source/profile
 with Rust stable (file ownership uses the Rust 1.89+ standard locking API).
 Keep build provenance and executable digests. The checked-in tests cover
-competing leases, prepared/draining admission, detached and receipt accounting,
-identity matching, and the no-migration reopen policy. Do not exercise the
+competing leases, prepared/draining admission, receipt accounting, exact
+binding, old socket cleanup, a synthetic anonymous watcher and durable
+terminal ACK on real loopback HTTP/WS, and the no-migration reopen policy.
+The synthetic watcher is not a test of the actual panel application. Do not exercise the
 coordinator against an installed or signed-in user profile.
 
 Use two distinct approved **managed-capable** fixture builds (for example
@@ -91,7 +110,8 @@ runner-only and does not treat the old unmanaged stable binary as the baseline:
 
 Verify actual startup, same external port, different Hub instance, known bad
 digest leaving the previous Hub live, continued stdio without re-initialization,
-unchanged tools, and one persisted local inbox record. Separately test concurrent
+unchanged tools, and one persisted local inbox record. The runner script is
+not the native adapter/panel or rollback test. Separately test concurrent
 auto-start, busy drain, foreign listener, incompatible version, candidate
 failure/rollback, interrupted journal, receipt loss around switch, and recovery
 of more than one real registration. Test actual OMP and Antigravity profiles

@@ -3,6 +3,7 @@
 //! never calls discovery, heal or gc on the host machine.
 
 mod lifecycle;
+mod managed;
 
 use crate::router;
 use crate::state::AppState;
