@@ -170,6 +170,34 @@ pub async fn request_ndjson_ack(
     expected_id: Option<&str>,
     timeout: Duration,
 ) -> PipeDeliveryOutcome {
+    request_ndjson_ack_impl(socket_path, owner, frame, expected_id, None, timeout).await
+}
+
+/// Managed OMP native handoff: don't use the legacy ping/rebind ACK parser.
+pub async fn request_exact_omp_ack(
+    socket_path: &str,
+    owner: &ProcessOwner,
+    frame: &Value,
+    id: &str,
+    session: &str,
+    timeout: Duration,
+) -> PipeDeliveryOutcome {
+    request_ndjson_ack_impl(socket_path, owner, frame, Some(id), Some(session), timeout).await
+}
+
+fn confirms_exact_omp_ack(reply: &Value, id: &str, session: &str) -> bool {
+    reply["type"].as_str() == Some("ack") && reply["id"].as_str() == Some(id)
+        && reply["sessionId"].as_str() == Some(session) && reply["ok"].as_bool() == Some(true)
+}
+
+async fn request_ndjson_ack_impl(
+    socket_path: &str,
+    owner: &ProcessOwner,
+    frame: &Value,
+    expected_id: Option<&str>,
+    exact_session: Option<&str>,
+    timeout: Duration,
+) -> PipeDeliveryOutcome {
     let mut wrote = false;
     let fut = async {
         #[cfg(windows)]
@@ -201,7 +229,7 @@ pub async fn request_ndjson_ack(
         if let Err(e) = writer.write_all(payload.as_bytes()).await {
             return PipeDeliveryOutcome {
                 ok: false,
-                kind: PipeOutcomeKind::PreNative,
+                kind: if exact_session.is_some() { PipeOutcomeKind::Unknown } else { PipeOutcomeKind::PreNative },
                 detail: format!("inbox write error: {e}"),
             };
         }
@@ -217,6 +245,17 @@ pub async fn request_ndjson_ack(
             let Ok(reply) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+            if let Some(session) = exact_session {
+                if expected_id.is_some_and(|id| confirms_exact_omp_ack(&reply, id, session)) {
+                    return PipeDeliveryOutcome {
+                        ok: true, kind: PipeOutcomeKind::Accepted,
+                        detail: "turn accepted for the exact OMP session".into(),
+                    };
+                }
+                // A generic rejection cannot establish that a started turn
+                // did not run. No follow-up injection/replay is attempted.
+                continue;
+            }
             if let Some(eid) = expected_id {
                 if let Some(rid) = reply.get("id").and_then(|v| v.as_str()) {
                     if rid != eid {
@@ -380,5 +419,27 @@ mod framing_tests {
             assert_eq!(line, expected);
         }
         assert_eq!(super::bounded_line(&mut input, &mut line, 4).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+
+#[cfg(test)]
+mod exact_omp_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn managed_omp_accepts_only_matching_explicit_ack() {
+        let yes = json!({"type":"ack","id":"m","sessionId":"s","ok":true});
+        assert!(confirms_exact_omp_ack(&yes, "m", "s"));
+        for reply in [
+            json!({"type":"pong","id":"m","sessionId":"s","ok":true}),
+            json!({"type":"ack","sessionId":"s","ok":true}),
+            json!({"type":"ack","id":"m","sessionId":"s"}),
+            json!({"type":"ack","id":"m","sessionId":"next","ok":true}),
+            json!({"type":"ack","id":"m","sessionId":"s","ok":false}),
+        ] {
+            assert!(!confirms_exact_omp_ack(&reply, "m", "s"));
+        }
     }
 }
