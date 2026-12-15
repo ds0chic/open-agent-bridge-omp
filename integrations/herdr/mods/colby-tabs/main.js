@@ -10,9 +10,9 @@ const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(
 const TAB_HEIGHT = 35;
 const EASE = { duration: 140, easing: "ease-out" };
 
-// "全部关闭": close-all.ps1 stops herdr-core, every OMP, the relay with the OAB registry,
-// then this window. exec starts it with no console window; closing the window is its last
-// step, so it may end together with the window.
+// "全部关闭": close-all.ps1 hands itself off outside this window, closes the window first
+// (an open window starts herdr-core again, and with it every parked OMP), then stops
+// herdr-core, every OMP and the relay with the OAB registry.
 function closeAll() {
   const script = `${appHome()}/mods/colby-tabs/close-all.ps1`.replace(/\//g, "\\");
   return exec("pwsh.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]);

@@ -6,7 +6,7 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `mods/colby-tabs` | 标签栏。右上角「全部关闭」按钮（确认后运行 `close-all.ps1`，无可见窗口）：`hc server stop`（会话停放，下次启动恢复 OMP），再结束残留 core、全部 `omp.exe`、relay 及 OAB registry(4999)，最后关闭 Herdr。日志在 `%TEMP%\herdr-close-all.log`。 |
+| `mods/colby-tabs` | 标签栏。右上角「全部关闭」按钮（确认后运行 `close-all.ps1`，无可见窗口）：脚本先脱离窗口单独运行，先关闭 Herdr 窗口（窗口开着会立刻重启 core 并恢复全部 OMP），再 `hc server stop`（会话停放，下次启动恢复 OMP），然后结束残留 core、全部 `omp.exe`、relay 及 OAB registry(4999)，复查到清空为止。日志在 `%TEMP%\herdr-close-all.log`。 |
 | `mods/colby-side` | Sheet 侧栏。Space 用官方标记和菜单；Agents 保留 Pinned、状态 → Space → Tab → 终端与 peek。侧栏底部监视 OAB registry，异常时显示 `N bridge`，并负责中继和角色协调。 |
 | `mods/colby-pane`、`mods/colby-pane-name` | Sheet pane 标题、悬停操作、双击重命名。 |
 | `mods/files-plus`、`mods/preview-plus` | 右侧栏共用一个 Files stack，保留文件树、Markdown/图片预览和已开预览复用。 |

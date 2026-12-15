@@ -1,5 +1,11 @@
 # Changes
 
+## 2026-12-16
+
+- 「全部关闭」left OMP running: with the window still open, Herdr started herdr-core again right after `hc server stop`, and the new core resumed every parked terminal with its OMP. `close-all.ps1` now starts a copy of itself through WMI (outside the window, no console), closes the window first, then stops core, OMP and the relay, and repeats the process check until nothing is left (up to 5 rounds).
+
+Verification: with the window open and 11 `omp.exe` running, the button's command line ended with 0 `omp.exe`, no herdr-core and no window 12 s later; log `left=0`. Not exercised: clicking the button itself (same command line).
+
 ## 2026-12-07
 
 Forked again from Herdr 0.1.20 `sheet-tabs`; its icons come from the shipped `sheet-tabs`, `tabs` and `pane` folders.
