@@ -117,7 +117,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let ws_connections = state.ws_clients.read().await.len();
     let surrogates = state.surrogates.read().await.len();
     let uptime_ms = (now_ms() - state.started_at_ms).max(0);
-    Json(json!({
+    let mut body = json!({
         "status": if state.drain.get().is_some_and(|d| !d.ready()) { "draining" } else { "ok" },
         "product": "open-agent-bridge",
         "protocolMajor": 2,
@@ -127,7 +127,11 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "wsConnections": ws_connections,
         "surrogates": surrogates,
         "httpMcpEndpoint": format!("{}/mcp", base.trim_end_matches('/')),
-    }))
+    });
+    if let Some(instance) = state.managed_instance.get() {
+        body["managedHub"] = json!({ "protocol": 1, "instanceId": instance });
+    }
+    Json(body)
 }
 
 async fn handle_list_agents(

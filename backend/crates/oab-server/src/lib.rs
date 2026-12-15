@@ -1,4 +1,6 @@
 mod drain;
+#[cfg(windows)]
+pub mod managed_hub;
 pub mod routes_api;
 pub mod routes_compat;
 pub mod routes_mcp;

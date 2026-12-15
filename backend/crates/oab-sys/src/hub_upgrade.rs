@@ -148,10 +148,14 @@ pub fn valid_digest(digest: &str) -> bool {
 }
 
 pub fn hash_file(path: &Path) -> io::Result<String> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let mut hash = Sha256::new();
-    let mut read = io::BufReader::new(file);
-    io::copy(&mut read, &mut hash)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        hash.update(&buffer[..n]);
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 

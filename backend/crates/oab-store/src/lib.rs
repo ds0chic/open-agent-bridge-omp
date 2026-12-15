@@ -8,7 +8,7 @@ use oab_protocol::compat::{
     ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState,
     ChannelMessage, ClientSessionMetadata,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -50,18 +50,30 @@ pub struct DshSessionRecord {
 pub struct BridgeStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    stable_schema: bool,
 }
 
 impl BridgeStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db_path = path.as_ref().to_path_buf();
+        Self::open_with_policy(path.as_ref(), false)
+    }
+
+    /// A live cutover has no migration budget. Both generations must use the
+    /// established schema and rollback reads the same, current WAL database.
+    pub fn open_rollback_compatible(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_policy(path.as_ref(), true)
+    }
+
+    fn open_with_policy(path: &Path, stable_schema: bool) -> Result<Self> {
+        let db_path = path.to_path_buf();
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = open_and_init(&db_path)?;
+        let conn = open_for_policy(&db_path, stable_schema)?;
         Ok(Self {
             db_path,
             conn: Mutex::new(conn),
+            stable_schema,
         })
     }
 
@@ -78,7 +90,7 @@ impl BridgeStore {
         match f(&guard) {
             Ok(v) => Ok(v),
             Err(e) if e.to_string().to_lowercase().contains("readonly database") => {
-                *guard = open_and_init(&self.db_path)?;
+                *guard = open_for_policy(&self.db_path, self.stable_schema)?;
                 f(&guard)
             }
             Err(e) => Err(e),
@@ -644,6 +656,23 @@ const ACTIVITY_DDL: &str = "
           idle_floor_ms INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (identity, client, session_id)
         );";
+
+fn open_for_policy(path: &Path, stable_schema: bool) -> Result<Connection> {
+    if !stable_schema {
+        return open_and_init(path);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let wal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let floor: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_activity') WHERE name='idle_floor_ms')",
+        [], |row| row.get(0),
+    )?;
+    anyhow::ensure!(version == 2 && wal.eq_ignore_ascii_case("wal") && floor,
+        "managed Hub upgrade requires the existing complete schema 2 WAL database; no migration was applied");
+    Ok(conn)
+}
 
 fn open_and_init(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;

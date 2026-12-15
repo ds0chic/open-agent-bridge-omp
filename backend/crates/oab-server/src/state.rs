@@ -146,6 +146,7 @@ impl Submission {
 
 pub struct AppState {
     pub(crate) drain: std::sync::OnceLock<Arc<crate::drain::Drain>>,
+    pub(crate) managed_instance: std::sync::OnceLock<Uuid>,
     pub store: Arc<BridgeStore>,
     pub connectors: Arc<ConnectorRegistry>,
     pub agents: RwLock<HashMap<String, RegistryEntry>>,
@@ -221,6 +222,7 @@ impl AppState {
         let (event_tx, _) = broadcast::channel(512);
         Arc::new(Self {
             drain: std::sync::OnceLock::new(),
+            managed_instance: std::sync::OnceLock::new(),
             store,
             connectors: Arc::new(ConnectorRegistry::new()),
             agents: RwLock::new(HashMap::new()),
