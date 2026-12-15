@@ -16,6 +16,9 @@ def stage(repo):
     s = f.read_text(encoding="utf-8")
     replacements = {
         "mod refresh;":"mod refresh;\nmod panel_qa;",
+        "    eframe::run_native(":'    eprintln!("panel-qa-stage: run-native");\n    eframe::run_native(',
+        'Box::new(move |cc| {':'Box::new(move |cc| {\n            eprintln!("panel-qa-stage: viewport-ready");',
+
         "self.state.ws_connected = connected;":"self.state.ws_connected = connected;\n                        panel_qa::connection(connected);",
         "        ui::render_app(":"        panel_qa::before_frame(&mut self.state, &self.action_tx);\n        ui::render_app(",
         "        self.toasts.show(&ctx);":"        self.toasts.show(&ctx);\n        panel_qa::after_frame(&self.state, &ctx);",
@@ -50,13 +53,18 @@ class Panel:
         self.dir=root/"owned-panel-frames"
         self.dir.mkdir()
         self.conversation=conversation
-        stderr=stack.enter_context((root/"panel.stderr").open("wb"))
-        self.child=subprocess.Popen([str(binary),"--backend-url",base,"--identity",identity],
-            env={**env,"OAB_PANEL_QA_DIR":str(self.dir),"OAB_PANEL_QA_CONVERSATION":conversation},
+        self.stderr_path=root/"panel.stderr"
+        stderr=stack.enter_context(self.stderr_path.open("wb"))
+        profile=root/"isolated-panel-profile"
+        profile.mkdir()
+        self.child=subprocess.Popen([str(binary),"--backend-url",base,"--identity",identity,"--view","workspace"],
+            env={**env,"USERPROFILE":str(profile),"HOME":str(profile),"APPDATA":str(profile),
+                 "OAB_PANEL_QA_DIR":str(self.dir),"OAB_PANEL_QA_CONVERSATION":conversation},
             cwd=root, stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=stderr)
         stack.callback(stop_owned,self.child)
         self.hwnd=None
         self.before_image=None
+        self.saw_owned_visible_window=False
 
     def window(self):
         cb=ctypes.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
@@ -79,6 +87,7 @@ class Panel:
         end=time.monotonic()+25
         while time.monotonic()<end and self.child.poll() is None:
             window=self.window()
+            self.saw_owned_visible_window |= bool(window)
             if window and record_path.is_file():
                 record=json.loads(record_path.read_bytes())
                 assert record["pid"]==self.child.pid and record["conversationId"]==self.conversation
@@ -95,6 +104,21 @@ class Panel:
                 print(f"panel-qa: {phase} actual rendered frame from owned panel pid={self.child.pid}, image_sha256={digest}",flush=True)
                 return
             time.sleep(.2)
+        with self.stderr_path.open("rb") as log:
+            log.seek(0,2)
+            size=log.tell()
+            log.seek(max(0,size-4096))
+            tail=log.read(4096).decode(errors="replace").lower()
+        tags={ "before-renderer":"panel-qa-stage: run-native",
+               "renderer-created":"panel-qa-stage: viewport-ready",
+               "graphics-context":"glutin", "opengl":"opengl", "wgl":"wgl",
+               "pixel-format":"pixel format", "video-driver":"driver",
+               "native-window":"window creation", "panic":"panicked at",
+               "access-denied":"access is denied" }
+        categories=[code for code, literal in tags.items() if literal in tail]
+        print(f"panel-qa diagnostic phase={phase} child_rc={self.child.poll()} "
+              f"owned_visible_seen={self.saw_owned_visible_window} stderr_bytes={size} "
+              f"categories={','.join(categories) or 'unclassified'}",flush=True)
         raise AssertionError(f"PANEL_UNAVAILABLE or reconnect failure: no owned visible window with {phase} render evidence")
 
 
