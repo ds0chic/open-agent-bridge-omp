@@ -62,8 +62,14 @@ class Omp:
         child_env = {k:v for k,v in env.items() if k.lower() in allow}
         child_env.update(HOME=str(home),USERPROFILE=str(home),APPDATA=str(home),
                          PI_CODING_AGENT_DIR=str(profile),PI_NO_TITLE="1")
-        stderr = stack.enter_context((root / "omp.stderr").open("wb"))
-        self.child = subprocess.Popen([str(executable),"--mode","rpc","--no-tools","--no-extensions",
+        self.stderr_path = root / "omp.stderr"
+        stderr = stack.enter_context(self.stderr_path.open("wb"))
+        self.notice_count = 0
+        self.ready = threading.Event()
+        # OMP v19.6.0 rejects --no-tools together with --trusted-extension.
+        # Permit only the read builtin, with an empty fixture workspace and
+        # a local model that never requests tools.
+        self.child = subprocess.Popen([str(executable),"--mode","rpc","--no-ui","--tools","read","--no-extensions",
             "--trusted-extension",str(extension),"--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
             encoding="utf-8",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
         child = self.child
@@ -80,7 +86,16 @@ class Omp:
         def drain():
             try:
                 for line in child.stdout:
-                    self.frames.put(json.loads(line),timeout=3)
+                    try:
+                        frame = json.loads(line)
+                    except ValueError:
+                        if not self.ready.is_set() and self.notice_count < 8 and len(line) <= 2048:
+                            self.notice_count += 1
+                            continue
+                        break
+                    if isinstance(frame,dict) and frame.get("type")=="ready":
+                        self.ready.set()
+                    self.frames.put(frame,timeout=3)
             except (ValueError, queue.Full):
                 pass
             try:
@@ -89,6 +104,30 @@ class Omp:
                 pass
         threading.Thread(target=drain,daemon=True).start()
 
+    def diagnostics(self, stage):
+        # Whitelist failure categories rather than copy arbitrary stderr,
+        # environment, auth stores, model prompts, or external text to logs.
+        with self.stderr_path.open("rb") as log:
+            log.seek(0,2)
+            size = log.tell()
+            log.seek(max(0,size-4096))
+            tail = log.read(4096).decode(errors="replace").lower()
+        patterns = {
+            "extension-argument-conflict":"--no-tools cannot be combined",
+            "unknown-option":"unknown option",
+            "unresolved-model":"model not found",
+            "no-model":"no model",
+            "extension-load":"failed to load extension",
+            "extension-discovery":"trusted extension",
+            "local-endpoint-connect":"econnrefused",
+            "profile-parse":"models.yml",
+            "access-denied":"access is denied",
+        }
+        matched = [code for code, snippet in patterns.items() if snippet in tail]
+        print(f"genuine-omp diagnostic stage={stage} child_rc={self.child.poll()} "
+              f"pre_ready_non_json={self.notice_count} stderr_bytes={size} categories={','.join(matched) or 'unclassified'}",
+              flush=True)
+
     def receive(self, predicate, stage):
         end = time.monotonic()+15
         while time.monotonic()<end:
@@ -96,9 +135,12 @@ class Omp:
                 frame = self.frames.get(timeout=max(.01,end-time.monotonic()))
             except queue.Empty:
                 break
-            assert isinstance(frame,dict), f"genuine OMP RPC closed at {stage}"
+            if not isinstance(frame,dict):
+                self.diagnostics(stage)
+                raise AssertionError(f"genuine OMP RPC closed at {stage}")
             if predicate(frame):
                 return frame
+        self.diagnostics(stage)
         raise AssertionError(f"genuine OMP timeout at {stage}")
 
     def rpc(self, command):
@@ -106,7 +148,9 @@ class Omp:
         self.child.stdin.write(json.dumps({"id":idx,"type":command})+"\n")
         self.child.stdin.flush()
         frame = self.receive(lambda f:f.get("type")=="response" and f.get("id")==idx, command)
-        assert frame.get("success") is True, f"genuine OMP refused {command}"
+        if frame.get("success") is not True:
+            self.diagnostics(command)
+            raise AssertionError(f"genuine OMP refused {command}")
         return frame["data"]
 
     def route(self, http, first):
@@ -128,6 +172,7 @@ class Omp:
                     self.aid=reg["agentId"]
                     return
             time.sleep(.2)
+        self.diagnostics("native-route")
         raise AssertionError("no native WS route for genuine OMP pid/SID")
 
     def deliver(self, http, markers):
@@ -147,4 +192,5 @@ class Omp:
                     assert self.child.poll() is None
                     return
             time.sleep(.2)
+        self.diagnostics("native-terminal")
         raise AssertionError("genuine OMP terminal receipt and unique settled transcript entry not both proven")
