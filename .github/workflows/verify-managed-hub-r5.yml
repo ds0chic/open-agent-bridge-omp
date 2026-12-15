@@ -1,0 +1,86 @@
+name: Managed Hub Windows vacancy verification
+
+on:
+  push:
+    branches: [verify/oab-managed-hub-r5]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-hub-windows-verification
+  cancel-in-progress: false
+
+jobs:
+  windows-managed-hub:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_SHA: b912c130be6dc461cd14694cf6227f79ffc716ea
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify wrapper, source and native runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Expected hosted Windows x64' }
+          $parent = git rev-parse 'HEAD^'
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $env:SOURCE_SHA) { throw 'Unexpected audited source parent' }
+          $paths = @(git diff --name-only $env:SOURCE_SHA HEAD)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 1 -or $paths[0] -ne '.github/workflows/verify-managed-hub-r5.yml') { throw 'Wrapper changes audited source' }
+          Write-Host "Source: $env:SOURCE_SHA; run wrapper: $env:GITHUB_SHA"
+
+      - name: Record native Rust toolchain
+        run: |
+          rustc +stable -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable Rust unavailable' }
+          cargo +stable clippy --version
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable Clippy unavailable' }
+
+      - name: Build Windows backend and test targets
+        working-directory: backend
+        run: cargo +stable build --locked --workspace --all-targets
+
+      - name: Run Windows backend tests
+        working-directory: backend
+        run: cargo +stable test --locked --workspace --all-targets --no-fail-fast
+
+      - name: Check Windows backend with Clippy
+        working-directory: backend
+        run: cargo +stable clippy --locked --workspace --all-targets
+
+      - name: Build Windows optimized Hub fixture
+        working-directory: backend
+        run: cargo +stable build --locked --release --bin oab-server
+
+      - name: Isolated native Windows two-image Hub and stable stdio smoke
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'backend/target'
+          $oab = Join-Path $root 'debug/oab.exe'
+          $baseline = Join-Path $root 'debug/oab-server.exe'
+          $candidate = Join-Path $root 'release/oab-server.exe'
+          $baseHash = (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash.ToLowerInvariant()
+          $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Fixture debug Hub: $baseHash; fixture optimized Hub: $candidateHash"
+          py -3 scripts/verify-managed-hub.py --oab $oab --baseline $baseline --baseline-sha256 $baseHash --candidate $candidate --candidate-sha256 $candidateHash
+          if ($LASTEXITCODE -ne 0) { throw 'Managed Hub smoke failed' }
+
+      - name: Record acceptance boundaries
+        if: always()
+        run: |
+          @'
+          This one-job workflow validates the r5 backend on hosted Windows x64: native build/tests/Clippy, bind-refusal fixture and two-image smoke.
+          Frontend and OMP extension files and their dependencies are unchanged from r4, whose prior Windows job passed those checks: https://github.com/ds0chic/open-agent-bridge-omp/actions/runs/49635967745/job/152869591582.
+          The two-image smoke uses managed-capable builds from one source tree, not a prior public binary.
+          Actual OMP native turn continuity across the Hub cut, Windows staged-candidate failure/rollback and journal interruption recovery, and the real panel GUI reconnect remain distinct release gates.
+          This workflow does not create artifacts for release, tags, releases, installs or deployments.
+          '@ >> $env:GITHUB_STEP_SUMMARY
