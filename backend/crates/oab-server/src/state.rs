@@ -476,8 +476,10 @@ impl AppState {
         }
         {
             let mut aws = self.agent_ws.write().await;
+            let mut bindings = self.managed_ws_bindings.write().await;
             for id in ids {
                 aws.remove(id);
+                bindings.remove(id);
             }
         }
         {
@@ -579,7 +581,8 @@ impl AppState {
     pub async fn list_agents_enriched(&self, filter: &AgentQuery) -> Vec<RegistryEntry> {
         let entries: Vec<RegistryEntry> = self.observed_agents().await.values().cloned().collect();
         let ws_only = filter.transport.as_deref() == Some("ws");
-        let proofs = if ws_only {
+        let managed = self.drain.get().is_some();
+        let proofs = if ws_only || managed {
             HashMap::new()
         } else {
             self.mount_snapshot(entries.iter().map(|e| &e.registration)
@@ -624,7 +627,12 @@ impl AppState {
                 || !self.agent_ws.read().await.contains_key(&reg.agent_id)) {
                 continue;
             }
-            let (ws_conn, live) = if reg.url == SURROGATE_URL {
+            let managed_unsupported = managed && (reg.url == SURROGATE_URL || reg.url == "dsh://ws"
+                || (reg.entry_type.as_deref() == Some("client")
+                    && !reg.session.as_ref().is_some_and(|s| s.client == "omp")));
+            let (ws_conn, live) = if managed_unsupported {
+                (false, false)
+            } else if reg.url == SURROGATE_URL {
                 let presence = proofs.get(&reg.agent_id).copied().unwrap_or(Presence::Unknown);
                 let dormant = asleep(&entry);
                 if let Some(l) = entry.lifecycle.as_mut() {
@@ -1148,8 +1156,18 @@ impl AppState {
                     if let Some(tx) = clients.get(&binding.connection) {
                         let key = crate::drain::NativeReceipt::for_message(msg)
                             .ok_or_else(|| anyhow::anyhow!("managed live delivery requires an explicit attempt"))?;
-                        let proof = drain.reserve_native(&key).ok_or_else(|| anyhow::anyhow!(
-                            "managed Hub native handoff limit reached or attempt already active; no new handoff"))?;
+                        let proof = match drain.reserve_native(&key) {
+                            Ok(proof) => proof,
+                            Err(crate::drain::NativeReservationError::AlreadyPending) =>
+                                anyhow::bail!("managed Hub already holds this exact attempt; no duplicate handoff"),
+                            Err(crate::drain::NativeReservationError::Unavailable) => {
+                                drop(clients);
+                                drop(agents);
+                                drop(bindings);
+                                drop(routes);
+                                return self.reject_managed_route(msg, to_id, "managed Hub cannot reserve another native receipt");
+                            }
+                        };
                         frame["managedReceipt"] = json!({
                             "proof":proof.to_string(), "nativeSessionId":binding.session,
                             "instanceId":self.managed_instance.get().map(Uuid::to_string),

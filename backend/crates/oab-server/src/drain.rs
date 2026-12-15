@@ -53,6 +53,12 @@ struct State {
     pending: HashMap<NativeReceipt, uuid::Uuid>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum NativeReservationError {
+    Unavailable,
+    AlreadyPending,
+}
+
 pub(crate) struct Drain {
     state: Mutex<State>,
     phase: watch::Sender<Phase>,
@@ -123,16 +129,19 @@ impl Drain {
         Some(Permit { owner: self.clone(), kind: Kind::Work })
     }
 
-    pub(crate) fn reserve_native(&self, key: &NativeReceipt) -> Option<uuid::Uuid> {
+    pub(crate) fn reserve_native(&self, key: &NativeReceipt) -> Result<uuid::Uuid, NativeReservationError> {
         let mut state = self.state.lock().expect("drain mutex");
+        if state.pending.contains_key(key) {
+            return Err(NativeReservationError::AlreadyPending);
+        }
         if !matches!(state.phase, Phase::Ready | Phase::Draining) || state.work == 0
-            || state.pending.len() >= MAX_PENDING_NATIVE || state.pending.contains_key(key)
+            || state.pending.len() >= MAX_PENDING_NATIVE
         {
-            return None;
+            return Err(NativeReservationError::Unavailable);
         }
         let proof = uuid::Uuid::new_v4();
         state.pending.insert(key.clone(), proof);
-        Some(proof)
+        Ok(proof)
     }
 
     /// Release only for a handoff which definitively did not enter a queue.
@@ -266,7 +275,7 @@ mod tests {
         let work = gate.enter(Kind::Work).unwrap();
         let key = NativeReceipt::for_message(&msg).unwrap();
         let proof = gate.reserve_native(&key).unwrap();
-        assert!(gate.reserve_native(&key).is_none());
+        assert_eq!(gate.reserve_native(&key), Err(NativeReservationError::AlreadyPending));
         drop(work);
         let mut phase = gate.phase.subscribe();
         let ctrl = gate.clone();
@@ -296,7 +305,7 @@ mod tests {
         let key = NativeReceipt::for_message(&msg).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.try_send("existing event").unwrap();
-        assert!(gate.reserve_native(&key).is_some());
+        assert!(gate.reserve_native(&key).is_ok());
         assert!(matches!(tx.try_send("delivery"), Err(tokio::sync::mpsc::error::TrySendError::Full(_))));
         gate.reject_native(&key);
         assert!(gate.state.lock().unwrap().pending.is_empty());
