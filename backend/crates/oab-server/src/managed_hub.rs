@@ -83,12 +83,12 @@ pub fn enable(state: &Arc<AppState>, startup: Startup) -> Result<()> {
             return;
         }
         state.drain.get().expect("managed gate").activate();
-        serve_control(state, pipe, instance.id).await;
+        serve_control(state, pipe, instance.id, &journal).await;
     });
     Ok(())
 }
 
-async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance: Uuid) {
+async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance: Uuid, journal: &Path) {
     loop {
         if let Err(err) = pipe.connect().await {
             tracing::warn!("managed Hub control pipe closed: {err}");
@@ -100,10 +100,22 @@ async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance
             oab_sys::pipe_io::bounded_line(&mut reader, &mut line, MAX_CONTROL).await?;
             serde_json::from_str::<DrainRequest>(&line).map_err(io::Error::from)
         }).await;
-        let accepted = if matches!(request, Ok(Ok(request)) if request.drain_instance == instance) {
-            state.drain.get().expect("managed gate").close_when_idle(DRAIN_BUDGET).await
-        } else {
-            false
+        let (accepted, stop) = match request {
+            Ok(Ok(request)) if request.drain_instance == instance => {
+                let gate = state.drain.get().expect("managed gate");
+                match request.reservation {
+                    None => (gate.status() == "ok", false),
+                    Some(reservation) => {
+                        let live_reservation = hub_upgrade::read_optional::<hub_upgrade::Deployment>(journal)
+                            .ok().flatten().and_then(|d| d.pending)
+                            .is_some_and(|r| r.instance.to_string() == reservation
+                                && r.coordinator.is_current(r.coordinator.pid));
+                        let stop = live_reservation && gate.close_when_idle(DRAIN_BUDGET).await;
+                        (stop, stop)
+                    }
+                }
+            }
+            _ => (false, false),
         };
         let mut reply = serde_json::to_vec(&DrainReply { accepted }).expect("serialize drain result");
         reply.push(b'\n');
@@ -113,7 +125,7 @@ async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance
             let _ = tokio::time::timeout(Duration::from_millis(200), pipe.read(&mut [0])).await;
         }
         let _ = pipe.disconnect();
-        if accepted {
+        if stop {
             if !state.drain.get().expect("managed gate").wait_for_sockets(Duration::from_millis(650)).await {
                 tracing::warn!("managed Hub is closing remaining watcher sockets");
             }

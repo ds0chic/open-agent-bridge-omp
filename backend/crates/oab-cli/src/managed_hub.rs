@@ -295,7 +295,7 @@ pub(crate) async fn upgrade(url: &str, db: Option<&Path>, binary: &Path, sha: &s
     let old_instance = target.check_live(&health, &old)?;
     let old_exit = ProcessExit::open(&old_instance.owner)?;
     let reserved = reserve(&target, &mut deployment, candidate, false)?;
-    match hub_upgrade::request_drain(&old_instance).await {
+    match hub_upgrade::request_control(&old_instance, Some(reserved.instance)).await {
         Ok(reply) if !reply.accepted => {
             let live = target.health().await?.context("old Hub disappeared after refusing drain")?;
             ensure!(live["status"] == "ok" && target.check_live(&live, &old)?.id == old_instance.id,
@@ -343,7 +343,9 @@ pub(crate) async fn recover(url: &str, db: Option<&Path>) -> Result<()> {
             // Recovery never signals a live process. Clear a prepared record
             // only when the prior active instance is still demonstrably healthy.
             ensure!(health["status"] == "ok", "wait for the recorded Hub to finish closing");
-            target.check_live(&health, old)?;
+            let instance = target.check_live(&health, old)?;
+            ensure!(hub_upgrade::request_control(&instance, None).await?.accepted,
+                "the original Hub did not confirm it is still accepting work");
             deployment.pending = None;
             target.journal(&deployment)?;
             println!("Previous managed Hub is still serving; cleared interrupted upgrade.");
@@ -382,10 +384,10 @@ mod tests {
             artifact: a.clone(),
         };
         let ok = serde_json::json!({"status":"ok","version":"2.1.0",
-            "managedHub":{"protocol": FORMAT,"instanceId": instance.id}});
+            "managedHub":{"protocol": FORMAT,"instanceId": instance.id.to_string()}});
         assert!(verify_health(&ok, &instance, &a).is_ok());
         let mut wrong = ok.clone();
-        wrong["managedHub"]["instanceId"] = serde_json::json!(Uuid::new_v4());
+        wrong["managedHub"]["instanceId"] = serde_json::json!(Uuid::new_v4().to_string());
         assert!(verify_health(&wrong, &instance, &a).is_err());
         assert!(verify_health(&ok, &instance, &Artifact { sha256:"b".repeat(64), ..a }).is_err());
     }

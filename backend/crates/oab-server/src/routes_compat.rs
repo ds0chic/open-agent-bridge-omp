@@ -129,7 +129,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "httpMcpEndpoint": format!("{}/mcp", base.trim_end_matches('/')),
     });
     if let Some(instance) = state.managed_instance.get() {
-        body["managedHub"] = json!({ "protocol": 1, "instanceId": instance });
+        body["managedHub"] = json!({ "protocol": 1, "instanceId": instance.to_string() });
     }
     Json(body)
 }

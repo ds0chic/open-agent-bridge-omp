@@ -45,6 +45,7 @@ pub struct Artifact {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reservation {
     pub coordinator: ProcessOwner,
+    #[serde(with = "instance_id")]
     pub instance: Uuid,
     pub artifact: Artifact,
     pub initialize_db: bool,
@@ -61,6 +62,7 @@ pub struct Deployment {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instance {
     pub owner: ProcessOwner,
+    #[serde(with = "instance_id")]
     pub id: Uuid,
     pub artifact: Artifact,
 }
@@ -76,7 +78,25 @@ pub struct PackageInfo {
 
 #[derive(Serialize, Deserialize)]
 pub struct DrainRequest {
+    #[serde(with = "instance_id")]
     pub drain_instance: Uuid,
+    /// A missing reservation is a read-only readiness check ordered behind
+    /// any earlier request on this instance's private control pipe.
+    pub reservation: Option<String>,
+}
+
+mod instance_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use uuid::Uuid;
+
+    pub fn serialize<S: Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Uuid::parse_str(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -296,12 +316,15 @@ impl ProcessExit {
     }
 }
 
-pub async fn request_drain(instance: &Instance) -> io::Result<DrainReply> {
+pub async fn request_control(instance: &Instance, reservation: Option<Uuid>) -> io::Result<DrainReply> {
     let exchange = async {
         let mut pipe = crate::pipe_io::open_pipe_with_retry(
             &pipe_name(instance.id), &instance.owner, Duration::from_millis(350),
         ).await?;
-        let mut request = serde_json::to_vec(&DrainRequest { drain_instance: instance.id })?;
+        let mut request = serde_json::to_vec(&DrainRequest {
+            drain_instance: instance.id,
+            reservation: reservation.map(|id| id.to_string()),
+        })?;
         request.push(b'\n');
         pipe.write_all(&request).await?;
         let mut line = String::new();
