@@ -1,6 +1,8 @@
 pub mod antigravity;
 pub mod codex_wrap;
 mod launch;
+#[cfg(windows)]
+mod managed_hub;
 pub mod mcp_stdio;
 pub mod setup;
 
@@ -38,6 +40,29 @@ enum Commands {
         port: Option<u16>,
         #[arg(long, env = "OAB_DB")]
         db: Option<PathBuf>,
+        /// Enroll a stopped loopback Hub in Windows Dev managed upgrades.
+        #[cfg(windows)]
+        #[arg(long, requires = "hub_sha256")]
+        managed_hub: bool,
+        /// Verified SHA-256 of the installed sibling oab-server executable.
+        #[cfg(windows)]
+        #[arg(long, requires = "managed_hub")]
+        hub_sha256: Option<String>,
+    },
+    /// Replace only an enrolled loopback Hub with a verified local executable.
+    #[cfg(windows)]
+    UpgradeHub {
+        #[arg(long, default_value_t = oab_protocol::default_backend_url())]
+        backend_url: String,
+        #[arg(long, env = "OAB_DB")]
+        db: Option<PathBuf>,
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        binary: Option<PathBuf>,
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        sha256: Option<String>,
+        /// Recover an interrupted managed transition without replaying a message.
+        #[arg(long)]
+        recover: bool,
     },
     /// Stop the running backend server
     Down {
@@ -356,6 +381,10 @@ async fn ensure_backend(client: &reqwest::Client, base: &str, auto_start: bool, 
              else { host.parse().map_err(|_| anyhow::anyhow!("Backend {base} is unreachable"))? };
     anyhow::ensure!(auto_start && ip.is_loopback() && url.scheme() == "http" && url.path() == "/", "Backend {base} is unreachable");
     let port = url.port_or_known_default().ok_or_else(|| anyhow::anyhow!("Missing backend port"))?;
+    #[cfg(windows)]
+    if managed_hub::start_if_configured(base, db.as_deref()).await? {
+        return Ok(());
+    }
     let make_cmd = |flags: u32| {
         let mut cmd = std::process::Command::new(sibling_bin("oab-server"));
         cmd.args(["--port", &port.to_string(), "--host", &ip.to_string(), "--headless"]);
@@ -778,7 +807,30 @@ pub async fn run_cli() -> Result<()> {
             backend_url,
             port,
             db,
-        } => cmd_up(&backend_url, port, db).await,
+            #[cfg(windows)]
+            managed_hub,
+            #[cfg(windows)]
+            hub_sha256,
+        } => {
+            #[cfg(windows)]
+            if managed_hub {
+                return self::managed_hub::bootstrap(
+                    &backend_url, port, db.as_deref(), hub_sha256.as_deref().expect("clap requires digest"),
+                ).await;
+            }
+            cmd_up(&backend_url, port, db).await
+        }
+        #[cfg(windows)]
+        Commands::UpgradeHub { backend_url, db, binary, sha256, recover } => {
+            if recover {
+                managed_hub::recover(&backend_url, db.as_deref()).await
+            } else {
+                managed_hub::upgrade(
+                    &backend_url, db.as_deref(), binary.as_deref().expect("clap requires binary"),
+                    sha256.as_deref().expect("clap requires digest"),
+                ).await
+            }
+        }
         Commands::Down { backend_url } => cmd_down(&backend_url).await,
         Commands::Launch { adapter, identity, isolated } => launch::run(adapter, identity, isolated).await,
         Commands::Status { backend_url, identity, json } => cmd_status(&backend_url, &identity, json).await,
