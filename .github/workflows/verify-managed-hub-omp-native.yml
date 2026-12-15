@@ -1,0 +1,91 @@
+name: Managed Hub Windows vacancy verification
+
+on:
+  push:
+    branches: [verify/oab-managed-hub-omp-native]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-hub-windows-verification
+  cancel-in-progress: false
+
+jobs:
+  windows-managed-hub:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_SHA: 6abb77ac0c125c4720fd3c783c9b962cb98eb2a9
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify wrapper, source and native runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Expected hosted Windows x64' }
+          $parent = git rev-parse 'HEAD^'
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $env:SOURCE_SHA) { throw 'Unexpected audited source parent' }
+          $paths = @(git diff --name-only $env:SOURCE_SHA HEAD)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 1 -or '.github/workflows/verify-managed-hub-omp-native.yml' -notin $paths) { throw 'Wrapper changes audited source' }
+          Write-Host "Source: $env:SOURCE_SHA; run wrapper: $env:GITHUB_SHA"
+
+      - name: Record native Rust toolchain
+        run: |
+          rustc +stable -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable Rust unavailable' }
+          cargo +stable clippy --version
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable Clippy unavailable' }
+
+      - name: Build debug Hub and adapter for the diagnostic
+        working-directory: backend
+        run: cargo +stable build --locked --bin oab --bin oab-server
+
+      - name: Build Windows optimized Hub fixture
+        working-directory: backend
+        run: cargo +stable build --locked --release --bin oab-server
+
+      - name: Verify pinned official OMP Windows x64 executable
+        run: |
+          $omp = Join-Path $env:RUNNER_TEMP 'omp-v19.6.0.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash.ToLowerInvariant() -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP asset digest mismatch' }
+          $version = & $omp --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|[^0-9.])19[.]6[.]0([^0-9.]|$)') { throw 'OMP version verification failed' }
+
+          & $omp --mode rpc --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'OMP RPC help exited unsuccessfully' }
+          Write-Host 'Pinned OMP RPC help exited successfully; the actual fixture exercises the explicit argv.'
+
+      - name: Genuine OMP Windows native receipts across Hub transition
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'backend/target'
+          $oab = Join-Path $root 'debug/oab.exe'
+          $baseline = Join-Path $root 'debug/oab-server.exe'
+          $candidate = Join-Path $root 'release/oab-server.exe'
+          $baseHash = (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash.ToLowerInvariant()
+          $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Fixture debug Hub: $baseHash; fixture optimized Hub: $candidateHash"
+          py -3 -u scripts/verify-managed-hub.py --oab $oab --baseline $baseline --baseline-sha256 $baseHash --candidate $candidate --candidate-sha256 $candidateHash --genuine-omp (Join-Path $env:RUNNER_TEMP "omp-v19.6.0.exe")
+          if ($LASTEXITCODE -ne 0) { throw 'Managed Hub smoke failed' }
+
+      - name: Record acceptance boundaries
+        if: always()
+        run: |
+          @'
+          This diagnostic rebuilds unchanged r5 Rust product sources for the isolated two-image smoke only. The prior r5 job passed 149 Rust tests and Clippy: https://github.com/ds0chic/open-agent-bridge-omp/actions/runs/49638404002/job/152878278496.
+          Frontend and OMP extension files and their dependencies are unchanged from r4, whose prior Windows job passed those checks: https://github.com/ds0chic/open-agent-bridge-omp/actions/runs/49635967745/job/152869591582.
+          The two-image smoke uses managed-capable builds from one source tree, not a prior public binary.
+          Genuine OMP uses a pinned executable and a disposable local model. Windows rollback/interruption and actual panel GUI reconnect are separate release gates.
+          This workflow does not create artifacts for release, tags, releases, installs or deployments.
+          '@ >> $env:GITHUB_STEP_SUMMARY
