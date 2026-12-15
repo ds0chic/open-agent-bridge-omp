@@ -863,6 +863,9 @@ impl AppState {
         if let Some(to_id) = msg.to_agent_id.as_deref() {
             let surr = self.surrogates.read().await.get(to_id).cloned();
             if let Some(surr) = surr {
+                if self.drain.get().is_some() {
+                    return self.reject_managed_route(msg, to_id, "surrogate delivery is not supported by the managed Hub preview");
+                }
                 if !self.prepare_surrogate_delivery(&surr, msg, to_id).await? {
                     return Ok(ChannelDeliveryState::Failed);
                 }
@@ -885,6 +888,9 @@ impl AppState {
             let identity = message_identity(msg);
             let dsh_ws_id = self.live_dsh_owner(to_id, identity).await;
             if let Some(ws_id) = dsh_ws_id {
+                if self.drain.get().is_some() {
+                    return self.reject_managed_route(msg, to_id, "DSH delivery is not supported by the managed Hub preview");
+                }
                 let tx = self.ws_clients.read().await.get(&ws_id).cloned();
                 let frame = json!({
                     "type": "deliver",
@@ -920,6 +926,7 @@ impl AppState {
             }
             return self.push_to_agent(msg, to_id, route).await;
         }
+        anyhow::ensure!(self.drain.get().is_none(), "untargeted live delivery is not supported by the managed Hub preview");
         // Legacy V1 untargeted events have no per-session target. Exclude
         // a mixed WS as a whole rather than leak a broadcast into a sleeper.
         let identity = message_identity(msg);
@@ -933,6 +940,20 @@ impl AppState {
             .map(|(id, _)| id.clone()).collect());
         self.publish(identity, audience, "channel.message", json!(msg));
         Ok(ChannelDeliveryState::Queued)
+    }
+
+    fn reject_managed_route(&self, msg: &ChannelMessage, to_id: &str, why: &str) -> anyhow::Result<ChannelDeliveryState> {
+        self.record_and_broadcast_ack(ChannelAck {
+            conversation_id: msg.conversation_id.clone(),
+            message_id: msg.message_id.clone(),
+            state: ChannelDeliveryState::Failed,
+            actor_id: to_id.to_owned(),
+            actor_type: "bridge".into(),
+            timestamp: now_ms(),
+            detail: Some(format!("{PRE_NATIVE_FAILURE} {why}")),
+            attempt_count: msg.attempt_count,
+        })?;
+        Ok(ChannelDeliveryState::Failed)
     }
 
     /// Recheck the exact mount immediately before its delivery receipt. A
@@ -1082,8 +1103,23 @@ impl AppState {
             data: json!(msg),
         })
         .to_string();
-        if tx.is_some_and(|tx| tx.try_send(frame).is_ok()) {
-            return Ok(ChannelDeliveryState::Queued);
+        if let Some(tx) = tx {
+            if let Some(drain) = self.drain.get() {
+                if route != Route::NativeOnly {
+                    return self.reject_managed_route(msg, to_id, "unverified live delivery is not supported by the managed Hub preview");
+                }
+                let key = crate::drain::NativeReceipt::for_message(msg)
+                    .ok_or_else(|| anyhow::anyhow!("managed live delivery requires an explicit attempt"))?;
+                // Register before queue insertion: a fast client can ACK immediately.
+                anyhow::ensure!(drain.reserve_native(&key),
+                    "managed Hub native handoff limit reached or attempt already active; no new handoff");
+                if tx.try_send(frame).is_ok() {
+                    return Ok(ChannelDeliveryState::Queued);
+                }
+                drain.reject_native(&key);
+            } else if tx.try_send(frame).is_ok() {
+                return Ok(ChannelDeliveryState::Queued);
+            }
         }
         if route == Route::NativeOnly || self.store.known_dsh_session(to_id)? {
             // The session disconnected between the liveness check and this push.

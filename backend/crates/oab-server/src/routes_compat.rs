@@ -344,7 +344,7 @@ async fn handle_ack_message(
             .into_response();
     }
     let ack = ChannelAck {
-        conversation_id: msg.conversation_id,
+        conversation_id: msg.conversation_id.clone(),
         message_id: req.message_id,
         state: req.state,
         actor_id,
@@ -357,6 +357,11 @@ async fn handle_ack_message(
         Ok(r) => r,
         Err(e) => return internal(e),
     };
+    if created && saved.actor_type == "client" {
+        if let Some(drain) = state.drain.get() {
+            drain.persisted_native(&msg, &saved);
+        }
+    }
     if created {
         if let Err(e) = state.publish_ack(&saved) {
             return (
