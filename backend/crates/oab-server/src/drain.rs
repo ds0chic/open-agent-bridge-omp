@@ -1,7 +1,7 @@
 //! Managed-Hub admission. Keep the state check and permit acquisition under
 //! one short lock so accepted work cannot fall through the drain boundary.
 use oab_protocol::compat::{is_unknown_failure, ChannelAck, ChannelDeliveryState, ChannelMessage};
-use std::{collections::HashSet, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
 
 use tokio::{sync::{watch, Notify}, time::{timeout_at, Instant}};
 
@@ -50,7 +50,7 @@ struct State {
     work: usize,
     receipts: usize,
     sockets: usize,
-    pending: HashSet<NativeReceipt>,
+    pending: HashMap<NativeReceipt, uuid::Uuid>,
 }
 
 pub(crate) struct Drain {
@@ -67,7 +67,7 @@ pub(crate) struct Permit {
 impl Drain {
     fn with_phase(phase: Phase) -> Self {
         Self {
-            state: Mutex::new(State { phase, work: 0, receipts: 0, sockets: 0, pending: HashSet::new() }),
+            state: Mutex::new(State { phase, work: 0, receipts: 0, sockets: 0, pending: HashMap::new() }),
             phase: watch::channel(phase).0,
             changed: Notify::new(),
         }
@@ -123,26 +123,40 @@ impl Drain {
         Some(Permit { owner: self.clone(), kind: Kind::Work })
     }
 
-    pub(crate) fn reserve_native(&self, key: &NativeReceipt) -> bool {
+    pub(crate) fn reserve_native(&self, key: &NativeReceipt) -> Option<uuid::Uuid> {
         let mut state = self.state.lock().expect("drain mutex");
-        (matches!(state.phase, Phase::Ready | Phase::Draining) && state.work != 0)
-            && state.pending.len() < MAX_PENDING_NATIVE && state.pending.insert(key.clone())
+        if !matches!(state.phase, Phase::Ready | Phase::Draining) || state.work == 0
+            || state.pending.len() >= MAX_PENDING_NATIVE || state.pending.contains_key(key)
+        {
+            return None;
+        }
+        let proof = uuid::Uuid::new_v4();
+        state.pending.insert(key.clone(), proof);
+        Some(proof)
     }
 
     /// Release only for a handoff which definitively did not enter a queue.
     pub(crate) fn reject_native(&self, key: &NativeReceipt) {
-        if self.state.lock().expect("drain mutex").pending.remove(key) {
+        if self.state.lock().expect("drain mutex").pending.remove(key).is_some() {
             self.changed.notify_waiters();
         }
     }
 
+    /// An opaque proof travels only in the direct outbound WS frame to the
+    /// exact reserved native route, not in message history or watcher events.
+    pub(crate) fn owns_native(&self, msg: &ChannelMessage, proof: uuid::Uuid) -> bool {
+        NativeReceipt::for_message(msg).is_some_and(|key| {
+            self.state.lock().expect("drain mutex").pending.get(&key) == Some(&proof)
+        })
+    }
+
     /// Call strictly after persisting a terminal ACK from the approved route.
-    pub(crate) fn persisted_native(&self, msg: &ChannelMessage, ack: &ChannelAck) {
+    pub(crate) fn persisted_native(&self, msg: &ChannelMessage, ack: &ChannelAck, proof: uuid::Uuid) {
         if msg.message_id != ack.message_id || msg.conversation_id != ack.conversation_id
             || msg.to_agent_id.as_deref() != Some(ack.actor_id.as_str())
             || msg.attempt_count != ack.attempt_count
             || !matches!(ack.state, ChannelDeliveryState::DisplayedToClient | ChannelDeliveryState::Failed)
-            || is_unknown_failure(ack.detail.as_deref())
+            || is_unknown_failure(ack.detail.as_deref()) || !self.owns_native(msg, proof)
         {
             return;
         }
@@ -251,22 +265,22 @@ mod tests {
         let (msg, mut ack) = receipt_fixture();
         let work = gate.enter(Kind::Work).unwrap();
         let key = NativeReceipt::for_message(&msg).unwrap();
-        assert!(gate.reserve_native(&key));
-        assert!(!gate.reserve_native(&key));
+        let proof = gate.reserve_native(&key).unwrap();
+        assert!(gate.reserve_native(&key).is_none());
         drop(work);
         let mut phase = gate.phase.subscribe();
         let ctrl = gate.clone();
         let closer = tokio::spawn(async move { ctrl.close_when_idle(Duration::from_secs(2)).await });
         phase.wait_for(|p| *p == Phase::Draining).await.unwrap();
         ack.state = ChannelDeliveryState::DeliveredToBridge;
-        gate.persisted_native(&msg, &ack);
+        gate.persisted_native(&msg, &ack, proof);
         ack.state = ChannelDeliveryState::DisplayedToClient;
         ack.attempt_count = Some(1);
-        gate.persisted_native(&msg, &ack);
+        gate.persisted_native(&msg, &ack, proof);
         assert_eq!(gate.state.lock().unwrap().pending.len(), 1);
         let receipt_execution = gate.enter(Kind::Receipt).unwrap();
         ack.attempt_count = msg.attempt_count;
-        gate.persisted_native(&msg, &ack);
+        gate.persisted_native(&msg, &ack, proof);
         assert_eq!(gate.status(), "draining");
         drop(receipt_execution);
         assert!(closer.await.unwrap());
@@ -282,13 +296,13 @@ mod tests {
         let key = NativeReceipt::for_message(&msg).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.try_send("existing event").unwrap();
-        assert!(gate.reserve_native(&key));
+        assert!(gate.reserve_native(&key).is_some());
         assert!(matches!(tx.try_send("delivery"), Err(tokio::sync::mpsc::error::TrySendError::Full(_))));
         gate.reject_native(&key);
         assert!(gate.state.lock().unwrap().pending.is_empty());
 
         let (tx, rx2) = tokio::sync::mpsc::channel(1);
-        assert!(gate.reserve_native(&key));
+        let proof = gate.reserve_native(&key).unwrap();
         tx.try_send("delivery").unwrap();
         drop(rx2);
         drop(rx);
@@ -297,7 +311,7 @@ mod tests {
 
         ack.state = ChannelDeliveryState::Failed;
         ack.detail = Some("delivery_unknown: connector disconnected after handoff".into());
-        gate.persisted_native(&msg, &ack);
+        gate.persisted_native(&msg, &ack, proof);
         assert!(!gate.close_when_idle(Duration::from_millis(1)).await);
         assert_eq!(gate.status(), "ok");
         assert_eq!(gate.state.lock().unwrap().pending.len(), 1);

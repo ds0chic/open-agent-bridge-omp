@@ -78,7 +78,7 @@ pub fn enable(state: &Arc<AppState>, startup: Startup) -> Result<()> {
                         return Ok::<_, io::Error>(());
                     }
                     Ok(Some(d)) if d.format == hub_upgrade::FORMAT
-                        && d.pending.is_some_and(|r| r.instance == instance.id && r.artifact == instance.artifact) => {},
+                        && d.pending.as_ref().is_some_and(|r| r.instance == instance.id && r.artifact == instance.artifact) => {},
                     Ok(None) => {},
                     Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock) => {},
                     Err(e) => return Err(e),
