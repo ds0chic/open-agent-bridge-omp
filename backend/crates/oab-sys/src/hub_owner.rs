@@ -2,7 +2,7 @@
 //! removed, so a contender cannot lock a different inode during handoff.
 use std::{
     ffi::OsString,
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io,
     path::{Path, PathBuf},
 };
@@ -44,14 +44,8 @@ pub fn try_lease(path: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     let file = options.open(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "another OAB process owns this lease",
-        )),
-        Err(TryLockError::Error(e)) => Err(e),
-    }
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
 }
 
 pub fn writer_lease(db: &Path) -> io::Result<File> {

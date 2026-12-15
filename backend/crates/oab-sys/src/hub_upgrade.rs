@@ -27,7 +27,7 @@ use windows_sys::Win32::{
         },
         DACL_SECURITY_INFORMATION,
     },
-    Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+    Storage::FileSystem::{CreateDirectoryW, GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT},
     System::Threading::{GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
@@ -93,9 +93,18 @@ pub struct Layout {
 
 impl Layout {
     pub fn for_db(db: &Path) -> io::Result<Self> {
-        if !matches!(db.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        {
+        let drive = match db.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive),
+                _ => None,
+            },
+            _ => None,
+        };
+        // DRIVE_FIXED: exclude network mappings and removable workspaces.
+        if !drive.is_some_and(|drive| {
+            let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+            unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
+        }) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "managed Hub requires a local database path"));
         }
         let base = dirs::data_local_dir()

@@ -244,7 +244,12 @@ pub(crate) async fn bootstrap(url: &str, port: Option<u16>, db: Option<&Path>, s
 
 pub(crate) async fn start_if_configured(url: &str, db: Option<&Path>) -> Result<bool> {
     if port_for(url, None).is_err() { return Ok(false); }
-    let target = Target::new(url, None, db)?;
+    let target = match Target::new(url, None, db) {
+        Ok(target) => target,
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput) => return Ok(false),
+        Err(error) => return Err(error),
+    };
     if target.layout.deployment()?.is_none() { return Ok(false); }
     let _switch = try_lease(&target.layout.switch_lock).context("another Hub start or upgrade is in progress")?;
     let mut deployment = target.layout.deployment()?.context("managed Hub journal disappeared")?;
@@ -353,4 +358,35 @@ pub(crate) async fn recover(url: &str, db: Option<&Path>) -> Result<()> {
     launch(&target, &mut deployment, &reserved).await?;
     println!("Managed Hub recovered at {}.", target.base);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_fixed_loopback_http_urls_enable_the_managed_flow() {
+        assert_eq!(port_for("http://127.0.0.1:4999", None).unwrap(), 4999);
+        assert_eq!(port_for("http://localhost:4999/", Some(5002)).unwrap(), 5002);
+        assert!(port_for("http://127.0.0.1:0", None).is_err());
+        assert!(port_for("http://127.0.0.1:4999/mcp", None).is_err());
+        assert!(port_for("https://127.0.0.1:4999", None).is_err());
+    }
+
+    #[test]
+    fn readiness_requires_artifact_and_instance_not_only_a_healthy_version() {
+        let a = Artifact { sha256: "a".repeat(64), version: "2.1.0".into() };
+        let instance = Instance {
+            owner: ProcessOwner { pid: 42, proc_start: "test".into(), pid_domain: "test".into() },
+            id: Uuid::new_v4(),
+            artifact: a.clone(),
+        };
+        let ok = serde_json::json!({"status":"ok","version":"2.1.0",
+            "managedHub":{"protocol": FORMAT,"instanceId": instance.id}});
+        assert!(verify_health(&ok, &instance, &a).is_ok());
+        let mut wrong = ok.clone();
+        wrong["managedHub"]["instanceId"] = serde_json::json!(Uuid::new_v4());
+        assert!(verify_health(&wrong, &instance, &a).is_err());
+        assert!(verify_health(&ok, &instance, &Artifact { sha256:"b".repeat(64), ..a }).is_err());
+    }
 }

@@ -182,35 +182,23 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                 // the holder's close frees it for a reconnecting successor.
                 let taken = {
                     let mut map = state.agent_ws.write().await;
-                    if state.drain.get().is_some() {
-                        let registry = state.agents.read().await;
-                        if !registry.get(aid).is_some_and(|entry| entry.healthy
-                            && bound_identity(&entry.registration).is_some()) {
-                            drop(registry);
-                            drop(map);
-                            let _ = tx.try_send(json!({"type":"error","error":"Live bound registration required before identify"}).to_string());
-                            continue;
-                        }
-                        // Keep the registry read guard through the route insertion.
-                        let holder = map.get(aid).copied();
-                        let elsewhere = match holder {
-                            Some(id) if id != conn_id => state.ws_clients.read().await.contains_key(&id),
-                            _ => false,
-                        };
-                        if !elsewhere { map.insert(aid.to_string(), conn_id); }
-                        elsewhere
-                    } else {
-                        let held_elsewhere = match map.get(aid).copied() {
-                            Some(holder) if holder != conn_id => {
-                                state.ws_clients.read().await.contains_key(&holder)
-                            }
-                            _ => false,
-                        };
-                        if !held_elsewhere {
-                            map.insert(aid.to_string(), conn_id);
-                        }
-                        held_elsewhere
+                    let registry = if state.drain.get().is_some() { Some(state.agents.read().await) } else { None };
+                    if registry.as_ref().is_some_and(|agents| {
+                        !agents.get(aid).is_some_and(|entry| entry.healthy
+                            && bound_identity(&entry.registration).is_some())
+                    }) {
+                        let _ = tx.try_send(json!({"type":"error","error":"Live bound registration required before identify"}).to_string());
+                        continue;
                     }
+                    // When managed, keep the registry guard through the insertion.
+                    let held_elsewhere = match map.get(aid).copied() {
+                        Some(holder) if holder != conn_id => state.ws_clients.read().await.contains_key(&holder),
+                        _ => false,
+                    };
+                    if !held_elsewhere {
+                        map.insert(aid.to_string(), conn_id);
+                    }
+                    held_elsewhere
                 };
                 if taken {
                     let _ = tx.send(

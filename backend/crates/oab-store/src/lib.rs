@@ -777,6 +777,23 @@ mod tests {
     use oab_protocol::compat::{ChannelMessageKind, PRE_NATIVE_FAILURE};
 
     #[test]
+    fn managed_reopen_requires_complete_current_schema_without_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        assert!(BridgeStore::open_rollback_compatible(&path).is_err());
+        assert!(!path.exists());
+        let store = BridgeStore::open(&path).unwrap();
+        store.exec_raw_batch("PRAGMA user_version=1").unwrap();
+        drop(store);
+        assert!(BridgeStore::open_rollback_compatible(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_,u32>(0)).unwrap(), 1);
+        drop(db);
+        drop(BridgeStore::open(&path).unwrap());
+        assert!(BridgeStore::open_rollback_compatible(&path).is_ok());
+    }
+
+    #[test]
     fn store_idempotency_suppress_revive_and_status() {
         let dir = tempfile::tempdir().unwrap();
         let store = BridgeStore::open(dir.path().join("test.sqlite")).unwrap();
