@@ -1,10 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use oab_server::state::AppState;
 use oab_server::tailscale::TailscaleConfig;
 use oab_store::BridgeStore;
+use oab_sys::hub_owner::{canonical_db, writer_lease};
 use oab_sys::proc_tree::default_db_path;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -50,8 +51,7 @@ struct Cli {
     tailscale_bin: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -61,7 +61,23 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let db_path = cli.db.unwrap_or_else(default_db_path);
+    let db_path = canonical_db(&cli.db.clone().unwrap_or_else(default_db_path))
+        .context("resolve Hub database")?;
+    let _database_owner = writer_lease(&db_path)
+        .with_context(|| format!("acquire exclusive Hub database lease for {}", db_path.display()))?;
+
+    // Keep the lease in the outer scope, through runtime shutdown. Detached
+    // tasks must not be able to write after giving the next process ownership.
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run(cli, db_path));
+    drop(runtime);
+    result
+}
+
+async fn run(cli: Cli, db_path: PathBuf) -> Result<()> {
+    // Fail on a busy listener before opening or migrating the database.
+    let addr = SocketAddr::new(cli.host.parse()?, cli.port);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let store = Arc::new(BridgeStore::open(&db_path)?);
     let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
     let ts_cfg = TailscaleConfig {
@@ -80,6 +96,5 @@ async fn main() -> Result<()> {
         Some(root) => AppState::new_isolated(store, shutdown_tx, root),
         None => AppState::new_with_tailscale(store, shutdown_tx, ts_cfg),
     };
-    let addr = SocketAddr::new(cli.host.parse()?, cli.port);
-    oab_server::serve(state, shutdown_rx, addr).await
+    oab_server::serve_listener(state, shutdown_rx, listener).await
 }

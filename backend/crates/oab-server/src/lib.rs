@@ -110,8 +110,16 @@ pub fn spawn_expiry_sweep(state: Arc<AppState>) {
     });
 }
 
-pub async fn serve(state: Arc<AppState>, mut shutdown_rx: mpsc::UnboundedReceiver<()>, addr: SocketAddr) -> Result<()> {
+pub async fn serve(state: Arc<AppState>, shutdown_rx: mpsc::UnboundedReceiver<()>, addr: SocketAddr) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_listener(state, shutdown_rx, listener).await
+}
+
+pub async fn serve_listener(
+    state: Arc<AppState>,
+    mut shutdown_rx: mpsc::UnboundedReceiver<()>,
+    listener: tokio::net::TcpListener,
+) -> Result<()> {
     let bound = listener.local_addr()?;
     state.set_backend_base_url(format!("http://127.0.0.1:{}", bound.port())).await;
     tracing::info!("oab-server listening on http://{bound} (HTTP MCP: http://{bound}/mcp)");
