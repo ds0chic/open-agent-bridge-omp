@@ -39,9 +39,11 @@ hard-linked DB aliases, or other app owners concurrently with this managed DB
 or port. Retain existing harness and panel configuration. Hub-only replacement
 does not ask Antigravity to relaunch or OMP to reinitialize. Connector setup
 from the managed Hub is refused: keep the already installed adapter and
-resources. Hub surrogates, DSH delivery, legacy live identification and
-untargeted live broadcast cannot provide this preview's terminal receipt
-contract and are deliberately not used for managed delivery. Ordinary durable
+resources. This preview permits native forwarding only to a live, directly
+bound OMP adapter with the matching receipt protocol. Claude fire-and-forget,
+Antigravity, other native harnesses, Hub surrogates, DSH delivery, legacy live
+identification, self-delivery and untargeted live broadcasts are out of scope.
+They are not silently treated as successful native deliveries. Ordinary durable
 V1 inbox records remain distinct from live native handoffs.
 
 ## What happens
@@ -53,13 +55,18 @@ V1 inbox records remain distinct from live native handoffs.
 - The owning Windows user can request drain over an owner-only local named pipe,
   tied to the instance and a current durable reservation. The CLI verifies the
   pipe's server PID and process creation time, and holds an OS process handle.
-  The existing public shutdown response is not proof of exit.
+  The existing explicit manual shutdown is not an upgrade drain and its
+  response is not proof of exit. Do not invoke manual shutdown concurrently
+  with a managed upgrade.
 - Managed drain refuses new work before any side effects, admits existing ACK
   handling until it seals, and counts HTTP operations, expiry writes, WS
   operations and native handoffs. Native queue admission reserves one bounded
   receipt slot (cap 1,024); a rejected queue insertion releases its slot.
-  Matching persisted final native ACKs release reservations, but queued and
-  intermediate receipts do not. If a disconnect leaves delivery unknown, or
+  The Hub sends a one-use receipt proof only on the bound direct WebSocket.
+  An exact, positive OMP native ACK with matching message and original native
+  session IDs can settle after persistence; a definite pre-native failure can
+  also settle. Intermediate receipts, replies with missing or mismatched IDs,
+  and post-write ambiguity do not. There is no automatic retry. If a disconnect leaves delivery unknown, or
   the deadline expires, the old Hub resumes accepting work without replay.
   Inconclusive old attempts are retained for that process lifetime; resolve
   them out of band or use a deliberate maintenance window, not an automated
@@ -114,10 +121,11 @@ unchanged tools, and one persisted local inbox record. The runner script is
 not the native adapter/panel or rollback test. Separately test concurrent
 auto-start, busy drain, foreign listener, incompatible version, candidate
 failure/rollback, interrupted journal, receipt loss around switch, and recovery
-of more than one real registration. Test actual OMP and Antigravity profiles
-with only isolated synthetic chats and approved platform runs. Their live native
-route proof is a separate release gate; a mock inbox or running process is not
-enough. This preview claims neither Unix managed upgrade nor live Tailnet
+of more than one real registration. Test an actual OMP profile with isolated
+synthetic chats on approved runners. Real OMP terminal and route proof is a
+separate release gate; a mock inbox or running process is not enough. For
+Antigravity, prove only that its chat stays open and no unsupported delivery
+or desktop relaunch is attempted, not native recovery. This preview claims neither Unix managed upgrade nor live Tailnet
 handoff.
 
 Record the interval from first refusal to ready, per-connector reconnect to

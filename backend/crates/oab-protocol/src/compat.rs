@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Internal opt-in Hub coordinator and receipt handshake generation.
+pub const MANAGED_HUB_FORMAT: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSkill {

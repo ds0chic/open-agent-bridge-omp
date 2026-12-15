@@ -31,7 +31,7 @@ use windows_sys::Win32::{
     System::Threading::{GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
-pub const FORMAT: u32 = 1;
+pub use oab_protocol::compat::MANAGED_HUB_FORMAT as FORMAT;
 pub const SCHEMA: u32 = 2;
 pub const MAX_CONTROL: usize = 16 * 1024;
 pub const DRAIN_BUDGET: Duration = Duration::from_secs(5);

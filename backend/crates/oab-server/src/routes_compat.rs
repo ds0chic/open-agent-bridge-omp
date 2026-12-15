@@ -132,7 +132,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "httpMcpEndpoint": format!("{}/mcp", base.trim_end_matches('/')),
     });
     if let Some(instance) = state.managed_instance.get() {
-        body["managedHub"] = json!({ "protocol": 1, "instanceId": instance.to_string(), "databaseId": state.managed_db_id.get() });
+        body["managedHub"] = json!({ "protocol": oab_protocol::compat::MANAGED_HUB_FORMAT, "instanceId": instance.to_string(), "databaseId": state.managed_db_id.get() });
     }
     Json(body)
 }
@@ -254,6 +254,11 @@ async fn handle_create_message(
             })),
         )
             .into_response();
+    }
+    if state.drain.get().is_some() && req.to_agent_id.as_deref().is_none_or(|to| to == req.from_agent_id) {
+        return (StatusCode::CONFLICT, Json(json!({
+            "error": "Managed preview requires a named recipient other than the sender; live broadcast and self-delivery are not supported."
+        }))).into_response();
     }
     let route = match state.checked_route(
         req.to_agent_id.as_deref(),
