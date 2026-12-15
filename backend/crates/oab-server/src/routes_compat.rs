@@ -118,7 +118,9 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let surrogates = state.surrogates.read().await.len();
     let uptime_ms = (now_ms() - state.started_at_ms).max(0);
     let mut body = json!({
-        "status": state.drain.get().map_or("ok", |d| d.status()),
+        "status": if state.managed_control_failed.load(std::sync::atomic::Ordering::Acquire) {
+            "control_unavailable"
+        } else { state.drain.get().map_or("ok", |d| d.status()) },
         "product": "open-agent-bridge",
         "protocolMajor": 2,
         "version": env!("CARGO_PKG_VERSION"),
@@ -129,7 +131,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "httpMcpEndpoint": format!("{}/mcp", base.trim_end_matches('/')),
     });
     if let Some(instance) = state.managed_instance.get() {
-        body["managedHub"] = json!({ "protocol": 1, "instanceId": instance.to_string() });
+        body["managedHub"] = json!({ "protocol": 1, "instanceId": instance.to_string(), "databaseId": state.managed_db_id.get() });
     }
     Json(body)
 }

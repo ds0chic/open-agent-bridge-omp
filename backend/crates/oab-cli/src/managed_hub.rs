@@ -13,6 +13,7 @@ use std::{fs::File, io::{self, Read, Write}, path::{Path, PathBuf}, process::Std
 use tokio::{io::AsyncWriteExt, process::{Child, Command}, time::{sleep, timeout, Instant}};
 use uuid::Uuid;
 
+const MANAGED_PORT: u16 = 4999;
 const BINARY_LIMIT: u64 = 128 * 1024 * 1024;
 const START_BUDGET: Duration = Duration::from_secs(8);
 const EXIT_BUDGET: Duration = Duration::from_secs(5);
@@ -32,8 +33,10 @@ fn port_for(url: &str, port: Option<u16>) -> Result<u16> {
         && address.username().is_empty() && address.password().is_none()
         && address.path() == "/" && address.query().is_none() && address.fragment().is_none(),
         "managed Hub needs a fixed local IPv4 HTTP endpoint");
-    port.or_else(|| address.port_or_known_default()).filter(|p| *p != 0)
-        .context("managed Hub requires a nonzero port")
+    ensure!(address.port_or_known_default() == Some(MANAGED_PORT)
+        && port.is_none_or(|p| p == MANAGED_PORT),
+        "managed Hub Dev supports only the existing default port 4999");
+    Ok(MANAGED_PORT)
 }
 
 impl Target {
@@ -43,6 +46,8 @@ impl Target {
         let path = db.map(Path::to_path_buf).or_else(|| std::env::var_os("OAB_DB").map(PathBuf::from))
             .unwrap_or_else(default_db_path);
         let db = canonical_db(&path)?;
+        ensure!(db == canonical_db(&default_db_path())?,
+            "managed Hub Dev supports only the adapter's default database; custom --db is not supported");
         let layout = Layout::for_db(&db)?;
         let http = crate::hub_http_builder(&base).timeout(Duration::from_millis(750)).build()?;
         Ok(Self { base, port, db, layout, http })
@@ -60,6 +65,13 @@ impl Target {
         Ok(Some(body))
     }
 
+    async fn waiting_health(&self) -> Result<Option<Value>> {
+        match self.health().await {
+            Err(err) if err.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout()) => Ok(None),
+            other => other,
+        }
+    }
+
     fn check_port(&self, deployment: &Deployment) -> Result<()> {
         ensure!(self.port == deployment.port, "this database is managed on a different port");
         Ok(())
@@ -68,7 +80,7 @@ impl Target {
     fn check_live(&self, body: &Value, expected: &Artifact) -> Result<Instance> {
         let instance: Instance = hub_upgrade::read_optional(&self.layout.instance())?
             .context("endpoint is not a managed Hub; stop it at an agreed maintenance window first")?;
-        verify_health(body, &instance, expected)?;
+        verify_health(body, &instance, expected, self.layout.db_id())?;
         ensure!(instance.owner.is_current(instance.owner.pid), "managed Hub owner is no longer current");
         Ok(instance)
     }
@@ -78,9 +90,10 @@ impl Target {
     }
 }
 
-fn verify_health(body: &Value, instance: &Instance, expected: &Artifact) -> Result<()> {
+fn verify_health(body: &Value, instance: &Instance, expected: &Artifact, db_id: &str) -> Result<()> {
     ensure!(body["managedHub"]["protocol"] == FORMAT
         && body["managedHub"]["instanceId"].as_str() == Some(instance.id.to_string().as_str())
+        && body["managedHub"]["databaseId"].as_str() == Some(db_id)
         && body["version"].as_str() == Some(expected.version.as_str())
         && &instance.artifact == expected,
         "endpoint does not match the pinned managed Hub instance");
@@ -144,7 +157,7 @@ async fn prepared(target: &Target, child: &mut Child, reserved: &Reservation) ->
         if let Some(exit) = child.try_wait()? {
             return Err(anyhow!("reserved Hub exited before readiness: {exit}"));
         }
-        if let Some(health) = target.health().await? {
+        if let Some(health) = target.waiting_health().await? {
             let instance = target.check_live(&health, &reserved.artifact)?;
             ensure!(instance.id == reserved.instance && child.id() == Some(instance.owner.pid),
                 "port was not acquired by the reserved replacement");
@@ -198,6 +211,7 @@ async fn launch(target: &Target, deployment: &mut Deployment, reserved: &Reserva
 
     let mut committed = deployment.clone();
     committed.current = Some(reserved.artifact.clone());
+    committed.active_instance = Some(reserved.instance.to_string());
     committed.pending = None;
     target.journal(&committed)?;
     *deployment = committed;
@@ -206,8 +220,8 @@ async fn launch(target: &Target, deployment: &mut Deployment, reserved: &Reserva
             if let Some(exit) = child.try_wait()? {
                 return Err(anyhow!("committed managed Hub exited: {exit}; use oab up to recover the active version"));
             }
-            if let Some(health) = target.health().await? {
-                verify_health(&health, &prepared, &reserved.artifact)?;
+            if let Some(health) = target.waiting_health().await? {
+                verify_health(&health, &prepared, &reserved.artifact, target.layout.db_id())?;
                 if health["status"] == "ok" && prepared.owner.is_current(prepared.owner.pid) {
                     return Ok(());
                 }
@@ -235,29 +249,54 @@ pub(crate) async fn bootstrap(url: &str, port: Option<u16>, db: Option<&Path>, s
     prove_vacant(&target).await.context("stop any legacy/unmanaged Hub in a maintenance window before enrollment")?;
     target.layout.ensure()?;
     let artifact = stage(&target.layout, &crate::setup::sibling_bin("oab-server"), sha).await?;
-    let mut deployment = Deployment { format: FORMAT, port: target.port, current: None, pending: None };
+    let mut deployment = Deployment { format: FORMAT, port: target.port, current: None, active_instance: None, pending: None };
     let reserved = reserve(&target, &mut deployment, artifact, true)?;
     launch(&target, &mut deployment, &reserved).await?;
     println!("Managed loopback Hub ready at {} (Tailscale disabled).", target.base);
     Ok(())
 }
 
-pub(crate) async fn start_if_configured(url: &str, db: Option<&Path>) -> Result<bool> {
-    if port_for(url, None).is_err() { return Ok(false); }
-    let target = match Target::new(url, None, db) {
-        Ok(target) => target,
-        Err(error) if error.downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput) => return Ok(false),
-        Err(error) => return Err(error),
+fn configured_target(url: &str, db: Option<&Path>) -> Result<Option<Target>> {
+    if port_for(url, None).is_err() || !default_db_path().is_file() {
+        return Ok(None);
+    }
+    let canonical = canonical_db(&default_db_path())?;
+    let layout = match Layout::for_db(&canonical) {
+        Ok(layout) => layout,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    if target.layout.deployment()?.is_none() { return Ok(false); }
+    if !layout.journal().try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(Target::new(url, None, db)?))
+}
+
+pub(crate) async fn verify_existing_if_configured(url: &str, db: Option<&Path>) -> Result<()> {
+    if let Some(target) = configured_target(url, db)? {
+        let deployment = target.layout.deployment()?.context("managed Hub journal disappeared")?;
+        target.check_port(&deployment)?;
+        let health = target.health().await?.context("managed Hub endpoint is temporarily unavailable")?;
+        let artifact = deployment.current.context("managed Hub has not finished activating")?;
+        let live = target.check_live(&health, &artifact)?;
+        ensure!(deployment.active_instance.as_deref() == Some(live.id.to_string().as_str()),
+            "healthy Hub instance differs from the activation journal");
+        ensure!(health["status"] == "ok", "managed Hub is not ready");
+    }
+    Ok(())
+}
+
+pub(crate) async fn start_if_configured(url: &str, db: Option<&Path>) -> Result<bool> {
+    let Some(target) = configured_target(url, db)? else { return Ok(false) };
     let _switch = try_lease(&target.layout.switch_lock).context("another Hub start or upgrade is in progress")?;
     let mut deployment = target.layout.deployment()?.context("managed Hub journal disappeared")?;
     target.check_port(&deployment)?;
     ensure!(deployment.pending.is_none(), "managed Hub has an unfinished operation; use oab upgrade-hub --recover");
     let artifact = deployment.current.clone().context("no previously approved active Hub")?;
     if let Some(health) = target.health().await? {
-        target.check_live(&health, &artifact)?;
+        let live = target.check_live(&health, &artifact)?;
+        ensure!(deployment.active_instance.as_deref() == Some(live.id.to_string().as_str()),
+            "healthy Hub instance differs from the activation journal");
         ensure!(health["status"] == "ok", "managed Hub is not ready");
         return Ok(true);
     }
@@ -293,6 +332,8 @@ pub(crate) async fn upgrade(url: &str, db: Option<&Path>, binary: &Path, sha: &s
     let health = target.health().await?.context("no running managed Hub; start it with oab up")?;
     ensure!(health["status"] == "ok", "managed Hub is not ready");
     let old_instance = target.check_live(&health, &old)?;
+    ensure!(deployment.active_instance.as_deref() == Some(old_instance.id.to_string().as_str()),
+        "running Hub is not the committed managed instance");
     let old_exit = ProcessExit::open(&old_instance.owner)?;
     let reserved = reserve(&target, &mut deployment, candidate, false)?;
     match hub_upgrade::request_control(&old_instance, Some(reserved.instance)).await {
@@ -344,6 +385,8 @@ pub(crate) async fn recover(url: &str, db: Option<&Path>) -> Result<()> {
             // only when the prior active instance is still demonstrably healthy.
             ensure!(health["status"] == "ok", "wait for the recorded Hub to finish closing");
             let instance = target.check_live(&health, old)?;
+            ensure!(deployment.active_instance.as_deref() == Some(instance.id.to_string().as_str()),
+                "running Hub is not the committed managed instance");
             ensure!(hub_upgrade::request_control(&instance, None).await?.accepted,
                 "the original Hub did not confirm it is still accepting work");
             deployment.pending = None;
@@ -369,7 +412,9 @@ mod tests {
     #[test]
     fn only_fixed_loopback_http_urls_enable_the_managed_flow() {
         assert_eq!(port_for("http://127.0.0.1:4999", None).unwrap(), 4999);
-        assert_eq!(port_for("http://localhost:4999/", Some(5002)).unwrap(), 5002);
+        assert_eq!(port_for("http://localhost:4999/", Some(4999)).unwrap(), 4999);
+        assert!(port_for("http://localhost:4999/", Some(5002)).is_err());
+        assert!(port_for("http://localhost:5002", None).is_err());
         assert!(port_for("http://127.0.0.1:0", None).is_err());
         assert!(port_for("http://127.0.0.1:4999/mcp", None).is_err());
         assert!(port_for("https://127.0.0.1:4999", None).is_err());
@@ -384,11 +429,12 @@ mod tests {
             artifact: a.clone(),
         };
         let ok = serde_json::json!({"status":"ok","version":"2.1.0",
-            "managedHub":{"protocol": FORMAT,"instanceId": instance.id.to_string()}});
-        assert!(verify_health(&ok, &instance, &a).is_ok());
+            "managedHub":{"protocol": FORMAT,"instanceId": instance.id.to_string(),"databaseId":"test-db"}});
+        assert!(verify_health(&ok, &instance, &a, "test-db").is_ok());
+        assert!(verify_health(&ok, &instance, &a, "different-db").is_err());
         let mut wrong = ok.clone();
         wrong["managedHub"]["instanceId"] = serde_json::json!(Uuid::new_v4().to_string());
-        assert!(verify_health(&wrong, &instance, &a).is_err());
-        assert!(verify_health(&ok, &instance, &Artifact { sha256:"b".repeat(64), ..a }).is_err());
+        assert!(verify_health(&wrong, &instance, &a, "test-db").is_err());
+        assert!(verify_health(&ok, &instance, &Artifact { sha256:"b".repeat(64), ..a }, "test-db").is_err());
     }
 }

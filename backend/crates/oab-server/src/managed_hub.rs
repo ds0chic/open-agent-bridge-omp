@@ -62,17 +62,28 @@ pub fn enable(state: &Arc<AppState>, startup: Startup) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("managed drain already initialized"))?;
     state.managed_instance.set(instance.id)
         .map_err(|_| anyhow::anyhow!("managed instance already initialized"))?;
+    state.managed_db_id.set(startup.layout.db_id().into())
+        .map_err(|_| anyhow::anyhow!("managed database already initialized"))?;
     hub_upgrade::write_record(&startup.layout.instance(), &instance)?;
     let journal = startup.layout.journal();
     let state = state.clone();
     tokio::spawn(async move {
         let activated = tokio::time::timeout(Duration::from_secs(15), async {
+            let instance_id = instance.id.to_string();
             loop {
-                let d = hub_upgrade::read_optional::<hub_upgrade::Deployment>(&journal)?;
-                if d.is_some_and(|d| d.format == hub_upgrade::FORMAT &&
-                    d.pending.is_none() && d.current.as_ref() == Some(&instance.artifact))
-                {
-                    return Ok::<_, io::Error>(());
+                match hub_upgrade::read_optional::<hub_upgrade::Deployment>(&journal) {
+                    Ok(Some(d)) if d.format == hub_upgrade::FORMAT && d.pending.is_none()
+                        && d.current.as_ref() == Some(&instance.artifact)
+                        && d.active_instance.as_deref() == Some(instance_id.as_str()) => {
+                        return Ok::<_, io::Error>(());
+                    }
+                    Ok(Some(d)) if d.format == hub_upgrade::FORMAT
+                        && d.pending.is_some_and(|r| r.instance == instance.id && r.artifact == instance.artifact) => {},
+                    Ok(None) => {},
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock) => {},
+                    Err(e) => return Err(e),
+                    Ok(Some(_)) => return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        "activation journal no longer selects this prepared instance")),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -92,6 +103,9 @@ async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance
     loop {
         if let Err(err) = pipe.connect().await {
             tracing::warn!("managed Hub control pipe closed: {err}");
+            // Existing work may continue. Never announce upgrade readiness
+            // or signal shutdown merely because control transport has failed.
+            state.managed_control_failed.store(true, std::sync::atomic::Ordering::Release);
             return;
         }
         let request = tokio::time::timeout(Duration::from_millis(750), async {

@@ -147,6 +147,8 @@ impl Submission {
 pub struct AppState {
     pub(crate) drain: std::sync::OnceLock<Arc<crate::drain::Drain>>,
     pub(crate) managed_instance: std::sync::OnceLock<Uuid>,
+    pub(crate) managed_control_failed: std::sync::atomic::AtomicBool,
+    pub(crate) managed_db_id: std::sync::OnceLock<String>,
     pub store: Arc<BridgeStore>,
     pub connectors: Arc<ConnectorRegistry>,
     pub agents: RwLock<HashMap<String, RegistryEntry>>,
@@ -223,6 +225,8 @@ impl AppState {
         Arc::new(Self {
             drain: std::sync::OnceLock::new(),
             managed_instance: std::sync::OnceLock::new(),
+            managed_control_failed: std::sync::atomic::AtomicBool::new(false),
+            managed_db_id: std::sync::OnceLock::new(),
             store,
             connectors: Arc::new(ConnectorRegistry::new()),
             agents: RwLock::new(HashMap::new()),

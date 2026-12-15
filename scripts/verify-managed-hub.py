@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import queue
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
@@ -20,19 +19,13 @@ def require(value, reason):
         raise AssertionError(reason)
 
 
-def reserve_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
 def smoke(args, root):
     root = Path(root)
     oab = root / "oab.exe"
     shutil.copy2(args.oab, oab)
     shutil.copy2(args.baseline, root / "oab-server.exe")
     db = root / "registry-v2.sqlite"
-    base = f"http://127.0.0.1:{reserve_port()}"
+    base = "http://127.0.0.1:4999"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     identity = "synthetic-upgrade-check"
     env = {**os.environ, "AGENT_BRIDGE_STATE_DIR": str(root), "XDG_RUNTIME_DIR": str(root),
@@ -74,6 +67,8 @@ def smoke(args, root):
         require(result.returncode == 0, "could not enroll managed test Hub: " + result.stderr)
         old = http("/health")
         old_id = old["managedHub"]["instanceId"]
+        database_id = old["managedHub"]["databaseId"]
+        require(len(database_id) == 64, "missing frozen database identity")
         known.add(old_id)
         message, conversation = uuid.uuid4().hex, uuid.uuid4().hex
         initial = http("/channel/messages", {
@@ -117,6 +112,7 @@ def smoke(args, root):
         replacement = http("/health")
         new_id = replacement["managedHub"]["instanceId"]
         known.add(new_id)
+        require(replacement["managedHub"]["databaseId"] == database_id, "replacement changed database identity")
         require(new_id != old_id and replacement["status"] == "ok", "instance did not change")
 
         require(process.poll() is None and rpc(4, "tools/list") == tools_before,

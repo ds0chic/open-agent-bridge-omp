@@ -102,7 +102,8 @@ fn admit_start(cli: &Cli, db: &std::path::Path) -> Result<(std::fs::File, Option
     #[cfg(windows)]
     if cli.managed_launch {
         use std::io::{BufRead, Read};
-        anyhow::ensure!(cli.host == "127.0.0.1" && cli.port != 0 && cli.no_tailscale && cli.isolated_root.is_none(),
+        anyhow::ensure!(cli.host == "127.0.0.1" && cli.port == 4999 && cli.no_tailscale && cli.isolated_root.is_none()
+            && canonical_db(&default_db_path())?.as_path() == db,
             "managed Hub requires a fixed IPv4 loopback listener with Tailscale disabled");
         let mut line = String::new();
         std::io::stdin().lock().take(65).read_line(&mut line)?;

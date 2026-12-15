@@ -56,6 +56,7 @@ pub struct Deployment {
     pub format: u32,
     pub port: u16,
     pub current: Option<Artifact>,
+    pub active_instance: Option<String>,
     pub pending: Option<Reservation>,
 }
 
@@ -142,6 +143,10 @@ impl Layout {
     pub fn ensure(&self) -> io::Result<()> {
         ensure_private_dir(self.dir.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         ensure_private_dir(&self.dir)
+    }
+
+    pub fn db_id(&self) -> &str {
+        self.dir.file_name().and_then(|n| n.to_str()).expect("ASCII database digest")
     }
 
     pub fn journal(&self) -> PathBuf {
