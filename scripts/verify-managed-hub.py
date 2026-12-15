@@ -1,5 +1,7 @@
 """GitHub-hosted Windows smoke for the opt-in managed Hub; synthetic data only."""
 import argparse
+from contextlib import ExitStack
+from fixtures.genuine_omp import Omp
 import hashlib
 import json
 import os
@@ -45,6 +47,7 @@ def smoke(args, root):
     env = {**os.environ, "AGENT_BRIDGE_STATE_DIR": str(root), "XDG_RUNTIME_DIR": str(root),
            "OAB_BACKEND_URL": base, "OAB_DB": str(db), "OAB_NO_TAILSCALE": "true"}
     process = None
+    omp_resources = ExitStack()
     known = set()
 
     def cli(*command):
@@ -148,6 +151,14 @@ def smoke(args, root):
         before = rpc(3, "tools/call", {"name":"hub_status", "arguments":{"identity":identity}})
         require(not before.get("isError", False), "old Hub unavailable through the adapter")
 
+        if args.genuine_omp:
+            milestone("start pinned genuine OMP")
+            markers = [f"native-before-{uuid.uuid4().hex}"]
+            omp = Omp(omp_resources, root, args.genuine_omp, oab, env, identity, base, stop_owned)
+            omp.route(http, first=True)
+            omp.deliver(http, markers)
+            milestone("genuine OMP native delivery confirmed before upgrade")
+
         command = ("upgrade-hub", "--binary", str(args.candidate), "--backend-url", base, "--db", str(db))
         wrong = "0" * 64 if args.candidate_sha256 != "0" * 64 else "1" * 64
         milestone("reject wrong candidate digest")
@@ -174,10 +185,16 @@ def smoke(args, root):
         observed = http(f"/channel/conversations/{conversation}?identity={identity}")
         require([m["messageId"] for m in observed["messages"]] == [message],
                 "original database record was lost or duplicated")
+        if args.genuine_omp:
+            markers.append(f"native-after-{uuid.uuid4().hex}")
+            omp.route(http, first=False)
+            omp.deliver(http, markers)
+            milestone("same genuine OMP PID/SID confirmed with both unique transcript entries")
         print(json.dumps({"mode": "isolated Windows one-shot smoke", "upgradeCommandMs": elapsed_ms,
                           "sameStdio": True, "schemaPreserved": True, "newHubInstance": True}))
     finally:
         milestone("fixture cleanup start")
+        omp_resources.close()
         if process is not None:
             process.stdin.close()
             try:
@@ -208,6 +225,7 @@ def main():
     parser.add_argument("--candidate", required=True, type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--baseline-sha256", required=True)
     parser.add_argument("--candidate-sha256", required=True)
+    parser.add_argument("--genuine-omp", type=lambda value: Path(value).resolve(strict=True))
     args = parser.parse_args()
     milestone("validate fixture digests")
     for name in ("baseline", "candidate"):
