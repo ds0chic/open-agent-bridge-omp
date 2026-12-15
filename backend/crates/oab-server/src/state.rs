@@ -1453,6 +1453,10 @@ impl AppState {
         if req.project_path.as_deref().is_none_or(|path| path.trim().is_empty()) {
             return Err((StatusCode::BAD_REQUEST, "projectPath is required for connector setup.".into()));
         }
+        if self.drain.get().is_some() {
+            return Err((StatusCode::CONFLICT,
+                "Connector setup is separate from managed Hub upgrades; keep the existing installed adapter and connector resources.".into()));
+        }
         let oab_bin = sibling_oab_bin()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let connectors_dir = find_connectors_dir();

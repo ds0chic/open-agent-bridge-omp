@@ -110,7 +110,14 @@ async fn serve_control(state: Arc<AppState>, mut pipe: NamedPipeServer, instance
                             .ok().flatten().and_then(|d| d.pending)
                             .is_some_and(|r| r.instance.to_string() == reservation
                                 && r.coordinator.is_current(r.coordinator.pid));
-                        let stop = live_reservation && gate.close_when_idle(DRAIN_BUDGET).await;
+                        let schema_ready = live_reservation && match state.store.preflight_managed_reopen() {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::warn!("managed Hub refuses drain before incompatible database reopen: {err:#}");
+                                false
+                            }
+                        };
+                        let stop = schema_ready && gate.close_when_idle(DRAIN_BUDGET).await;
                         (stop, stop)
                     }
                 }

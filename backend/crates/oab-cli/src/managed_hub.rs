@@ -302,7 +302,7 @@ pub(crate) async fn upgrade(url: &str, db: Option<&Path>, binary: &Path, sha: &s
                 "old Hub no longer matches the original instance; keep the recovery journal");
             deployment.pending = None;
             target.journal(&deployment)?;
-            anyhow::bail!("Hub was busy; drain timed out and the previous Hub resumed accepting work");
+            anyhow::bail!("Hub refused upgrade preflight or could not drain; the previous Hub still accepts work");
         }
         Ok(_) => {},
         Err(e) => {

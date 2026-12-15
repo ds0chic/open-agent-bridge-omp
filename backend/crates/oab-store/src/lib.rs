@@ -64,6 +64,13 @@ impl BridgeStore {
         Self::open_with_policy(path.as_ref(), true)
     }
 
+    /// Read-only preflight of the exact current store before a managed drain.
+    pub fn preflight_managed_reopen(&self) -> Result<()> {
+        let conn = Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        validate_managed_schema(&conn)
+    }
+
     fn open_with_policy(path: &Path, stable_schema: bool) -> Result<Self> {
         let db_path = path.to_path_buf();
         if let Some(parent) = db_path.parent() {
@@ -657,20 +664,61 @@ const ACTIVITY_DDL: &str = "
           PRIMARY KEY (identity, client, session_id)
         );";
 
+fn validate_managed_schema(conn: &Connection) -> Result<()> {
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let wal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    anyhow::ensure!(version == 2 && wal.eq_ignore_ascii_case("wal"),
+        "managed Hub requires schema 2 in WAL mode; no migration was applied");
+
+    // Preparing the queries checks actual column/view availability without
+    // scanning messages or modifying live data.
+    for (kind, name, columns) in [
+        ("table", "channel_messages", "message_id, conversation_id, created_at, payload_json"),
+        ("table", "channel_acks", "ack_id, conversation_id, message_id, timestamp, payload_json"),
+        ("table", "channel_suppressed_conversations", "conversation_id, suppressed_at"),
+        ("table", "channel_ack_dedup", "dedup_key, ack_id, conversation_id"),
+        ("table", "client_sessions", "client, identity, session_id, name, remarks, updated_at"),
+        ("table", "dsh_sessions", "agent_id, kind, name, project, identity, pid, host, status, catalog_json, updated_at"),
+        ("table", "dsh_inbox_reads", "identity, agent_id, message_id"),
+        ("table", "channel_heads", "conversation_id, message_id, seq, created_at, identity, sender, recipient"),
+        ("table", "channel_pending", "message_id, conversation_id, created_at, attempt, due"),
+        ("table", "oab_activity", "identity, client, session_id, last_activity_at, idle_floor_ms"),
+        ("view", "oab_heads_source", "conversation_id, message_id, seq, created_at, identity, sender, recipient"),
+        ("view", "oab_pending_source", "message_id, conversation_id, created_at, attempt, due"),
+        ("trigger", "oab_message_added", ""),
+        ("trigger", "oab_message_retried", ""),
+        ("trigger", "oab_ack_added", ""),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type=?1 AND name=?2)",
+            params![kind, name], |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "managed Hub schema lacks the expected {kind} {name}");
+        if !columns.is_empty() {
+            conn.prepare(&format!("SELECT {columns} FROM main.{name} LIMIT 0"))
+                .with_context(|| format!("managed Hub cannot read required schema object {name}"))?;
+        }
+    }
+    // EXPLAIN compiles the write and the attached triggers but does not write.
+    for sql in [
+        "EXPLAIN INSERT INTO channel_messages VALUES (?, ?, ?, ?)",
+        "EXPLAIN UPDATE channel_messages SET payload_json=? WHERE message_id=?",
+        "EXPLAIN INSERT INTO channel_acks VALUES (?, ?, ?, ?, ?)",
+        "EXPLAIN INSERT INTO oab_activity VALUES (?, ?, ?, ?, ?) ON CONFLICT(identity,client,session_id) DO NOTHING",
+        "EXPLAIN INSERT INTO client_sessions VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client,identity,session_id) DO NOTHING",
+    ] {
+        conn.prepare(sql).context("managed Hub schema does not prepare the required writes")?;
+    }
+    Ok(())
+}
+
 fn open_for_policy(path: &Path, stable_schema: bool) -> Result<Connection> {
     if !stable_schema {
         return open_and_init(path);
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let wal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-    let floor: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_activity') WHERE name='idle_floor_ms')",
-        [], |row| row.get(0),
-    )?;
-    anyhow::ensure!(version == 2 && wal.eq_ignore_ascii_case("wal") && floor,
-        "managed Hub upgrade requires the existing complete schema 2 WAL database; no migration was applied");
+    validate_managed_schema(&conn)?;
     Ok(conn)
 }
 
@@ -775,6 +823,17 @@ fn open_and_init(path: &Path) -> Result<Connection> {
 mod tests {
     use super::*;
     use oab_protocol::compat::{ChannelMessageKind, PRE_NATIVE_FAILURE};
+
+    #[test]
+    fn managed_preflight_rejects_missing_compatibility_trigger_without_repairing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let store = BridgeStore::open(&path).unwrap();
+        store.preflight_managed_reopen().unwrap();
+        store.exec_raw_batch("DROP TRIGGER oab_ack_added").unwrap();
+        assert!(store.preflight_managed_reopen().unwrap_err().to_string().contains("oab_ack_added"));
+        assert!(BridgeStore::open_rollback_compatible(&path).is_err());
+    }
 
     #[test]
     fn managed_reopen_requires_complete_current_schema_without_migrating() {
