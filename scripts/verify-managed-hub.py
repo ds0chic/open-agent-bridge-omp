@@ -1,5 +1,7 @@
 """GitHub-hosted Windows smoke for the opt-in managed Hub; synthetic data only."""
 import argparse
+from contextlib import ExitStack
+from fixtures.panel_qa import Panel
 import hashlib
 import json
 import os
@@ -45,6 +47,7 @@ def smoke(args, root):
     env = {**os.environ, "AGENT_BRIDGE_STATE_DIR": str(root), "XDG_RUNTIME_DIR": str(root),
            "OAB_BACKEND_URL": base, "OAB_DB": str(db), "OAB_NO_TAILSCALE": "true"}
     process = None
+    panel_resources = ExitStack()
     known = set()
 
     def cli(*command):
@@ -119,9 +122,14 @@ def smoke(args, root):
         milestone("persist synthetic inbox record")
         initial = http("/channel/messages", {
             "messageId": message, "conversationId": conversation, "fromAgentId": "ci-fixture",
-            "toAgentId": "ci-inbox-only", "content": "ordinary isolated managed Hub smoke", "identity": identity,
+            "toAgentId": "oab-panel" if args.qa_panel else "ci-inbox-only",
+            "content": "native-panel-before" if args.qa_panel else "ordinary isolated managed Hub smoke", "identity": identity,
         })
         require(isinstance(initial, dict), "synthetic record was not accepted")
+
+        if args.qa_panel:
+            panel = Panel(panel_resources, root, args.qa_panel, env, base, identity, conversation, stop_owned)
+            panel.rendered("before")
 
         milestone("spawn original stdio adapter")
         process, frames = add_stdio()
@@ -174,10 +182,15 @@ def smoke(args, root):
         observed = http(f"/channel/conversations/{conversation}?identity={identity}")
         require([m["messageId"] for m in observed["messages"]] == [message],
                 "original database record was lost or duplicated")
+        if args.qa_panel:
+            http("/channel/messages", {"conversationId":conversation,"fromAgentId":"ci-fixture",
+                "toAgentId":"oab-panel","content":"native-panel-after","identity":identity})
+            panel.rendered("after")
         print(json.dumps({"mode": "isolated Windows one-shot smoke", "upgradeCommandMs": elapsed_ms,
                           "sameStdio": True, "schemaPreserved": True, "newHubInstance": True}))
     finally:
         milestone("fixture cleanup start")
+        panel_resources.close()
         if process is not None:
             process.stdin.close()
             try:
@@ -208,6 +221,7 @@ def main():
     parser.add_argument("--candidate", required=True, type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--baseline-sha256", required=True)
     parser.add_argument("--candidate-sha256", required=True)
+    parser.add_argument("--qa-panel", type=lambda value: Path(value).resolve(strict=True))
     args = parser.parse_args()
     milestone("validate fixture digests")
     for name in ("baseline", "candidate"):
