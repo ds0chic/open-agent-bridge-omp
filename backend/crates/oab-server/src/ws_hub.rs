@@ -1,3 +1,4 @@
+use crate::drain::{closing_signal, Kind};
 use crate::state::{AgentQuery, AppState, HubEvent};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -68,7 +69,19 @@ async fn handle_ws(
     ws.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |socket| ws_connection(socket, state, identity))
 }
 
-async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String) {
+async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: String) {
+    let (_socket_permit, snapshot_permit) = if let Some(drain) = state.drain.get() {
+        let Some(socket_permit) = drain.enter(Kind::Socket) else {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), socket.send(WsMessage::Close(None))).await;
+            return;
+        };
+        let Some(snapshot_permit) = drain.enter(Kind::Work) else {
+            return;
+        };
+        (Some(socket_permit), Some(snapshot_permit))
+    } else {
+        (None, None)
+    };
     let conn_id = state.next_ws_id.fetch_add(1, Ordering::Relaxed);
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(64);
@@ -87,43 +100,56 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
         })
         .await;
     let _ = tx.try_send(json!({ "type": "snapshot", "agents": snapshot_agents }).to_string());
+    drop(snapshot_permit);
 
+    let writer_drain = state.drain.get().cloned();
     let mut writer_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                Some(direct_msg) = rx.recv() => {
-                    if ws_sender.send(WsMessage::Text(direct_msg.into())).await.is_err() {
-                        break;
-                    }
-                }
-                event = event_rx.recv() => {
-                    let ev = match event {
-                        Ok(ev) => ev,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            let frame = json!({ "type": "error", "error": format!("lagged by {n} events; reconnect to refresh") });
-                            let _ = ws_sender.send(WsMessage::Text(frame.to_string().into())).await;
-                            let _ = ws_sender.send(WsMessage::Close(None)).await;
-                            break;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    };
-                    let frame = frame_for(&scope_rx.borrow(), &ev);
-                    if let Some(raw) = frame {
-                        if ws_sender.send(WsMessage::Text(raw.into())).await.is_err() {
+        let write = async {
+            loop {
+                tokio::select! {
+                    Some(direct_msg) = rx.recv() => {
+                        if ws_sender.send(WsMessage::Text(direct_msg.into())).await.is_err() {
                             break;
                         }
                     }
+                    event = event_rx.recv() => {
+                        let ev = match event {
+                            Ok(ev) => ev,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                let frame = json!({ "type": "error", "error": format!("lagged by {n} events; reconnect to refresh") });
+                                let _ = ws_sender.send(WsMessage::Text(frame.to_string().into())).await;
+                                let _ = ws_sender.send(WsMessage::Close(None)).await;
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        let frame = frame_for(&scope_rx.borrow(), &ev);
+                        if let Some(raw) = frame {
+                            if ws_sender.send(WsMessage::Text(raw.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    else => break,
                 }
-                else => break,
             }
+        };
+        let closing = tokio::select! {
+            _ = write => false,
+            _ = closing_signal(writer_drain.as_ref()) => true,
+        };
+        if closing {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ws_sender.send(WsMessage::Close(None))).await;
         }
     });
 
     let mut identified_agent_ids: HashSet<String> = HashSet::new();
+    let mut writer_finished = false;
 
     'frames: loop {
         let msg = tokio::select! {
-            _ = &mut writer_task => break,
+            _ = &mut writer_task => { writer_finished = true; break },
+            _ = closing_signal(state.drain.get()) => break,
             frame = ws_receiver.next() => match frame { Some(Ok(msg)) => msg, _ => break },
         };
         let WsMessage::Text(text) = msg else { continue };
@@ -131,6 +157,13 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
             continue;
         };
         let frame_type = frame.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let _permit = if let Some(drain) = state.drain.get() {
+            let kind = if frame_type == "ack" { Kind::Receipt } else { Kind::Work };
+            let Some(permit) = drain.enter(kind) else { continue };
+            Some(permit)
+        } else {
+            None
+        };
 
         match frame_type {
             "identify" => {
@@ -527,5 +560,13 @@ async fn ws_connection(socket: WebSocket, state: Arc<AppState>, identity: String
             }
         }
     }
-    writer_task.abort();
+    if !writer_finished {
+        if state.drain.get().is_some_and(|drain| drain.closing())
+            && tokio::time::timeout(std::time::Duration::from_millis(350), &mut writer_task).await.is_ok()
+        {
+            return;
+        }
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
 }

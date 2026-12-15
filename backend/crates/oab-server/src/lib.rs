@@ -1,3 +1,4 @@
+mod drain;
 pub mod routes_api;
 pub mod routes_compat;
 pub mod routes_mcp;
@@ -7,9 +8,10 @@ pub mod tailscale;
 pub mod ws_hub;
 
 use anyhow::Result;
-use axum::extract::Request;
+use drain::Kind;
+use axum::extract::{Request, State};
 use axum::http::header::{HOST, ORIGIN};
-use axum::http::{StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -25,8 +27,33 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(routes_api::router())
         .merge(routes_mcp::router())
         .merge(ws_hub::router())
+        .layer(middleware::from_fn_with_state(state.clone(), managed_admission))
         .layer(middleware::from_fn(local_callers_only))
         .with_state(state)
+}
+
+async fn managed_admission(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(drain) = state.drain.get() else { return next.run(req).await };
+    if req.method() == Method::GET && req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let kind = if req.method() == Method::POST && req.uri().path() == "/channel/ack" {
+        Kind::Receipt
+    } else {
+        Kind::Work
+    };
+    let Some(_permit) = drain.enter(kind) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "1")],
+            Json(serde_json::json!({"error": "Hub maintenance", "code": "hub_draining"})),
+        ).into_response();
+    };
+    next.run(req).await
 }
 
 /// `Host` names a literal IP address or `localhost`. A DNS-rebinding page reaches the
@@ -103,6 +130,13 @@ pub fn spawn_expiry_sweep(state: Arc<AppState>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             ticker.tick().await;
+            let _permit = match state.drain.get() {
+                Some(drain) => match drain.enter(Kind::Work) {
+                    Some(permit) => Some(permit),
+                    None => continue,
+                },
+                None => None,
+            };
             if let Err(e) = sweep_expired_once(&state).await {
                 tracing::error!("expiry sweep failed: {e:#}");
             }

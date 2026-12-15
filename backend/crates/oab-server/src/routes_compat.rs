@@ -118,7 +118,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let surrogates = state.surrogates.read().await.len();
     let uptime_ms = (now_ms() - state.started_at_ms).max(0);
     Json(json!({
-        "status": "ok",
+        "status": if state.drain.get().is_some_and(|d| !d.ready()) { "draining" } else { "ok" },
         "product": "open-agent-bridge",
         "protocolMajor": 2,
         "version": env!("CARGO_PKG_VERSION"),

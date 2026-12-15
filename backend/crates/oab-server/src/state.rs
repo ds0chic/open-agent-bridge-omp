@@ -145,6 +145,7 @@ impl Submission {
 }
 
 pub struct AppState {
+    pub(crate) drain: std::sync::OnceLock<Arc<crate::drain::Drain>>,
     pub store: Arc<BridgeStore>,
     pub connectors: Arc<ConnectorRegistry>,
     pub agents: RwLock<HashMap<String, RegistryEntry>>,
@@ -219,6 +220,7 @@ impl AppState {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(512);
         Arc::new(Self {
+            drain: std::sync::OnceLock::new(),
             store,
             connectors: Arc::new(ConnectorRegistry::new()),
             agents: RwLock::new(HashMap::new()),
@@ -862,10 +864,15 @@ impl AppState {
                 if !self.prepare_surrogate_delivery(&surr, msg, to_id).await? {
                     return Ok(ChannelDeliveryState::Failed);
                 }
+                let permit = match self.drain.get() {
+                    Some(drain) => Some(drain.continuation().ok_or_else(|| anyhow::anyhow!("Hub is closing"))?),
+                    None => None,
+                };
                 let state = Arc::clone(self);
                 let msg_clone = msg.clone();
                 let to_owned = to_id.to_string();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = state.finish_surrogate_delivery(&surr, &msg_clone, &to_owned).await {
                         tracing::error!(message_id = %msg_clone.message_id, "surrogate post-native ACK failed: {e:#}");
                     }
