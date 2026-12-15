@@ -213,6 +213,7 @@ test('OMP session switch preserves receipt attribution and scopes duplicate IDs 
       assert.deepEqual(before, { type: 'ack', id: 'dedupe', ok: true, sessionId: 'native-a' });
 
       const pending = requestPipe(pipe, frame('native-a', 'crossing', 'slow in a'));
+      void pending.catch(() => {}); // keep teardown safe if the fixture transport closes first
       await enteredOldCallback;
       await emit('session_switch', 'native-b');
       assert.deepEqual(await requestPipe(pipe, frame('native-b', 'dedupe', 'completed in b')),
