@@ -20,7 +20,20 @@ def require(value, reason):
         raise AssertionError(reason)
 
 
+def milestone(stage):
+    print(f"managed-smoke: {stage}", flush=True)
+
+
+def stop_owned(child):
+    # Popen retains the exact Windows process handle; never terminate by
+    # image name or discovery of unrelated processes on the runner.
+    if child.poll() is None:
+        child.kill()
+    child.wait(timeout=5)
+
+
 def smoke(args, root):
+    milestone("fixture setup")
     root = Path(root)
     oab = root / "oab.exe"
     shutil.copy2(args.oab, oab)
@@ -35,8 +48,23 @@ def smoke(args, root):
     known = set()
 
     def cli(*command):
-        return subprocess.run([str(oab), *command], env=env, cwd=root, text=True,
-                              capture_output=True, timeout=35, check=False)
+        milestone(f"cli {command[0]} start")
+        # Use files rather than capture pipes for short-lived coordinator
+        # calls. Wait for its own process, not pipe EOF in Windows descendants.
+        with tempfile.TemporaryFile(dir=root) as out, tempfile.TemporaryFile(dir=root) as err:
+            child = subprocess.Popen([str(oab), *command], env=env, cwd=root,
+                                     stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            try:
+                result = child.wait(timeout=35)
+            except subprocess.TimeoutExpired:
+                milestone(f"cli {command[0]} timeout")
+                stop_owned(child)
+                raise
+            milestone(f"cli {command[0]} exit {result}")
+            out.seek(0)
+            err.seek(0)
+            return subprocess.CompletedProcess(command, result, out.read(12288).decode(errors="replace"),
+                                               err.read(12288).decode(errors="replace"))
 
     def http(path, data=None):
         headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -68,6 +96,7 @@ def smoke(args, root):
                   "--backend-url", base, "--db", str(db))
         # Same port and protocol family; the blocker is an owned ordinary
         # listener, never a service or a process installed on this runner.
+        milestone("occupied-port fixture")
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
             blocker.bind(("127.0.0.1", 4999))
             blocker.listen(1)
@@ -77,23 +106,28 @@ def smoke(args, root):
             require(not db.exists(), "occupied listener allowed the managed database to be opened")
             require(blocker.getsockname()[1] == 4999, "the owned listener was unexpectedly altered")
 
+        milestone("free-port enrollment")
         result = cli(*enroll)
         require(result.returncode == 0, "could not enroll managed test Hub: " + result.stderr)
+        milestone("baseline health")
         old = http("/health")
         old_id = old["managedHub"]["instanceId"]
         database_id = old["managedHub"]["databaseId"]
         require(len(database_id) == 64, "missing frozen database identity")
         known.add(old_id)
         message, conversation = uuid.uuid4().hex, uuid.uuid4().hex
+        milestone("persist synthetic inbox record")
         initial = http("/channel/messages", {
             "messageId": message, "conversationId": conversation, "fromAgentId": "ci-fixture",
             "toAgentId": "ci-inbox-only", "content": "ordinary isolated managed Hub smoke", "identity": identity,
         })
         require(isinstance(initial, dict), "synthetic record was not accepted")
 
+        milestone("spawn original stdio adapter")
         process, frames = add_stdio()
 
         def rpc(idx, method, params=None):
+            milestone(f"stdio RPC {idx} {method}")
             request = {"jsonrpc": "2.0", "id": idx, "method": method, "params": params or {}}
             process.stdin.write(json.dumps(request) + "\n")
             process.stdin.flush()
@@ -116,13 +150,16 @@ def smoke(args, root):
 
         command = ("upgrade-hub", "--binary", str(args.candidate), "--backend-url", base, "--db", str(db))
         wrong = "0" * 64 if args.candidate_sha256 != "0" * 64 else "1" * 64
+        milestone("reject wrong candidate digest")
         require(cli(*command, "--sha256", wrong).returncode != 0, "bad digest was accepted")
         require(http("/health")["managedHub"]["instanceId"] == old_id, "bad digest stopped the old Hub")
 
+        milestone("replace baseline with optimized fixture")
         begin = time.perf_counter()
         result = cli(*command, "--sha256", args.candidate_sha256)
         elapsed_ms = round((time.perf_counter() - begin) * 1000, 1)
         require(result.returncode == 0, "managed replacement failed: " + result.stderr)
+        milestone("read replacement health")
         replacement = http("/health")
         new_id = replacement["managedHub"]["instanceId"]
         known.add(new_id)
@@ -133,19 +170,20 @@ def smoke(args, root):
                 "the original stdio process or its tool contract changed")
         after = rpc(5, "tools/call", {"name":"hub_status", "arguments":{"identity":identity}})
         require(not after.get("isError", False), "new Hub unavailable through the same adapter")
+        milestone("verify durable inbox record")
         observed = http(f"/channel/conversations/{conversation}?identity={identity}")
         require([m["messageId"] for m in observed["messages"]] == [message],
                 "original database record was lost or duplicated")
         print(json.dumps({"mode": "isolated Windows one-shot smoke", "upgradeCommandMs": elapsed_ms,
                           "sameStdio": True, "schemaPreserved": True, "newHubInstance": True}))
     finally:
+        milestone("fixture cleanup start")
         if process is not None:
             process.stdin.close()
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                stop_owned(process)
         try:
             health = http("/health")
             instance = health.get("managedHub", {}).get("instanceId")
@@ -171,6 +209,7 @@ def main():
     parser.add_argument("--baseline-sha256", required=True)
     parser.add_argument("--candidate-sha256", required=True)
     args = parser.parse_args()
+    milestone("validate fixture digests")
     for name in ("baseline", "candidate"):
         path = getattr(args, name)
         declared = getattr(args, name + "_sha256").lower()
