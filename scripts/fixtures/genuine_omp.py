@@ -56,6 +56,35 @@ def local_appdata_probe(env, cwd):
     return "probe-error", None
 
 
+# Wait before creating any descendant; the parent releases this barrier only
+# after it has verified the job and assigned the exact launcher process handle.
+_OMP_LAUNCHER = """
+import os, pathlib, subprocess, sys
+if os.read(0, 1) != b"1":
+    sys.exit(2)
+child = subprocess.Popen(sys.argv[2:], stdin=sys.stdin.buffer,
+                         stdout=sys.stdout.buffer, stderr=sys.stderr.buffer)
+path = pathlib.Path(sys.argv[1])
+temp = path.with_suffix(".tmp")
+with temp.open("x", encoding="ascii") as out:
+    out.write(str(child.pid) + chr(10))
+os.replace(temp, path)
+sys.exit(child.wait())
+"""
+
+
+class BasicJobLimits(c.Structure):
+    _fields_ = [(name, c.c_longlong) for name in ("process_time", "job_time")] + [
+        ("flags", w.DWORD), ("minimum_working_set", c.c_size_t), ("maximum_working_set", c.c_size_t),
+        ("active_process_limit", w.DWORD), ("affinity", c.c_size_t),
+        ("priority", w.DWORD), ("scheduling", w.DWORD)]
+
+
+class ExtendedJobLimits(c.Structure):
+    _fields_ = [("basic", BasicJobLimits), ("io", c.c_ulonglong * 6)] + [
+        (name, c.c_size_t) for name in ("process_memory", "job_memory", "process_peak", "job_peak")]
+
+
 class OwnedOmpJob:
     """Unnamed job used only by the isolated hosted OMP fixture."""
     class Accounting(c.Structure):
@@ -66,6 +95,7 @@ class OwnedOmpJob:
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
         signatures = {
             "CreateJobObjectW": (w.HANDLE, (c.c_void_p, w.LPCWSTR)),
+            "SetInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)),
             "AssignProcessToJobObject": (w.BOOL, (w.HANDLE, w.HANDLE)),
             "QueryInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
             "TerminateJobObject": (w.BOOL, (w.HANDLE, w.UINT)),
@@ -77,6 +107,22 @@ class OwnedOmpJob:
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise c.WinError(c.get_last_error())
+        try:
+            extended_limit_info, kill_on_job_close = 9, 0x2000
+            limits = ExtendedJobLimits()
+            limits.basic.flags = kill_on_job_close
+            if not self.kernel.SetInformationJobObject(self.handle, extended_limit_info, c.byref(limits), c.sizeof(limits)):
+                raise c.WinError(c.get_last_error())
+            verified = ExtendedJobLimits()
+            if not self.kernel.QueryInformationJobObject(
+                    self.handle, extended_limit_info, c.byref(verified), c.sizeof(verified), None):
+                raise c.WinError(c.get_last_error())
+            if verified.basic.flags != kill_on_job_close:
+                raise AssertionError("OMP job flags differ from kill-on-close without breakaway")
+        except BaseException:
+            self.close()
+            raise
+
 
     def assign(self, child):
         # Popen's retained handle is for this exact child, never a recycled PID.
@@ -184,13 +230,12 @@ class Omp:
         # Change only the OAB companion's USERPROFILE. The genuine OMP
         # process, its logs, and explicit OAB state/DB roots stay isolated.
         reference_status, reference = local_appdata_probe(env, project)
-        prior_status, _ = local_appdata_probe(child_env, project)
-        restored_status, restored = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
-        same = reference is not None and restored == reference
-        print(f"genuine-omp local-appdata reference={reference_status} isolated={prior_status} "
-              f"restored={restored_status} matches-reference={same}", flush=True)
-        assert reference_status == "ok" and prior_status == "unavailable" and same, (
-            "USERPROFILE-only hypothesis did not reproduce and restore the same LocalAppData"
+        companion_status, resolved = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
+        same = reference is not None and resolved == reference
+        print(f"genuine-omp profile-match reference={reference_status} companion={companion_status} "
+              f"matches-reference={same}", flush=True)
+        assert reference_status == "ok" and companion_status == "ok" and same, (
+            "synthetic companion must resolve the same LocalAppData as the managed enrollment"
         )
         self.companion_env = {"OAB_OMP_PARENT_OWNER":str(oab), "USERPROFILE":runner_profile}
         self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
@@ -206,7 +251,9 @@ class Omp:
         # a local model that never requests tools.
         job = OwnedOmpJob()
         stack.callback(job.close)
-        self.child = subprocess.Popen([str(executable),"--mode","rpc","--no-ui","--tools","read","--no-extensions",
+        pid_path = root / "omp-fixture.pid"
+        self.child = subprocess.Popen([sys.executable, "-I", "-S", "-u", "-c", _OMP_LAUNCHER, str(pid_path),
+            str(executable),"--mode","rpc","--no-ui","--tools","read","--no-extensions",
             "--trusted-extension",str(extension),"--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
             encoding="utf-8",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
         child = self.child
@@ -219,8 +266,10 @@ class Omp:
                     if not job.wait(5):
                         raise RuntimeError("owned OMP processes did not exit")
                     raise RuntimeError("owned OMP process tree needed forced cleanup")
-                child.wait(timeout=5)
+                rc = child.wait(timeout=5)
                 remove_owned_native_module(home)
+                if rc != 0:
+                    raise RuntimeError(f"owned OMP launcher reported abnormal exit code={rc}")
 
         try:
             job.assign(child)
@@ -228,6 +277,8 @@ class Omp:
             stop_owned(child)
             raise
         stack.callback(finish)
+        child.stdin.write("1")
+        child.stdin.flush()
         self.frames = queue.Queue(maxsize=1024)
         self.identity = identity
         self.sid = self.aid = None
@@ -251,6 +302,20 @@ class Omp:
             except queue.Full:
                 pass
         threading.Thread(target=drain,daemon=True).start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and child.poll() is None:
+            try:
+                with pid_path.open("r", encoding="ascii") as source:
+                    value = source.read(21)
+                if value.endswith(chr(10)) and value[:-1].isdigit() and 0 < int(value) < 2**32 and int(value) != child.pid:
+                    self.host_pid = int(value)
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(.05)
+        else:
+            raise AssertionError("owned launcher did not publish genuine OMP PID")
+
 
     def diagnostics(self, stage):
         # Whitelist failure categories rather than copy arbitrary stderr,
@@ -368,7 +433,7 @@ class Omp:
 
     def route_diagnostics(self, http):
         self.companion_log_diagnostics()
-        sidecar = self.runtime / "open-agent-bridge" / f"omp-session-{self.child.pid}.json"
+        sidecar = self.runtime / "open-agent-bridge" / f"omp-session-{self.host_pid}.json"
         binding_exists = sidecar.is_file()
         def read_small_object(path):
             try:
@@ -392,7 +457,7 @@ class Omp:
             and entry.get("env") == self.companion_env
         )
         print(f"genuine-omp route binding exists={binding_exists} parsed={bool(binding)} "
-              f"pid={binding.get('pid') == self.child.pid} sid={binding.get('sessionId') == self.sid} "
+              f"pid={binding.get('pid') == self.host_pid} sid={binding.get('sessionId') == self.sid} "
               f"domain={binding.get('pidDomain') == self.pid_domain} config_exact={config_ok} "
               f"companion={self.companion_status()}", flush=True)
         for label, query in (("identity", ""), ("ws", "&transport=ws")):
@@ -404,7 +469,7 @@ class Omp:
             if not isinstance(rows, list):
                 print(f"genuine-omp route rows view={label} invalid_shape", flush=True)
                 continue
-            own = [row for row in rows if isinstance(row, dict) and row.get("pid") == self.child.pid]
+            own = [row for row in rows if isinstance(row, dict) and row.get("pid") == self.host_pid]
             sessions = [row["session"] for row in own if isinstance(row.get("session"), dict)]
             print(f"genuine-omp route rows view={label} total={len(rows)} own_pid={len(own)} "
                   f"omp={sum(sess.get('client') == 'omp' for sess in sessions)} "
@@ -418,7 +483,7 @@ class Omp:
                       "WindowsPowerShell" / "v1.0" / "powershell.exe")
         script = (
             "$ErrorActionPreference='Stop'; "
-            f"$rows=Get-CimInstance Win32_Process -Filter 'ParentProcessId={self.child.pid}'; "
+            f"$rows=Get-CimInstance Win32_Process -Filter 'ParentProcessId={self.host_pid}'; "
             "$exact=@($rows | Where-Object { $_.ExecutablePath -eq $env:OAB_FIXTURE_EXE }); "
             "if ($exact.Count -gt 0) { exit 0 }; exit 3"
         )
@@ -442,7 +507,7 @@ class Omp:
             assert isinstance(rows, list), "Hub agents response is not an array"
             for reg in rows:
                 assert isinstance(reg, dict) and isinstance(reg.get("agentId"), str), "expected flattened agent row"
-                if (reg.get("healthy") is True and reg.get("wsConnected") is True and reg.get("pid")==self.child.pid
+                if (reg.get("healthy") is True and reg.get("wsConnected") is True and reg.get("pid")==self.host_pid
                     and reg.get("identity")==self.identity and reg.get("session",{}).get("id")==sid
                     and reg["session"].get("client")=="omp"):
                     assert first or self.aid==reg["agentId"], "native OMP agent ID changed"

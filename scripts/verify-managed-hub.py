@@ -190,32 +190,77 @@ def smoke(args, root):
             omp.route(http, first=False)
             omp.deliver(http, markers)
             milestone("same genuine OMP PID/SID confirmed with both unique transcript entries")
+        if args.rollback_candidate:
+            record_path = Path(os.environ["LOCALAPPDATA"]) / "open-agent-bridge-hub-dev" / database_id / "instance.json"
+            previous_record = json.loads(record_path.read_bytes())
+            require(previous_record["artifact"]["sha256"] == args.candidate_sha256
+                    and previous_record["id"] == new_id, "previous artifact identity was not confirmed")
+            milestone("exercise reserved candidate startup failure")
+            failure = cli("upgrade-hub", "--backend-url", base, "--db", str(db),
+                          "--binary", str(args.rollback_candidate), "--sha256", args.rollback_sha256)
+            rolled_back = http("/health")
+            rolled_back_id = rolled_back["managedHub"]["instanceId"]
+            if rolled_back["managedHub"]["databaseId"] == database_id:
+                known.add(rolled_back_id)
+            require(failure.returncode != 0 and "exited before readiness" in failure.stderr
+                    and "previous Hub is serving the same database" in failure.stderr,
+                    "candidate must fail after reservation and before activation, then roll back: " + failure.stderr)
+            require(rolled_back["status"] == "ok" and rolled_back_id != new_id
+                    and rolled_back["managedHub"]["databaseId"] == database_id,
+                    "rollback must restart the previous artifact against the same database")
+            restored_record = json.loads(record_path.read_bytes())
+            require(restored_record["artifact"]["sha256"] == args.candidate_sha256
+                    and restored_record["id"] == rolled_back_id
+                    and restored_record["owner"]["pid"] != previous_record["owner"]["pid"],
+                    "rollback did not prove the previous executable digest with its new process")
+            require(process.poll() is None and rpc(6, "tools/list") == tools_before,
+                    "rollback changed the original stdio process or tool contract")
+            status_after_rollback = rpc(7, "tools/call", {"name":"hub_status", "arguments":{"identity":identity}})
+            require(not status_after_rollback.get("isError", False), "MCP unavailable after rollback")
+            snapshot = http(f"/channel/conversations/{conversation}?identity={identity}")
+            require([m["messageId"] for m in snapshot["messages"]] == [message], "rollback lost or duplicated the record")
+            milestone("reserved candidate rejection and same-DB rollback verified")
         print(json.dumps({"mode": "isolated Windows one-shot smoke", "upgradeCommandMs": elapsed_ms,
                           "sameStdio": True, "schemaPreserved": True, "newHubInstance": True}))
     finally:
         milestone("fixture cleanup start")
-        try:
-            omp_resources.close()
-        finally:
+        def stop_adapter():
             if process is not None:
                 process.stdin.close()
                 try:
-                    process.wait(timeout=5)
+                    rc = process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     stop_owned(process)
+                    raise RuntimeError("owned stdio adapter needed forced cleanup")
+                require(rc == 0, "owned stdio adapter exited abnormally")
+
+        def stop_hub():
             try:
                 health = http("/health")
-                instance = health.get("managedHub", {}).get("instanceId")
-                if instance in known:
-                    cli("down", "--backend-url", base)
-                    for _ in range(30):
-                        try:
-                            http("/health")
-                        except OSError:
-                            break
-                        time.sleep(0.1)
             except OSError:
-                pass
+                health = None
+            if health is not None:
+                instance = health.get("managedHub", {}).get("instanceId")
+                require(instance in known, "refuse to stop an unknown Hub instance")
+                result = cli("down", "--backend-url", base)
+                require(result.returncode == 0, "owned managed Hub down failed")
+            for _ in range(30):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    try:
+                        probe.bind(("127.0.0.1", 4999))
+                        return  # No listen; the probe releases its bind here.
+                    except OSError as error:
+                        if error.winerror not in (10013, 10048):  # WSAEACCES, WSAEADDRINUSE
+                            raise
+                time.sleep(.1)
+            raise RuntimeError("managed test port is not vacant after cleanup")
+
+        with ExitStack() as cleanup:
+            cleanup.callback(stop_hub)
+            cleanup.callback(stop_adapter)
+            cleanup.callback(omp_resources.close)
+        milestone("fixture cleanup verified")
 
 
 def main():
@@ -228,6 +273,8 @@ def main():
     parser.add_argument("--baseline-sha256", required=True)
     parser.add_argument("--candidate-sha256", required=True)
     parser.add_argument("--genuine-omp", type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument("--rollback-candidate", type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument("--rollback-sha256")
     args = parser.parse_args()
     milestone("validate fixture digests")
     for name in ("baseline", "candidate"):
@@ -236,6 +283,12 @@ def main():
         require(hashlib.sha256(path.read_bytes()).hexdigest() == declared, "fixture executable digest mismatch")
         setattr(args, name + "_sha256", declared)
     require(args.baseline_sha256 != args.candidate_sha256, "use two different verified builds")
+    if args.rollback_candidate:
+        require(args.rollback_sha256 is not None, "pin rollback fixture executable")
+        args.rollback_sha256 = args.rollback_sha256.lower()
+        require(hashlib.sha256(args.rollback_candidate.read_bytes()).hexdigest() == args.rollback_sha256
+                and args.rollback_sha256 not in (args.candidate_sha256, args.baseline_sha256),
+                "rollback fixture digest mismatch or reused real Hub image")
     with tempfile.TemporaryDirectory(prefix="oab-managed-ci-") as root:
         smoke(args, root)
 
