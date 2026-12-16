@@ -45,11 +45,11 @@ impl Target {
         let base = format!("http://127.0.0.1:{port}");
         let path = db.map(Path::to_path_buf).or_else(|| std::env::var_os("OAB_DB").map(PathBuf::from))
             .unwrap_or_else(default_db_path);
-        let db = canonical_db(&path)?;
-        ensure!(db == canonical_db(&default_db_path())?,
-            "managed Hub Dev supports only the adapter's default database; custom --db is not supported");
-        let layout = Layout::for_db(&db)?;
-        let http = crate::hub_http_builder(&base).timeout(Duration::from_millis(750)).build()?;
+        let db = canonical_db(&path).context("qa-gate=target-db-canonical;")?;
+        ensure!(db == canonical_db(&default_db_path()).context("qa-gate=target-default-db-canonical;")?,
+            "qa-gate=target-db-not-default; managed Hub Dev supports only the adapter's default database; custom --db is not supported");
+        let layout = Layout::for_db(&db).context("qa-gate=target-layout;")?;
+        let http = crate::hub_http_builder(&base).timeout(Duration::from_millis(750)).build().context("qa-gate=target-http-client;")?;
         Ok(Self { base, port, db, layout, http })
     }
 
@@ -57,11 +57,15 @@ impl Target {
         let response = match self.http.get(format!("{}/health", self.base)).send().await {
             Ok(response) => response,
             Err(e) if e.is_connect() && !e.is_timeout() => return Ok(None),
-            Err(e) => return Err(e).context("cannot verify local Hub endpoint"),
+            Err(e) => {
+                let code = if e.is_timeout() { "qa-gate=health-timeout;" } else { "qa-gate=health-transport;" };
+                return Err(e).context(code);
+            }
         };
-        let body: Value = response.error_for_status()?.json().await?;
+        let body: Value = response.error_for_status().context("qa-gate=health-status;")?
+            .json().await.context("qa-gate=health-json;")?;
         ensure!(body["product"] == "open-agent-bridge" && body["protocolMajor"] == 2,
-            "endpoint is owned by an unsupported service; nothing was stopped");
+            "qa-gate=health-product-or-major; endpoint is owned by an unsupported service; nothing was stopped");
         Ok(Some(body))
     }
 
@@ -78,10 +82,10 @@ impl Target {
     }
 
     fn check_live(&self, body: &Value, expected: &Artifact) -> Result<Instance> {
-        let instance: Instance = hub_upgrade::read_optional(&self.layout.instance())?
-            .context("endpoint is not a managed Hub; stop it at an agreed maintenance window first")?;
+        let instance: Instance = hub_upgrade::read_optional(&self.layout.instance()).context("qa-gate=instance-read;")?
+            .context("qa-gate=instance-missing; endpoint is not a managed Hub; stop it at an agreed maintenance window first")?;
         verify_health(body, &instance, expected, self.layout.db_id())?;
-        ensure!(instance.owner.is_current(instance.owner.pid), "managed Hub owner is no longer current");
+        ensure!(instance.owner.is_current(instance.owner.pid), "qa-gate=owner; managed Hub owner is no longer current");
         Ok(instance)
     }
 
@@ -91,12 +95,12 @@ impl Target {
 }
 
 fn verify_health(body: &Value, instance: &Instance, expected: &Artifact, db_id: &str) -> Result<()> {
-    ensure!(body["managedHub"]["protocol"] == FORMAT
-        && body["managedHub"]["instanceId"].as_str() == Some(instance.id.to_string().as_str())
-        && body["managedHub"]["databaseId"].as_str() == Some(db_id)
-        && body["version"].as_str() == Some(expected.version.as_str())
-        && &instance.artifact == expected,
-        "endpoint does not match the pinned managed Hub instance");
+    ensure!(body["managedHub"]["protocol"] == FORMAT, "qa-gate=match-protocol;");
+    ensure!(body["managedHub"]["instanceId"].as_str() == Some(instance.id.to_string().as_str()),
+        "qa-gate=match-instance;");
+    ensure!(body["managedHub"]["databaseId"].as_str() == Some(db_id), "qa-gate=match-db;");
+    ensure!(body["version"].as_str() == Some(expected.version.as_str()), "qa-gate=match-version;");
+    ensure!(&instance.artifact == expected, "qa-gate=match-artifact;");
     Ok(())
 }
 
@@ -263,13 +267,13 @@ fn configured_target(url: &str, db: Option<&Path>) -> Result<Option<Target>> {
     if port_for(url, None).is_err() || !default_db_path().parent().is_some_and(Path::exists) {
         return Ok(None);
     }
-    let canonical = canonical_db(&default_db_path())?;
+    let canonical = canonical_db(&default_db_path()).context("qa-gate=config-default-canonical;")?;
     let layout = match Layout::for_db(&canonical) {
         Ok(layout) => layout,
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).context("qa-gate=config-layout;"),
     };
-    if !layout.journal().try_exists()? {
+    if !layout.journal().try_exists().context("qa-gate=config-journal-probe;")? {
         return Ok(None);
     }
     Ok(Some(Target::new(url, None, db)?))
@@ -277,14 +281,21 @@ fn configured_target(url: &str, db: Option<&Path>) -> Result<Option<Target>> {
 
 pub(crate) async fn verify_existing_if_configured(url: &str, db: Option<&Path>) -> Result<Option<String>> {
     if let Some(target) = configured_target(url, db)? {
-        let deployment = target.layout.deployment()?.context("managed Hub journal disappeared")?;
-        target.check_port(&deployment)?;
-        let health = target.health().await?.context("managed Hub endpoint is temporarily unavailable")?;
-        let artifact = deployment.current.context("managed Hub has not finished activating")?;
+        let deployment = target.layout.deployment().map_err(|e| {
+            let code = match e.kind() {
+                io::ErrorKind::InvalidData => "qa-gate=journal-shape;",
+                io::ErrorKind::WouldBlock => "qa-gate=journal-busy;",
+                _ => "qa-gate=journal-read;",
+            };
+            anyhow::Error::new(e).context(code)
+        })?.context("qa-gate=journal-missing; managed Hub journal disappeared")?;
+        target.check_port(&deployment).context("qa-gate=journal-port;")?;
+        let health = target.health().await?.context("qa-gate=health-disconnected; managed Hub endpoint is temporarily unavailable")?;
+        let artifact = deployment.current.context("qa-gate=journal-artifact-missing; managed Hub has not finished activating")?;
         let live = target.check_live(&health, &artifact)?;
         ensure!(deployment.active_instance.as_deref() == Some(live.id.to_string().as_str()),
-            "healthy Hub instance differs from the activation journal");
-        ensure!(health["status"] == "ok", "managed Hub is not ready");
+            "qa-gate=active-instance; healthy Hub instance differs from the activation journal");
+        ensure!(health["status"] == "ok", "qa-gate=status-not-ready; managed Hub is not ready");
         return Ok(Some(live.id.to_string()));
     }
     Ok(None)
@@ -435,10 +446,12 @@ mod tests {
         let ok = serde_json::json!({"status":"ok","version":"2.1.0",
             "managedHub":{"protocol": FORMAT,"instanceId": instance.id.to_string(),"databaseId":"test-db"}});
         assert!(verify_health(&ok, &instance, &a, "test-db").is_ok());
-        assert!(verify_health(&ok, &instance, &a, "different-db").is_err());
+        assert_eq!(verify_health(&ok, &instance, &a, "different-db").unwrap_err().to_string(), "qa-gate=match-db;");
         let mut wrong = ok.clone();
         wrong["managedHub"]["instanceId"] = serde_json::json!(Uuid::new_v4().to_string());
-        assert!(verify_health(&wrong, &instance, &a, "test-db").is_err());
+        assert_eq!(verify_health(&wrong, &instance, &a, "test-db").unwrap_err().to_string(), "qa-gate=match-instance;");
+        wrong["managedHub"]["protocol"] = serde_json::Value::Null;
+        assert_eq!(verify_health(&wrong, &instance, &a, "different-db").unwrap_err().to_string(), "qa-gate=match-protocol;");
         assert!(verify_health(&ok, &instance, &Artifact { sha256:"b".repeat(64), ..a }, "test-db").is_err());
     }
 }
