@@ -403,10 +403,10 @@ class Omp:
             host = job.observe(self.host_pid)
             companion_pid = self.companion_pid() if host is not None and oab is not None else None
             companion = job.observe(companion_pid)
+            sidecar = self.runtime / "open-agent-bridge" / f"omp-session-{self.host_pid}.json"
             try:
                 child.stdin.close()
                 if not job.wait(5):
-                    sidecar = (self.runtime / "open-agent-bridge" / f"omp-session-{self.host_pid}.json")
                     print(f"genuine-omp cleanup launcher-alive={child.poll() is None} "
                           f"host={job.state(host)} companion={job.state(companion)} job-active={job.active()} "
                           f"stdout-eof={eof.is_set()} sidecar-present={sidecar.is_file()}", flush=True)
@@ -422,10 +422,12 @@ class Omp:
                 rc = child.wait(timeout=5)
                 if reader is not None:
                     reader.join(timeout=2)
+                if rc != 0 or job.state(host) != "exit-ok" or not eof.is_set() or sidecar.is_file():
+                    raise RuntimeError("genuine OMP did not prove zero exit, drained EOF and sidecar removal")
+                if oab is not None and job.state(companion) not in ("exit-ok", "exit-nonzero"):
+                    raise RuntimeError("genuine OAB companion exit was not observed")
                 remove_owned_native_module(home)
-                if rc != 0 or job.state(host) != "exit-ok" or not eof.is_set():
-                    raise RuntimeError("genuine OMP did not prove zero exit and drained EOF")
-                print("genuine-omp cleanup verified real-child-exit-ok stdout-eof job-empty", flush=True)
+                print("genuine-omp cleanup verified real-child-exit-ok stdout-eof sidecar-absent job-empty", flush=True)
             finally:
                 for handle in (host, companion):
                     if handle is not None:

@@ -46,8 +46,8 @@ def smoke(args, root):
     identity = "synthetic-upgrade-check"
     env = {**os.environ, "AGENT_BRIDGE_STATE_DIR": str(root), "XDG_RUNTIME_DIR": str(root),
            "OAB_BACKEND_URL": base, "OAB_DB": str(db), "OAB_NO_TAILSCALE": "true"}
-    if args.native_no_switch:
-        # Match the clean no-OAB control's explicit private daemon location.
+    if args.genuine_omp:
+        # Scope the real OMP worker to this disposable fixture in both modes.
         env["OMP_DAEMON_DIR"] = str(root / "private-omp-daemon")
     process = None
     omp_resources = ExitStack()
@@ -169,8 +169,7 @@ def smoke(args, root):
                         "no-switch control changed its enrolled Hub instance")
                 require(process.poll() is None and rpc(4, "tools/list") == tools_before,
                         "no-switch control changed original stdio tools")
-                daemon_lock = (root / "private-omp-daemon" / "daemon.lock").is_file()
-                print(f"omp-native-no-switch verified-one-followup daemon-lock-present={daemon_lock}", flush=True)
+                print("omp-native-no-switch verified-one-followup", flush=True)
                 return
 
 
