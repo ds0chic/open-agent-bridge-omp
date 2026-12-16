@@ -54,6 +54,7 @@ class Omp:
             f"providers:\n  fixture:\n    baseUrl: http://127.0.0.1:{port}/v1\n"
             f"    auth: none\n    api: openai-completions\n    models:\n      - id: {MODEL}\n"
             "        name: Fixture\n        contextWindow: 32768\n        maxTokens: 4096\n", encoding="utf-8")
+        self.companion_log = home / ".omp" / "agent" / "logs" / "open-agent-bridge.log"
         self.config = profile / "mcp.json"
         self.oab = oab
         self.project = project
@@ -164,7 +165,34 @@ class Omp:
             raise AssertionError(f"genuine OMP refused {command}")
         return frame["data"]
 
+    def companion_log_diagnostics(self):
+        # Read only the fixture HOME's existing extension log; never emit raw bytes.
+        try:
+            with self.companion_log.open("rb") as stream:
+                data = stream.read(16385)
+        except OSError:
+            print("genuine-omp companion-log unavailable", flush=True)
+            return
+        tags = {
+            b"[oab-mcp] backend unavailable at startup": "backend-startup",
+            b"managed Hub endpoint is temporarily unavailable": "managed-health-unavailable",
+            b"managed Hub is not ready": "managed-not-ready",
+            b"journal disappeared": "managed-journal-missing",
+            b"healthy Hub instance differs from the activation journal": "managed-generation",
+            b"managed Hub owner is no longer current": "managed-owner",
+            b"custom --db is not supported": "managed-db-path",
+            b"[oab-mcp] initial register": "initial-register",
+            b"[oab-mcp] rebind:": "rebind",
+            b"[oab-mcp] register:": "register",
+            b"HTTP status client error": "http-4xx",
+            b"HTTP status server error": "http-5xx",
+        }
+        codes = ",".join(label for needle, label in tags.items() if needle in data[:16384])
+        print(f"genuine-omp companion-log nonempty={bool(data)} truncated={len(data) > 16384} "
+              f"categories={codes or 'none'}", flush=True)
+
     def route_diagnostics(self, http):
+        self.companion_log_diagnostics()
         sidecar = self.runtime / "open-agent-bridge" / f"omp-session-{self.child.pid}.json"
         binding_exists = sidecar.is_file()
         def read_small_object(path):
