@@ -174,7 +174,8 @@ def build():
         print("baseline=" + sha(BASELINE), "sums=" + sha(OUT / SUMS), sep="\n", file=dest)
 
 
-def extract():
+def extract(origin=None):
+    expected_provenance = {**provenance(), **(origin or {})}
     require(sha(OUT / SUMS) == os.environ["EXPECTED_SUMS"] and
             sha(BASELINE) == os.environ["EXPECTED_BASELINE"], "retained input digest mismatch")
     pe_x64(BASELINE)
@@ -189,7 +190,7 @@ def extract():
             require(z.namelist() == sorted((*STATIC, *bins, "BUILD.json")), "unexpected ZIP members")
             z.extractall(dest)
         proof = json.loads((dest / "BUILD.json").read_bytes())
-        require(all(proof[k] == v for k, v in provenance().items()) and proof["package"] == name,
+        require(all(proof[k] == v for k, v in expected_provenance.items()) and proof["package"] == name,
                 "provenance mismatch")
         require(proof["files"] == {rel: sha(dest / rel) for rel in (*STATIC, *bins)}, "member mismatch")
         for rel in bins:
@@ -210,8 +211,30 @@ def extract():
         require(sha(src) == sha(dest), "QA input copy mismatch: " + rel)
 
 
+def extract_retained():
+    extract({
+        "workflowCommit": os.environ["RETAINED_WORKFLOW_SHA"],
+        "runId": os.environ["RETAINED_RUN_ID"],
+    })
+    # oab-server is a GUI-subsystem PE. Use explicit stdout/stderr pipes and
+    # wait for exit before interpreting output, like the product coordinator.
+    def capture(path, flag):
+        return subprocess.run([str(Path(path).resolve(strict=True)), flag],
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              check=True, timeout=10).stdout
+
+    require(capture("full/bin/oab.exe", "--version").decode("ascii").strip() == f"oab {VERSION}",
+            "wrong packaged CLI version")
+    info = json.loads(capture("backend-only/bin/oab-server.exe", "--managed-package-info"))
+    for key, value in {"product": "open-agent-bridge", "protocol": 2, "schema": 2,
+                       "arch": "x86_64", "version": VERSION}.items():
+        require(key in info and type(info[key]) is type(value) and info[key] == value,
+                "wrong Hub package info field: " + key)
+    print("Retained CLI version and exact Hub package info verified")
+
+
 if __name__ == "__main__":
     require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
             os.environ.get("GITHUB_REPOSITORY") == REPO, "only for a disposable hosted Windows runner")
-    {"build": build, "extract": extract}[sys.argv[1]]()
+    {"build": build, "extract": extract, "extract-retained": extract_retained}[sys.argv[1]]()

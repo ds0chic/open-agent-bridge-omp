@@ -1,0 +1,112 @@
+name: Verify retained Windows Managed Hub Dev packages without rebuilding
+on:
+  push:
+    branches: [verify/oab-managed-hub-dev-retained]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  extracted:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-dev-retained'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: qa
+          persist-credentials: false
+      - name: Bind retry to successful package job and both original artifact IDs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $api = 'https://api.github.com/repos/ds0chic/open-agent-bridge-omp'
+          $attempt = Invoke-RestMethod -Uri "$api/actions/runs/49741713952/attempts/1" -Headers $headers -MaximumRedirection 0 -TimeoutSec 25
+          $head = 'e5f907b5d6c3e4bdcb22e9784fc418522b087b41'
+          $branch = 'verify/oab-managed-hub-dev-packaged'
+          if ($attempt.id -ne 49741713952 -or $attempt.run_attempt -ne 1 -or $attempt.event -ne 'push' -or
+              $attempt.head_sha -cne $head -or $attempt.head_branch -cne $branch -or
+              $attempt.repository.id -ne 1448068931 -or $attempt.head_repository.id -ne 1448068931 -or
+              $attempt.status -ne 'completed' -or
+              $attempt.path -cne '.github/workflows/verify-oab-managed-hub-dev-packaged.yml') {
+            throw 'Original package build provenance mismatch'
+          }
+          $originalJobs = Invoke-RestMethod -Uri "$api/actions/runs/49741713952/attempts/1/jobs" -Headers $headers -MaximumRedirection 0 -TimeoutSec 25
+          $package = @($originalJobs.jobs | Where-Object { $_.id -eq 153231719140 })
+          if ($package.Count -ne 1 -or $package[0].name -cne 'package' -or $package[0].conclusion -ne 'success') {
+            throw 'Original package job did not succeed'
+          }
+          $artifacts = Invoke-RestMethod -Uri "$api/actions/runs/49741713952/artifacts?per_page=100" -Headers $headers -MaximumRedirection 0 -TimeoutSec 25
+          $expected = @(
+            @{ id = [long]16972953199; size = 35704756
+               name = 'oab-managed-hub-v0.1.0-dev.1-windows-x86_64-candidates'
+               digest = 'sha256:a8113ef84e2bc1b5f8f1454ac1afe92825d272f35c5b7740ae37c52d898a2d03' },
+            @{ id = [long]16973088456; size = 8643563
+               name = 'oab-managed-hub-a0e2e4b-debug-fixture-only'
+               digest = 'sha256:49130452ba6cf2df317b0bfba3c9eb1a4a9ceddfcf24dfaa4405450855596499' }
+          )
+          foreach ($x in $expected) {
+            $matches = @($artifacts.artifacts | Where-Object { $_.id -eq $x.id })
+            if ($matches.Count -ne 1) { throw "Missing exact original artifact $($x.id)" }
+            $a = $matches[0]
+            if ($a.expired -ne $false -or $a.name -cne $x.name -or $a.size_in_bytes -ne $x.size -or
+                $a.digest -cne $x.digest -or $a.workflow_run.id -ne 49741713952 -or
+                $a.workflow_run.repository_id -ne 1448068931 -or $a.workflow_run.head_repository_id -ne 1448068931 -or
+                $a.workflow_run.head_sha -cne $head -or $a.workflow_run.head_branch -cne $branch) {
+              throw "Original artifact provenance mismatch $($x.id)"
+            }
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: ds0chic/open-agent-bridge-omp
+          run-id: '49741713952'
+          artifact-ids: '16972953199'
+          merge-multiple: true
+          digest-mismatch: error
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: ds0chic/open-agent-bridge-omp
+          run-id: '49741713952'
+          artifact-ids: '16973088456'
+          merge-multiple: true
+          digest-mismatch: error
+          path: fixture-only
+      - name: Verify both original ZIPs and exact package info through explicit subprocess pipes
+        shell: pwsh
+        env:
+          EXPECTED_SUMS: 12ea36d8bb57dffb767da90815e540583051725a348af6f5745ac38669b5a509
+          EXPECTED_BASELINE: 0e3be915a4fa537b4cc79886f860ed7b6582482ebfbf1f61f08a7713b21d6b1c
+          RETAINED_WORKFLOW_SHA: e5f907b5d6c3e4bdcb22e9784fc418522b087b41
+          RETAINED_RUN_ID: '49741713952'
+        run: |
+          py -3 -B -u qa/.github/oab-verification/package-managed-hub.py extract-retained
+          if ($LASTEXITCODE -ne 0) { throw 'Retained package or executable identity verification failed' }
+      - name: Real OMP one chat across extracted Hub swap and strict owned teardown
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $omp = Join-Path $env:RUNNER_TEMP 'omp.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash.ToLowerInvariant() -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP asset digest mismatch' }
+          $version = & $omp --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|[^0-9.])19[.]6[.]0([^0-9.]|$)') { throw 'OMP version mismatch' }
+          $baseline = 'fixture-only/baseline.exe'
+          $candidate = 'full/bin/oab-server.exe'
+          py -3 -B -u harness/scripts/verify-managed-hub.py --oab full/bin/oab.exe --baseline $baseline --candidate $candidate --baseline-sha256 (Get-FileHash $baseline).Hash.ToLowerInvariant() --candidate-sha256 (Get-FileHash $candidate).Hash.ToLowerInvariant() --genuine-omp $omp
+          if ($LASTEXITCODE -ne 0) { throw 'Genuine OMP switch or strict cleanup failed' }
+      - name: Confirm isolated CLI cleanup only, not receipt replay
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          py -3 -B -u qa/scripts/fixtures/run-managed-receipt-coordinator.py --cleanup-only backend-only/bin/oab.exe fixture-only/baseline.exe backend-only/bin/oab-server.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Owned Hub CLI cleanup failed' }
