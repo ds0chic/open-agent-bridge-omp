@@ -1,0 +1,102 @@
+"""Run the already compiled QA overlay with exact production binaries (Windows only)."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+ADDR = ("127.0.0.1", 4999)
+BASE = "http://127.0.0.1:4999"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def require(condition, stage):
+    if not condition:
+        raise RuntimeError(stage)
+
+
+def health():
+    with OPENER.open(BASE + "/health", timeout=0.65) as response:
+        return json.load(response)
+
+
+def vacant():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind(ADDR)
+        except OSError as error:
+            if error.winerror in (10013, 10048):
+                return False
+            raise
+    return True
+
+
+def run(mode, args, root):
+    db = root / "registry-v2.sqlite"
+    cli = root / "oab.exe"
+    shutil.copy2(args.cli, cli)
+    shutil.copy2(args.baseline, root / "oab-server.exe")
+    env = dict(os.environ, AGENT_BRIDGE_STATE_DIR=str(root), XDG_RUNTIME_DIR=str(root),
+               OAB_BACKEND_URL=BASE, OAB_DB=str(db), OAB_NO_TAILSCALE="true")
+    require(vacant(), "fixture refuses an occupied endpoint")
+
+    def command(*argv):
+        with tempfile.TemporaryFile(dir=root) as output:
+            return subprocess.run([cli, *argv], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=output, stderr=output, timeout=28).returncode
+
+    initial = None
+    try:
+        require(command("up", "--managed-hub", "--hub-sha256", args.baseline_hash,
+                        "--backend-url", BASE, "--db", str(db)) == 0, "fixture enrollment failed")
+        enrolled = health()
+        require(enrolled["status"] == "ok", "fixture enrollment did not become ready")
+        initial = enrolled["managedHub"]
+        env.update(QA_RECEIPT_MODE=mode, QA_RECEIPT_INSTANCE=initial["instanceId"],
+                   QA_RECEIPT_BINARY=str(args.candidate), QA_RECEIPT_SHA256=args.candidate_hash)
+        result = subprocess.run([args.driver, "--exact", "managed_receipt_through_real_coordinator",
+                                 "--nocapture"], env=env, cwd=root, stdin=subprocess.DEVNULL,
+                                timeout=45)
+        require(result.returncode == 0, "managed receipt fixture assertions failed")
+    finally:
+        if not vacant():
+            now = health()["managedHub"]
+            handoff = root / "receipt-confirmed-instance"
+            known = initial is not None and now["databaseId"] == initial["databaseId"]
+            require(known and (now["instanceId"] == initial["instanceId"] or
+                    (handoff.is_file() and now["instanceId"] == handoff.read_text())),
+                    "fixture refuses to stop an unattested instance")
+            require(command("down", "--backend-url", BASE) == 0, "fixture Hub down failed")
+        deadline = time.monotonic() + 5
+        while not vacant():
+            require(time.monotonic() < deadline, "fixture endpoint remains occupied")
+            time.sleep(0.05)
+        print("receipt-coordinator: fixture vacancy verified", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    for name in ("cli", "baseline", "candidate", "driver"):
+        ap.add_argument(name, type=lambda x: Path(x).resolve(strict=True))
+    args = ap.parse_args()
+    require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true" and
+            os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "fixture restricted to disposable hosted Windows")
+    parent = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    args.baseline_hash = hashlib.file_digest(args.baseline.open("rb"), "sha256").hexdigest()
+    args.candidate_hash = hashlib.file_digest(args.candidate.open("rb"), "sha256").hexdigest()
+    require(args.baseline_hash != args.candidate_hash, "distinct fixture artifacts required")
+    for mode in ("delayed", "lost"):
+        with tempfile.TemporaryDirectory(dir=parent, prefix="oab-owned-receipt-") as owned:
+            run(mode, args, Path(owned))
+
+
+if __name__ == "__main__":
+    main()
