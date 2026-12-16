@@ -1,0 +1,47 @@
+name: Pinned Windows OMP RPC EOF control without OAB
+on:
+  push:
+    branches: [verify/oab-managed-hub-omp-rpc-no-oab-control]
+permissions:
+  contents: read
+jobs:
+  windows-omp-rpc-control:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-omp-rpc-no-oab-control'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check exact no-product wrapper
+        run: |
+          $p = '328d8b269f48ad4906d2d0d8d174a9a89623dbdc'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or
+              (git show -s --format=%P HEAD) -ne $p) { throw 'Unexpected source or runner' }
+          $paths = @(git diff --name-only $p HEAD)
+          if ($paths.Count -ne 3 -or 'scripts/fixtures/genuine_omp.py' -notin $paths -or
+              'scripts/verify-omp-rpc-control.py' -notin $paths -or
+              '.github/workflows/verify-managed-hub-omp-rpc-no-oab-control.yml' -notin $paths) {
+            throw 'Unexpected control files'
+          }
+      - name: Verify pinned official OMP Windows x64 executable
+        run: |
+          $omp = Join-Path $env:RUNNER_TEMP 'omp.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash.ToLowerInvariant() -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP asset digest mismatch' }
+          $version = & $omp --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|[^0-9.])19[.]6[.]0([^0-9.]|$)') { throw 'OMP version verification failed' }
+
+          & $omp --mode rpc --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'OMP RPC help exited unsuccessfully' }
+          Write-Host 'Pinned OMP RPC help exited successfully; the actual fixture exercises the explicit argv.'
+
+      - name: One genuine OMP RPC turn and owned EOF without OAB
+        timeout-minutes: 3
+        run: |
+          py -3 -u scripts/verify-omp-rpc-control.py (Join-Path $env:RUNNER_TEMP 'omp.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'No-OAB RPC EOF control did not meet its cleanup gate' }

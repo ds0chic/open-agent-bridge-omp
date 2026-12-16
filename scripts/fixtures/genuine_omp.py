@@ -191,11 +191,13 @@ class OwnedOmpJob:
             return os.path.normcase(os.path.abspath(path))
         system = Path(os.environ["SystemRoot"]) / "System32"
         images = {path_key(path): category for path, category in (
-            (executable, "same-omp-image"), (adapter, "same-adapter-image"),
+            (executable, "same-omp-image"),
             (sys.executable, "same-python-image"), (system / "conhost.exe", "system-conhost"),
             (system / "OpenConsole.exe", "system-openconsole"),
             (system / "WindowsPowerShell" / "v1.0" / "powershell.exe", "system-powershell"),
         )}
+        if adapter is not None:
+            images[path_key(adapter)] = "same-adapter-image"
         for pid in members.pids[:members.listed]:
             handle = self.observe(pid)  # Query/sync-only, with membership recheck.
             if handle is None:
@@ -274,7 +276,8 @@ class Omp:
         home.mkdir()
         extension = profile / "extensions" / "open-agent-bridge.ts"
         extension.parent.mkdir(parents=True)
-        shutil.copy2(Path(__file__).resolve().parents[2] / "connectors/omp/agent-bridge.ts", extension)
+        if oab is not None:
+            shutil.copy2(Path(__file__).resolve().parents[2] / "connectors/omp/agent-bridge.ts", extension)
         provider = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         stack.callback(provider.server_close)
@@ -291,7 +294,7 @@ class Omp:
         self.base = base
         allow = {"systemroot","windir","comspec","pathext","path","temp","tmp","localappdata",
                  "computername","hostname",
-                 "xdg_runtime_dir","agent_bridge_state_dir","oab_db","oab_no_tailscale"}
+                 "xdg_runtime_dir","agent_bridge_state_dir","oab_db","oab_no_tailscale","omp_daemon_dir"}
         child_env = {k:v for k,v in env.items() if k.lower() in allow}
         child_env.update(HOME=str(home),USERPROFILE=str(home),APPDATA=str(home),
                          PI_CODING_AGENT_DIR=str(profile),PI_NO_TITLE="1")
@@ -300,23 +303,24 @@ class Omp:
         hub_env = {key.upper(): value for key, value in env.items()}
         self.pid_domain = "win32:" + hub_env.get("COMPUTERNAME", hub_env.get("HOSTNAME", "localhost")).lower()
         self.runtime = Path(hub_env["XDG_RUNTIME_DIR"])
-        runner_profile = hub_env.get("USERPROFILE", "")
-        assert runner_profile and Path(runner_profile).is_absolute(), "runner profile not available"
-        # Change only the OAB companion's USERPROFILE. The genuine OMP
-        # process, its logs, and explicit OAB state/DB roots stay isolated.
-        reference_status, reference = local_appdata_probe(env, project)
-        companion_status, resolved = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
-        same = reference is not None and resolved == reference
-        print(f"genuine-omp profile-match reference={reference_status} companion={companion_status} "
-              f"matches-reference={same}", flush=True)
-        assert reference_status == "ok" and companion_status == "ok" and same, (
-            "synthetic companion must resolve the same LocalAppData as the managed enrollment"
-        )
-        self.companion_env = {"OAB_OMP_PARENT_OWNER":str(oab), "USERPROFILE":runner_profile}
-        self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
-            "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
-            "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
-            "env":self.companion_env}}}),encoding="utf-8")
+        if oab is not None:
+            runner_profile = hub_env.get("USERPROFILE", "")
+            assert runner_profile and Path(runner_profile).is_absolute(), "runner profile not available"
+            # Change only the OAB companion's USERPROFILE. The genuine OMP
+            # process, its logs, and explicit OAB state/DB roots stay isolated.
+            reference_status, reference = local_appdata_probe(env, project)
+            companion_status, resolved = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
+            same = reference is not None and resolved == reference
+            print(f"genuine-omp profile-match reference={reference_status} companion={companion_status} "
+                  f"matches-reference={same}", flush=True)
+            assert reference_status == "ok" and companion_status == "ok" and same, (
+                "synthetic companion must resolve the same LocalAppData as the managed enrollment"
+            )
+            self.companion_env = {"OAB_OMP_PARENT_OWNER":str(oab), "USERPROFILE":runner_profile}
+            self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
+                "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
+                "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
+                "env":self.companion_env}}}),encoding="utf-8")
         self.stderr_path = root / "omp.stderr"
         stderr = stack.enter_context(self.stderr_path.open("wb"))
         self.notice_count = 0
@@ -329,7 +333,8 @@ class Omp:
         pid_path = root / "omp-fixture.pid"
         self.child = subprocess.Popen([sys.executable, "-I", "-S", "-u", "-c", _OMP_LAUNCHER, str(pid_path),
             str(executable),"--mode","rpc","--no-ui","--tools","read","--no-extensions",
-            "--trusted-extension",str(extension),"--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
+            *(["--trusted-extension", str(extension)] if oab is not None else []),
+            "--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
             encoding="utf-8",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
         child = self.child
         discard = threading.Event()
@@ -341,7 +346,7 @@ class Omp:
             # Read stdout until EOF even when no further RPC messages are needed.
             discard.set()
             host = job.observe(self.host_pid)
-            companion_pid = self.companion_pid() if host is not None else None
+            companion_pid = self.companion_pid() if host is not None and oab is not None else None
             companion = job.observe(companion_pid)
             try:
                 child.stdin.close()
@@ -470,9 +475,9 @@ class Omp:
         self.diagnostics(stage)
         raise AssertionError(f"genuine OMP timeout at {stage}")
 
-    def rpc(self, command):
+    def rpc(self, command, **params):
         idx = uuid.uuid4().hex
-        self.child.stdin.write(json.dumps({"id":idx,"type":command})+"\n")
+        self.child.stdin.write(json.dumps({"id":idx,"type":command, **params})+"\n")
         self.child.stdin.flush()
         frame = self.receive(lambda f:f.get("type")=="response" and f.get("id")==idx, command)
         if frame.get("success") is not True:
