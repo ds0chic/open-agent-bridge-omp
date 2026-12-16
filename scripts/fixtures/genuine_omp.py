@@ -91,6 +91,9 @@ class OwnedOmpJob:
         _fields_ = [(name, c.c_longlong) for name in ("user", "kernel", "period_user", "period_kernel")] + [
             (name, w.DWORD) for name in ("faults", "total", "active", "terminated")]
 
+    class MemberList(c.Structure):
+        _fields_ = [("assigned", w.DWORD), ("listed", w.DWORD), ("pids", c.c_size_t * 32)]
+
     def __init__(self):
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
         signatures = {
@@ -104,6 +107,7 @@ class OwnedOmpJob:
             "IsProcessInJob": (w.BOOL, (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))),
             "WaitForSingleObject": (w.DWORD, (w.HANDLE, w.DWORD)),
             "GetExitCodeProcess": (w.BOOL, (w.HANDLE, c.POINTER(w.DWORD))),
+            "QueryFullProcessImageNameW": (w.BOOL, (w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))),
         }
         for name, (restype, args) in signatures.items():
             fn = getattr(self.kernel, name)
@@ -171,6 +175,46 @@ class OwnedOmpJob:
                 return False
             time.sleep(.05)
         return True
+
+    def membership_summary(self, launcher_pid, omp_pid, companion_pid, executable, adapter):
+        members = self.MemberList()
+        # JobObjectBasicProcessIdList, only for this exact unnamed owned Job.
+        if not self.kernel.QueryInformationJobObject(self.handle, 3, c.byref(members), c.sizeof(members), None):
+            return "unavailable"
+        if members.assigned != members.listed or members.listed > len(members.pids):
+            return "incomplete"
+        counts = {}
+        known = {pid: label for pid, label in (
+            (launcher_pid, "launcher"), (omp_pid, "omp-host"), (companion_pid, "omp-companion")
+        ) if pid is not None}
+        def path_key(path):
+            return os.path.normcase(os.path.abspath(path))
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        images = {path_key(path): category for path, category in (
+            (executable, "same-omp-image"), (adapter, "same-adapter-image"),
+            (sys.executable, "same-python-image"), (system / "conhost.exe", "system-conhost"),
+            (system / "OpenConsole.exe", "system-openconsole"),
+            (system / "WindowsPowerShell" / "v1.0" / "powershell.exe", "system-powershell"),
+        )}
+        for pid in members.pids[:members.listed]:
+            handle = self.observe(pid)  # Query/sync-only, with membership recheck.
+            if handle is None:
+                key = "unobserved"
+            else:
+                try:
+                    category = known.get(pid)
+                    if category is None:
+                        image = c.create_unicode_buffer(32768)
+                        size = w.DWORD(len(image))
+                        if self.kernel.QueryFullProcessImageNameW(handle, 0, image, c.byref(size)):
+                            category = images.get(path_key(image.value), "unmapped-image")
+                        else:
+                            category = "image-unavailable"
+                    key = category + ":" + self.state(handle)
+                finally:
+                    self.kernel.CloseHandle(handle)
+            counts[key] = counts.get(key, 0) + 1
+        return ",".join(f"{category}={counts[category]}" for category in sorted(counts)) or "empty"
 
     def terminate(self):
         if not self.kernel.TerminateJobObject(self.handle, 1):
@@ -297,7 +341,8 @@ class Omp:
             # Read stdout until EOF even when no further RPC messages are needed.
             discard.set()
             host = job.observe(self.host_pid)
-            companion = job.observe(self.companion_pid()) if host is not None else None
+            companion_pid = self.companion_pid() if host is not None else None
+            companion = job.observe(companion_pid)
             try:
                 child.stdin.close()
                 if not job.wait(5):
@@ -305,6 +350,12 @@ class Omp:
                     print(f"genuine-omp cleanup launcher-alive={child.poll() is None} "
                           f"host={job.state(host)} companion={job.state(companion)} job-active={job.active()} "
                           f"stdout-eof={eof.is_set()} sidecar-present={sidecar.is_file()}", flush=True)
+                    # Read-only attribution; never an exemption or a cleanup verdict.
+                    try:
+                        members = job.membership_summary(child.pid, self.host_pid, companion_pid, executable, oab)
+                    except Exception:
+                        members = "unavailable"
+                    print(f"genuine-omp cleanup owned-job-members={members}", flush=True)
                     job.terminate()
                     if not job.wait(5):
                         raise RuntimeError("owned OMP processes did not exit")
