@@ -46,6 +46,9 @@ def smoke(args, root):
     identity = "synthetic-upgrade-check"
     env = {**os.environ, "AGENT_BRIDGE_STATE_DIR": str(root), "XDG_RUNTIME_DIR": str(root),
            "OAB_BACKEND_URL": base, "OAB_DB": str(db), "OAB_NO_TAILSCALE": "true"}
+    if args.native_no_switch:
+        # Match the clean no-OAB control's explicit private daemon location.
+        env["OMP_DAEMON_DIR"] = str(root / "private-omp-daemon")
     process = None
     omp_resources = ExitStack()
     known = set()
@@ -160,6 +163,16 @@ def smoke(args, root):
             omp.route(http, first=True)
             omp.deliver(http, markers)
             milestone("genuine OMP native delivery confirmed before upgrade")
+            if args.native_no_switch:
+                after = http("/health")
+                require(after["status"] == "ok" and after["managedHub"] == old["managedHub"],
+                        "no-switch control changed its enrolled Hub instance")
+                require(process.poll() is None and rpc(4, "tools/list") == tools_before,
+                        "no-switch control changed original stdio tools")
+                daemon_lock = (root / "private-omp-daemon" / "daemon.lock").is_file()
+                print(f"omp-native-no-switch verified-one-followup daemon-lock-present={daemon_lock}", flush=True)
+                return
+
 
         command = ("upgrade-hub", "--binary", str(args.candidate), "--backend-url", base, "--db", str(db))
         wrong = "0" * 64 if args.candidate_sha256 != "0" * 64 else "1" * 64
@@ -280,21 +293,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oab", required=True, type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--baseline", required=True, type=lambda value: Path(value).resolve(strict=True))
-    parser.add_argument("--candidate", required=True, type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument("--candidate", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--baseline-sha256", required=True)
-    parser.add_argument("--candidate-sha256", required=True)
+    parser.add_argument("--candidate-sha256")
     parser.add_argument("--genuine-omp", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--rollback-candidate", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--rollback-sha256")
     parser.add_argument("--cleanup-proof", type=Path)
+    parser.add_argument("--native-no-switch", action="store_true")
     args = parser.parse_args()
+    if args.native_no_switch:
+        require(args.genuine_omp and not args.candidate and not args.rollback_candidate,
+                "no-switch requires genuine OMP and no replacement fixture")
+    else:
+        require(args.candidate and args.candidate_sha256, "replacement requires a pinned candidate")
     milestone("validate fixture digests")
-    for name in ("baseline", "candidate"):
+    for name in (("baseline",) if args.native_no_switch else ("baseline", "candidate")):
         path = getattr(args, name)
         declared = getattr(args, name + "_sha256").lower()
         require(hashlib.sha256(path.read_bytes()).hexdigest() == declared, "fixture executable digest mismatch")
         setattr(args, name + "_sha256", declared)
-    require(args.baseline_sha256 != args.candidate_sha256, "use two different verified builds")
+    if not args.native_no_switch:
+        require(args.baseline_sha256 != args.candidate_sha256, "use two different verified builds")
     if args.rollback_candidate:
         require(args.rollback_sha256 is not None, "pin rollback fixture executable")
         args.rollback_sha256 = args.rollback_sha256.lower()
