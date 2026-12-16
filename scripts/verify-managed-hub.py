@@ -339,6 +339,12 @@ def main():
                 "rollback fixture digest mismatch or reused real Hub image")
     with tempfile.TemporaryDirectory(prefix="oab-managed-ci-") as root:
         smoke(args, root)
+    try:
+        os.lstat(root)
+    except FileNotFoundError:
+        milestone("fixture directory removed")
+    else:
+        raise AssertionError("owned OMP fixture directory still exists")
 
 
 if __name__ == "__main__":

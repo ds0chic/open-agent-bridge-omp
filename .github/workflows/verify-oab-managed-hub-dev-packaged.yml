@@ -1,0 +1,113 @@
+name: Retain Windows Managed Hub Dev packages and test extracted handoff
+on:
+  push:
+    branches: [verify/oab-managed-hub-dev-packaged]
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-dev-packaged'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    outputs:
+      sums: ${{ steps.build.outputs.sums }}
+      baseline: ${{ steps.build.outputs.baseline }}
+      packages_id: ${{ steps.packages.outputs.artifact-id }}
+      fixture_id: ${{ steps.fixture.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a0e2e4b99510ad4c8a78dd316724764c2d59a3d0
+          path: source
+          persist-credentials: false
+      - name: Check existing Win32 Job ABI before compiling
+        shell: pwsh
+        run: |
+          py -3 -B -c "import runpy; runpy.run_path('qa/scripts/fixtures/genuine_omp.py')['verify_owned_job_abi']()"
+          if ($LASTEXITCODE -ne 0) { throw 'Owned Win32 Job ABI verification failed' }
+      - name: Clean locked product only, one build per profile and two ZIPs
+        id: build
+        shell: pwsh
+        run: |
+          py -3 -B -u qa/.github/oab-verification/package-managed-hub.py build
+          if ($LASTEXITCODE -ne 0) { throw 'Locked product build or packaging failed' }
+      - name: Retain release candidates before testing (not a publication)
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oab-managed-hub-v0.1.0-dev.1-windows-x86_64-candidates
+          path: packages/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain debug Hub separately for test-only retries
+        id: fixture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: oab-managed-hub-a0e2e4b-debug-fixture-only
+          path: fixture-only/baseline.exe
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 14
+
+  extracted:
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.packages_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.fixture_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: fixture-only
+      - name: Check both retained ZIPs, four PEs, provenance and exact packaged connector
+        shell: pwsh
+        env:
+          EXPECTED_SUMS: ${{ needs.package.outputs.sums }}
+          EXPECTED_BASELINE: ${{ needs.package.outputs.baseline }}
+        run: |
+          py -3 -B -u qa/.github/oab-verification/package-managed-hub.py extract
+          if ($LASTEXITCODE -ne 0) { throw 'Retained package verification failed' }
+          $ver = & ./full/bin/oab.exe --version
+          if ($LASTEXITCODE -ne 0 -or $ver.Trim() -ne 'oab 2.1.0') { throw 'Wrong CLI version' }
+          $json = & ./backend-only/bin/oab-server.exe --managed-package-info
+          if ($LASTEXITCODE -ne 0) { throw 'No Hub package info' }
+          $info = $json | ConvertFrom-Json
+          if ($info.product -ne 'open-agent-bridge' -or $info.version -ne '2.1.0' -or
+              $info.protocol -ne 2 -or $info.schema -ne 2 -or $info.arch -ne 'x86_64') { throw 'Wrong Hub package info' }
+      - name: Real OMP one chat across extracted Hub swap and strict owned teardown
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $omp = Join-Path $env:RUNNER_TEMP 'omp.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash.ToLowerInvariant() -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP asset digest mismatch' }
+          $version = & $omp --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|[^0-9.])19[.]6[.]0([^0-9.]|$)') { throw 'OMP version mismatch' }
+          $baseline = 'fixture-only/baseline.exe'
+          $candidate = 'full/bin/oab-server.exe'
+          py -3 -B -u harness/scripts/verify-managed-hub.py --oab full/bin/oab.exe --baseline $baseline --candidate $candidate --baseline-sha256 (Get-FileHash $baseline).Hash.ToLowerInvariant() --candidate-sha256 (Get-FileHash $candidate).Hash.ToLowerInvariant() --genuine-omp $omp
+          if ($LASTEXITCODE -ne 0) { throw 'Genuine OMP switch or strict cleanup failed' }
+      - name: Confirm isolated CLI cleanup only, not receipt replay
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          py -3 -B -u qa/scripts/fixtures/run-managed-receipt-coordinator.py --cleanup-only backend-only/bin/oab.exe fixture-only/baseline.exe backend-only/bin/oab-server.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Owned Hub CLI cleanup failed' }
