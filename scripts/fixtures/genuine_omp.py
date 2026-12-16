@@ -7,12 +7,51 @@ from pathlib import Path
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
 
 SHA256 = "691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3"
 MODEL = "fixture-model"
+
+
+# Same Windows known folder, flags and current-user token as dirs-sys.
+# The result is consumed through a private pipe, never emitted to CI.
+_LOCAL_APPDATA_PROBE = """
+import ctypes as c, sys, uuid
+folder = (c.c_ubyte * 16).from_buffer_copy(
+    uuid.UUID("F1B32785-6FBA-4FCF-9D55-7B8E7F157091").bytes_le)
+path = c.c_void_p()
+lookup = c.windll.shell32.SHGetKnownFolderPath
+lookup.argtypes = (c.c_void_p, c.c_uint32, c.c_void_p, c.POINTER(c.c_void_p))
+lookup.restype = c.c_long
+free = c.windll.ole32.CoTaskMemFree
+free.argtypes = (c.c_void_p,)
+free.restype = None
+try:
+    if lookup(c.byref(folder), 0, None, c.byref(path)) != 0 or not path.value:
+        sys.exit(3)
+    sys.stdout.buffer.write(c.wstring_at(path).encode("utf-8"))
+finally:
+    free(path)
+"""
+
+
+def local_appdata_probe(env, cwd):
+    try:
+        result = subprocess.run([sys.executable, "-I", "-c", _LOCAL_APPDATA_PROBE],
+            env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=5)
+        if result.returncode == 3:
+            return "unavailable", None
+        if result.returncode == 0 and 0 < len(result.stdout) < 32768:
+            path = Path(result.stdout.decode("utf-8"))
+            if path.is_absolute() and path.is_dir():
+                return "ok", os.path.normcase(str(path.resolve(strict=True)))
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        pass
+    return "probe-error", None
 
 
 class Model(BaseHTTPRequestHandler):
@@ -59,10 +98,6 @@ class Omp:
         self.oab = oab
         self.project = project
         self.base = base
-        self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
-            "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
-            "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
-            "env":{"OAB_OMP_PARENT_OWNER":str(oab)}}}}),encoding="utf-8")
         allow = {"systemroot","windir","comspec","pathext","path","temp","tmp","localappdata",
                  "computername","hostname",
                  "xdg_runtime_dir","agent_bridge_state_dir","oab_db","oab_no_tailscale"}
@@ -74,6 +109,24 @@ class Omp:
         hub_env = {key.upper(): value for key, value in env.items()}
         self.pid_domain = "win32:" + hub_env.get("COMPUTERNAME", hub_env.get("HOSTNAME", "localhost")).lower()
         self.runtime = Path(hub_env["XDG_RUNTIME_DIR"])
+        runner_profile = hub_env.get("USERPROFILE", "")
+        assert runner_profile and Path(runner_profile).is_absolute(), "runner profile not available"
+        # Change only the OAB companion's USERPROFILE. The genuine OMP
+        # process, its logs, and explicit OAB state/DB roots stay isolated.
+        reference_status, reference = local_appdata_probe(env, project)
+        prior_status, _ = local_appdata_probe(child_env, project)
+        restored_status, restored = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
+        same = reference is not None and restored == reference
+        print(f"genuine-omp local-appdata reference={reference_status} isolated={prior_status} "
+              f"restored={restored_status} matches-reference={same}", flush=True)
+        assert reference_status == "ok" and prior_status == "unavailable" and same, (
+            "USERPROFILE-only hypothesis did not reproduce and restore the same LocalAppData"
+        )
+        self.companion_env = {"OAB_OMP_PARENT_OWNER":str(oab), "USERPROFILE":runner_profile}
+        self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
+            "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
+            "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
+            "env":self.companion_env}}}),encoding="utf-8")
         self.stderr_path = root / "omp.stderr"
         stderr = stack.enter_context(self.stderr_path.open("wb"))
         self.notice_count = 0
@@ -253,7 +306,7 @@ class Omp:
             and entry.get("disabled") is True and entry.get("enabled") is False
             and entry.get("args") == ["mcp", "start", "--identity", self.identity, "--project",
                                       str(self.project), "--backend-url", self.base, "--no-auto-start"]
-            and entry.get("env") == {"OAB_OMP_PARENT_OWNER": str(self.oab)}
+            and entry.get("env") == self.companion_env
         )
         print(f"genuine-omp route binding exists={binding_exists} parsed={bool(binding)} "
               f"pid={binding.get('pid') == self.child.pid} sid={binding.get('sessionId') == self.sid} "
