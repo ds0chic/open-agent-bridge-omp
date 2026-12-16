@@ -480,10 +480,16 @@ class Omp:
         self.child.stdin.write(json.dumps({"id":idx,"type":command, **params})+"\n")
         self.child.stdin.flush()
         frame = self.receive(lambda f:f.get("type")=="response" and f.get("id")==idx, command)
-        if frame.get("success") is not True:
+        if frame.get("command") != command or frame.get("success") is not True:
             self.diagnostics(command)
-            raise AssertionError(f"genuine OMP refused {command}")
-        return frame["data"]
+            raise AssertionError(f"genuine OMP did not return a typed success for {command}")
+        # Normal upstream prompt admission deliberately omits the data field.
+        if command == "prompt" and "data" not in frame:
+            return None
+        data = frame.get("data")
+        if not isinstance(data, dict):
+            raise AssertionError("genuine OMP RPC response lacks its required data object")
+        return data
 
     def companion_log_diagnostics(self):
         # Read only the fixture HOME's existing extension log; never emit raw bytes.
