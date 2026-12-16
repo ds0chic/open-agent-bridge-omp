@@ -23,6 +23,20 @@ def stage(repo):
         "        ui::render_app(":"        panel_qa::before_frame(&mut self.state, &self.action_tx);\n        ui::render_app(",
         "        self.toasts.show(&ctx);":"        self.toasts.show(&ctx);\n        panel_qa::after_frame(&self.state, &ctx);",
     }
+    if os.environ.get("OAB_PANEL_QA_ISOLATED") == "1":
+        # The disposable artifact must never default to the installed Hub.
+        replacements["let args = parse_args();"] = """let args = parse_args();
+    let port: u16 = std::env::var("OAB_PANEL_QA_PORT")?.parse()?;
+    anyhow::ensure!(port >= 1024 && port != 4999
+        && args.backend_url == format!("http://127.0.0.1:{port}")
+        && args.identity.starts_with("qa-")
+        && std::env::var_os("OAB_PANEL_QA_DIR").is_some()
+        && std::env::var_os("OAB_PANEL_QA_CONVERSATION").is_some(),
+        "disposable loopback QA only");"""
+        replacements["UiAction::SwitchBackend(url) => {"] = """UiAction::SwitchBackend(url) => {
+                            if url != client.base_url() { continue; }"""
+        replacements['.with_title("Open Agent Bridge V2")'] = (
+            '.with_title("OAB - Temporary QA").with_active(false)')
     for old, new in replacements.items():
         assert s.count(old)==1, old
         s=s.replace(old,new)

@@ -1,0 +1,53 @@
+name: Build disposable Windows panel observer
+
+on:
+  push:
+    branches: [verify/oab-panel-standalone-renderer]
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-panel:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp'
+    runs-on: windows-2025
+    timeout-minutes: 22
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the existing r5 panel, protocol and observer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Expected Windows x64' }
+          if ((git show -s --format=%P HEAD) -ne '60cef9a4093464b9e75caec6a9c3e28e6e837c28') { throw 'Wrong parent' }
+          $paths = @(git diff --name-only 'HEAD^' HEAD)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 2 -or '.github/workflows/verify-panel-isolated-window.yml' -notin $paths -or 'scripts/fixtures/panel_qa.py' -notin $paths) { throw 'Wrong changes' }
+          if ((git rev-parse 'HEAD:frontend') -ne 'ac91dae017b43943ffa73623591a04a1b9fdbf9d') { throw 'Unexpected frontend' }
+          if ((git rev-parse 'HEAD:backend/crates/oab-protocol') -ne '6d75d735ea335be56c542fe228a394d970ad0bcf') { throw 'Unexpected protocol' }
+          if ((git rev-parse 'HEAD:scripts/fixtures/panel_qa.rs') -ne '89fa09d6602cab29dfe5a4ea7fbe5df457ecee13') { throw 'Unexpected observer' }
+
+      - name: Build only a guarded, temporary panel (no desktop data or Hub)
+        env:
+          OAB_PANEL_QA_ISOLATED: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          py -3 scripts/fixtures/panel_qa.py
+          if ($LASTEXITCODE -ne 0) { throw 'QA staging failed' }
+          cargo +stable build --locked --manifest-path frontend/Cargo.toml --bin oab-panel
+          if ($LASTEXITCODE -ne 0) { throw 'QA build failed' }
+          Copy-Item -LiteralPath 'frontend/target/debug/oab-panel.exe' -Destination 'oab-panel-qa.exe'
+          Write-Host "Disposable QA panel sha256=$((Get-FileHash -LiteralPath 'oab-panel-qa.exe' -Algorithm SHA256).Hash)"
+
+      - name: Retain the observer only, never a release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: oab-panel-qa-only-x64
+          path: oab-panel-qa.exe
+          if-no-files-found: error
+          retention-days: 1
