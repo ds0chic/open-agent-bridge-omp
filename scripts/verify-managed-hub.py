@@ -194,26 +194,28 @@ def smoke(args, root):
                           "sameStdio": True, "schemaPreserved": True, "newHubInstance": True}))
     finally:
         milestone("fixture cleanup start")
-        omp_resources.close()
-        if process is not None:
-            process.stdin.close()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                stop_owned(process)
         try:
-            health = http("/health")
-            instance = health.get("managedHub", {}).get("instanceId")
-            if instance in known:
-                cli("down", "--backend-url", base)
-                for _ in range(30):
-                    try:
-                        http("/health")
-                    except OSError:
-                        break
-                    time.sleep(0.1)
-        except OSError:
-            pass
+            omp_resources.close()
+        finally:
+            if process is not None:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    stop_owned(process)
+            try:
+                health = http("/health")
+                instance = health.get("managedHub", {}).get("instanceId")
+                if instance in known:
+                    cli("down", "--backend-url", base)
+                    for _ in range(30):
+                        try:
+                            http("/health")
+                        except OSError:
+                            break
+                        time.sleep(0.1)
+            except OSError:
+                pass
 
 
 def main():

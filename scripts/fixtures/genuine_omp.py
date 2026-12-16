@@ -1,4 +1,6 @@
 """Hosted genuine OMP boundary; only its local model provider is synthetic."""
+import ctypes as c
+from ctypes import wintypes as w
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -52,6 +54,74 @@ def local_appdata_probe(env, cwd):
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         pass
     return "probe-error", None
+
+
+class OwnedOmpJob:
+    """Unnamed job used only by the isolated hosted OMP fixture."""
+    class Accounting(c.Structure):
+        _fields_ = [(name, c.c_longlong) for name in ("user", "kernel", "period_user", "period_kernel")] + [
+            (name, w.DWORD) for name in ("faults", "total", "active", "terminated")]
+
+    def __init__(self):
+        self.kernel = c.WinDLL("kernel32", use_last_error=True)
+        signatures = {
+            "CreateJobObjectW": (w.HANDLE, (c.c_void_p, w.LPCWSTR)),
+            "AssignProcessToJobObject": (w.BOOL, (w.HANDLE, w.HANDLE)),
+            "QueryInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
+            "TerminateJobObject": (w.BOOL, (w.HANDLE, w.UINT)),
+            "CloseHandle": (w.BOOL, (w.HANDLE,)),
+        }
+        for name, (restype, args) in signatures.items():
+            fn = getattr(self.kernel, name)
+            fn.restype, fn.argtypes = restype, args
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise c.WinError(c.get_last_error())
+
+    def assign(self, child):
+        # Popen's retained handle is for this exact child, never a recycled PID.
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(child._handle)):
+            raise c.WinError(c.get_last_error())
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        data = self.Accounting()
+        while True:
+            if not self.kernel.QueryInformationJobObject(self.handle, 1, c.byref(data), c.sizeof(data), None):
+                raise c.WinError(c.get_last_error())
+            if not data.active:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(.05)
+
+    def terminate(self):
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            raise c.WinError(c.get_last_error())
+
+    def close(self):
+        if not self.kernel.CloseHandle(self.handle):
+            raise c.WinError(c.get_last_error())
+
+
+def remove_owned_native_module(home):
+    # Delete only the known native addon in this fixture's private OMP HOME.
+    # Successful deletion, not a process count or a sleep, is the unlock gate.
+    candidates = list((home / ".omp" / "natives" / "19.6.0").glob("embedded-*/pi_natives.win32-x64.node"))
+    for module in candidates:
+        if not module.resolve().is_relative_to(home.resolve()):
+            raise AssertionError("refuse native addon outside fixture HOME")
+    deadline = time.monotonic() + 5
+    for module in candidates:
+        while True:
+            try:
+                module.unlink(missing_ok=True)
+                break
+            except PermissionError as error:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("OMP fixture native addon remained locked after shutdown") from error
+                time.sleep(.1)
+    print(f"genuine-omp fixture native-addon-cleaned={len(candidates)}", flush=True)
 
 
 class Model(BaseHTTPRequestHandler):
@@ -134,16 +204,29 @@ class Omp:
         # OMP v19.6.0 rejects --no-tools together with --trusted-extension.
         # Permit only the read builtin, with an empty fixture workspace and
         # a local model that never requests tools.
+        job = OwnedOmpJob()
+        stack.callback(job.close)
         self.child = subprocess.Popen([str(executable),"--mode","rpc","--no-ui","--tools","read","--no-extensions",
             "--trusted-extension",str(extension),"--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
             encoding="utf-8",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
         child = self.child
         def finish():
-            child.stdin.close()
             try:
+                child.stdin.close()
+            finally:
+                if not job.wait(5):
+                    job.terminate()
+                    if not job.wait(5):
+                        raise RuntimeError("owned OMP processes did not exit")
+                    raise RuntimeError("owned OMP process tree needed forced cleanup")
                 child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                stop_owned(child)
+                remove_owned_native_module(home)
+
+        try:
+            job.assign(child)
+        except OSError:
+            stop_owned(child)
+            raise
         stack.callback(finish)
         self.frames = queue.Queue(maxsize=1024)
         self.identity = identity
