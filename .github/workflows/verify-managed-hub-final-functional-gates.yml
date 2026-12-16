@@ -1,0 +1,104 @@
+name: Managed Hub exact final functional gates
+on:
+  push:
+    branches: [verify/oab-managed-hub-final-functional-gates]
+permissions:
+  contents: read
+
+jobs:
+  receipt-coordinator:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-final-functional-gates'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      PRODUCT_SHA: a0e2e4b99510ad4c8a78dd316724764c2d59a3d0
+      PRODUCT_TREE: c7b5dfb293b551055e16381988b0f547d66607e6
+      PRODUCT_OMP: cbb04664aff92eaf971277c6621f22ee861319f8
+      PRODUCT_LOCK: 77b17d0de4a3cdad394336c7b838e35997204b74
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build exact clean product before QA overlay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $product = Join-Path $env:RUNNER_TEMP 'oab-receipt-product'
+          git worktree add --detach $product $env:PRODUCT_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Exact worktree unavailable' }
+          Push-Location $product
+          try {
+            if ((git rev-parse HEAD) -ne $env:PRODUCT_SHA -or
+                (git rev-parse 'HEAD^{tree}') -ne $env:PRODUCT_TREE -or
+                (git rev-parse 'HEAD:backend/Cargo.lock') -ne $env:PRODUCT_LOCK -or
+                (git rev-parse 'HEAD:connectors/omp/agent-bridge.ts') -ne $env:PRODUCT_OMP -or
+                (git status --porcelain)) { throw 'Bad product inputs' }
+            Set-Location backend
+            cargo +stable build --locked --bin oab-server
+            if ($LASTEXITCODE -ne 0) { throw 'Debug Hub build failed' }
+            cargo +stable build --locked --release --bin oab --bin oab-server
+            if ($LASTEXITCODE -ne 0) { throw 'Release product build failed' }
+            if (git status --porcelain) { throw 'Product source changed during builds' }
+            $snapshot = Join-Path $env:RUNNER_TEMP 'oab-receipt-clean-images'
+            New-Item -Path $snapshot -ItemType Directory | Out-Null
+            Copy-Item -LiteralPath 'target/debug/oab-server.exe' -Destination (Join-Path $snapshot 'baseline.exe')
+            foreach ($name in @('oab.exe','oab-server.exe')) {
+              Copy-Item -LiteralPath (Join-Path 'target/release' $name) -Destination (Join-Path $snapshot $name)
+            }
+            foreach ($name in @('baseline.exe', 'oab.exe', 'oab-server.exe')) {
+              $digest = (Get-FileHash -LiteralPath (Join-Path $snapshot $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+              Write-Host "$name SHA256 $digest"
+              "$name $digest" | Add-Content -LiteralPath (Join-Path $snapshot 'images.sha256')
+            }
+          } finally { Pop-Location }
+      - name: Compile only QA overlay and exercise production coordinator
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $snapshot = Join-Path $env:RUNNER_TEMP 'oab-receipt-clean-images'
+          $product = Join-Path $env:RUNNER_TEMP 'oab-receipt-product'
+          $backend = Join-Path $product 'backend'
+          $tests = Join-Path $backend 'crates/oab-server/tests'
+          $testFile = Join-Path $tests 'managed_receipt_coordinator.rs'
+          if (Test-Path -LiteralPath $testFile) { throw 'QA filename collision' }
+          New-Item -Path $tests -ItemType Directory -Force | Out-Null
+          Copy-Item -LiteralPath 'scripts/fixtures/managed_receipt_coordinator.rs' -Destination $testFile
+          $runner = Resolve-Path 'scripts/fixtures/run-managed-receipt-coordinator.py'
+          Push-Location $backend
+          try {
+            $output = cargo +stable test --locked -p oab-server --test managed_receipt_coordinator --no-run --message-format=json
+            if ($LASTEXITCODE -ne 0) { throw 'QA overlay compile failed' }
+            $executables = @($output | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'managed_receipt_coordinator' -and $_.executable })
+            if ($executables.Count -ne 1) { throw 'Expected one QA executable' }
+            foreach ($row in (Get-Content -LiteralPath (Join-Path $snapshot 'images.sha256'))) {
+              $name, $digest = $row.Split(' ',2)
+              if ((Get-FileHash -LiteralPath (Join-Path $snapshot $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) { throw 'Clean image digest changed' }
+            }
+            python $runner (Join-Path $snapshot 'oab.exe') (Join-Path $snapshot 'baseline.exe') (Join-Path $snapshot 'oab-server.exe') $executables[0].executable
+            if ($LASTEXITCODE -ne 0) { throw 'Managed receipt cases failed' }
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $testFile
+          }
+      - name: Genuine OMP same chat across Hub replacement and owned fixture teardown
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $snapshot = Join-Path $env:RUNNER_TEMP 'oab-receipt-clean-images'
+          foreach ($row in (Get-Content -LiteralPath (Join-Path $snapshot 'images.sha256'))) {
+            $name, $digest = $row.Split(' ',2)
+            if ((Get-FileHash -LiteralPath (Join-Path $snapshot $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) { throw 'Clean image digest changed' }
+          }
+          if ((git hash-object connectors/omp/agent-bridge.ts) -ne $env:PRODUCT_OMP) { throw 'Fixture OMP connector drift' }
+          $omp = Join-Path $env:RUNNER_TEMP 'omp.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash.ToLowerInvariant() -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP asset digest mismatch' }
+          $version = & $omp --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|[^0-9.])19[.]6[.]0([^0-9.]|$)') { throw 'OMP version check failed' }
+          $baseline = Join-Path $snapshot 'baseline.exe'
+          $candidate = Join-Path $snapshot 'oab-server.exe'
+          py -3 -u scripts/verify-managed-hub.py --oab (Join-Path $snapshot 'oab.exe') --baseline $baseline --candidate $candidate --baseline-sha256 (Get-FileHash $baseline).Hash.ToLowerInvariant() --candidate-sha256 (Get-FileHash $candidate).Hash.ToLowerInvariant() --genuine-omp $omp
+          if ($LASTEXITCODE -ne 0) { throw 'Genuine OMP handoff or owned cleanup failed' }

@@ -53,6 +53,7 @@ def run(mode, args, root):
                                   stdout=output, stderr=output, timeout=28).returncode
 
     initial = None
+    unresolved_driver = False
     try:
         require(command("up", "--managed-hub", "--hub-sha256", args.baseline_hash,
                         "--backend-url", BASE, "--db", str(db)) == 0, "fixture enrollment failed")
@@ -62,12 +63,16 @@ def run(mode, args, root):
         env.update(QA_RECEIPT_MODE=mode, QA_RECEIPT_INSTANCE=initial["instanceId"],
                    QA_RECEIPT_BINARY=str(args.candidate), QA_RECEIPT_SHA256=args.candidate_hash,
                    QA_RECEIPT_BASELINE_SHA256=args.baseline_hash)
-        result = subprocess.run([args.driver, "--exact", "managed_receipt_through_real_coordinator",
-                                 "--nocapture"], env=env, cwd=root, stdin=subprocess.DEVNULL,
-                                timeout=45)
+        try:
+            result = subprocess.run([args.driver, "--exact", "managed_receipt_through_real_coordinator",
+                                     "--nocapture"], env=env, cwd=root, stdin=subprocess.DEVNULL,
+                                    timeout=65)
+        except subprocess.TimeoutExpired as error:
+            unresolved_driver = True
+            raise RuntimeError("QA driver deadline: possible live coordinator; no active teardown") from error
         require(result.returncode == 0, "managed receipt fixture assertions failed")
     finally:
-        if not vacant():
+        if not unresolved_driver and not vacant():
             now = health()["managedHub"]
             handoff = root / "receipt-confirmed-instance"
             known = initial is not None and now["databaseId"] == initial["databaseId"]
@@ -75,11 +80,12 @@ def run(mode, args, root):
                     (handoff.is_file() and now["instanceId"] == handoff.read_text())),
                     "fixture refuses to stop an unattested instance")
             require(command("down", "--backend-url", BASE) == 0, "fixture Hub down failed")
-        deadline = time.monotonic() + 5
-        while not vacant():
-            require(time.monotonic() < deadline, "fixture endpoint remains occupied")
-            time.sleep(0.05)
-        print("receipt-coordinator: fixture vacancy verified", flush=True)
+        if not unresolved_driver:
+            deadline = time.monotonic() + 5
+            while not vacant():
+                require(time.monotonic() < deadline, "fixture endpoint remains occupied")
+                time.sleep(0.05)
+            print("receipt-coordinator: fixture vacancy verified", flush=True)
 
 
 def main():
@@ -96,8 +102,10 @@ def main():
         args.candidate_hash = hashlib.file_digest(candidate, "sha256").hexdigest()
     require(args.baseline_hash != args.candidate_hash, "distinct fixture artifacts required")
     for mode in ("delayed", "lost"):
-        with tempfile.TemporaryDirectory(dir=parent, prefix="oab-owned-receipt-") as owned:
-            run(mode, args, Path(owned))
+        owned = Path(tempfile.mkdtemp(dir=parent, prefix="oab-owned-receipt-"))
+        run(mode, args, owned)
+        shutil.rmtree(owned)
+        print("receipt-coordinator: fixture root removed", flush=True)
 
 
 if __name__ == "__main__":

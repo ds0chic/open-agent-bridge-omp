@@ -91,6 +91,9 @@ class OwnedOmpJob:
         _fields_ = [(name, c.c_longlong) for name in ("user", "kernel", "period_user", "period_kernel")] + [
             (name, w.DWORD) for name in ("faults", "total", "active", "terminated")]
 
+    class MemberList(c.Structure):
+        _fields_ = [("assigned", w.DWORD), ("listed", w.DWORD), ("pids", c.c_size_t * 32)]
+
     def __init__(self):
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
         signatures = {
@@ -100,6 +103,12 @@ class OwnedOmpJob:
             "QueryInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
             "TerminateJobObject": (w.BOOL, (w.HANDLE, w.UINT)),
             "CloseHandle": (w.BOOL, (w.HANDLE,)),
+            "OpenProcess": (w.HANDLE, (w.DWORD, w.BOOL, w.DWORD)),
+            "IsProcessInJob": (w.BOOL, (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))),
+            "WaitForSingleObject": (w.DWORD, (w.HANDLE, w.DWORD)),
+            "GetExitCodeProcess": (w.BOOL, (w.HANDLE, c.POINTER(w.DWORD))),
+            "GetProcessId": (w.DWORD, (w.HANDLE,)),
+            "QueryFullProcessImageNameW": (w.BOOL, (w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))),
         }
         for name, (restype, args) in signatures.items():
             fn = getattr(self.kernel, name)
@@ -129,17 +138,145 @@ class OwnedOmpJob:
         if not self.kernel.AssignProcessToJobObject(self.handle, int(child._handle)):
             raise c.WinError(c.get_last_error())
 
+    def active(self):
+        data = self.Accounting()
+        if not self.kernel.QueryInformationJobObject(self.handle, 1, c.byref(data), c.sizeof(data), None):
+            raise c.WinError(c.get_last_error())
+        return data.active
+
+    def observe(self, pid):
+        if pid is None or not 0 < pid < 2**32:
+            return None
+        handle = self.kernel.OpenProcess(0x100000 | 0x1000, False, pid)
+        if not handle:
+            return None
+        member = w.BOOL()
+        if not self.kernel.IsProcessInJob(handle, self.handle, c.byref(member)) or not member.value:
+            self.kernel.CloseHandle(handle)
+            return None
+        return handle
+
+    def state(self, handle):
+        if handle is None:
+            return "unobserved"
+        waited = self.kernel.WaitForSingleObject(handle, 0)
+        if waited == 258:
+            return "alive"
+        if waited != 0:
+            return "query-failed"
+        code = w.DWORD()
+        if not self.kernel.GetExitCodeProcess(handle, c.byref(code)):
+            return "query-failed"
+        return "exit-ok" if code.value == 0 else "exit-nonzero"
+
     def wait(self, seconds):
         deadline = time.monotonic() + seconds
-        data = self.Accounting()
-        while True:
-            if not self.kernel.QueryInformationJobObject(self.handle, 1, c.byref(data), c.sizeof(data), None):
-                raise c.WinError(c.get_last_error())
-            if not data.active:
-                return True
+        while self.active():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(.05)
+        return True
+
+    def same_image_role(self, handle, pid, host_pid, launcher_pid, timeout):
+        # The retained handle came from an exact same-image member of our job.
+        # Never pass the raw command to Python or print fields from CIM.
+        def still_ours():
+            member = w.BOOL()
+            return (self.kernel.GetProcessId(handle) == pid and self.state(handle) == "alive"
+                    and self.kernel.IsProcessInJob(handle, self.handle, c.byref(member)) and member.value)
+        if timeout <= 0 or not still_ours():
+            return "role-unknown/parent-unknown"
+        powershell = (Path(os.environ["SystemRoot"]) / "System32" /
+                      "WindowsPowerShell" / "v1.0" / "powershell.exe")
+        script = r"""
+$ErrorActionPreference='Stop'
+$p = Get-CimInstance Win32_Process -Filter 'ProcessId=__PID__'
+if ($null -eq $p -or $p.ProcessId -ne __PID__) { exit 3 }
+$role = 'unknown'
+$cmd = $p.CommandLine
+# Verified allowlist: OMP v19.6.0 cli/worker-selectors.ts + daemon/protocol.ts.
+if ($cmd -is [string] -and $cmd.Length -le 8192 -and
+    $cmd -cmatch '^\s*(?:"[^"]+"|[^\s"]+)\s+(?:"(__omp_worker_[a-z_]+)"|(__omp_worker_[a-z_]+))(?=\s|$)') {
+    $selector = if ($matches[1]) { $matches[1] } else { $matches[2] }
+    $role = switch -CaseSensitive ($selector) {
+       '__omp_worker_daemon' { 'daemon' }
+       '__omp_worker_session_lease' { 'session-lease' }
+       '__omp_worker_transcript_index' { 'transcript-index' }
+       '__omp_worker_parent_watchdog' { 'parent-watchdog' }
+       '__omp_worker_auto_update' { 'auto-update' }
+       '__omp_worker_stats_activity' { 'stats-activity' }
+       '__omp_worker_judgment_cache' { 'judgment-cache' }
+       '__omp_worker_mnemopi_store' { 'mnemopi-store' }
+       '__omp_worker_computer' { 'computer' }
+       '__omp_worker_subagent' { 'subagent' }
+       default { 'unknown' }
+    }
+}
+$parent = if ($p.ParentProcessId -eq __HOST__) { 'host' }
+          elseif ($p.ParentProcessId -eq __LAUNCHER__) { 'launcher' }
+          else { 'other' }
+[Console]::Write("role-$role/parent-$parent")
+"""
+        script = script.replace("__PID__", str(pid)).replace("__HOST__", str(host_pid or 0)).replace(
+            "__LAUNCHER__", str(launcher_pid))
+        try:
+            observed = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return "role-unknown/parent-unknown"
+        roles = ("daemon", "session-lease", "transcript-index", "parent-watchdog", "auto-update",
+                 "stats-activity", "judgment-cache", "mnemopi-store", "computer", "subagent", "unknown")
+        allowed = {f"role-{role}/parent-{parent}".encode("ascii")
+                   for role in roles for parent in ("host", "launcher", "other")}
+        if observed.returncode == 0 and observed.stdout in allowed and still_ours():
+            return observed.stdout.decode("ascii")
+        return "role-unknown/parent-unknown"
+
+    def membership_summary(self, launcher_pid, omp_pid, companion_pid, executable, adapter):
+        members = self.MemberList()
+        # JobObjectBasicProcessIdList, only for this exact unnamed owned Job.
+        if not self.kernel.QueryInformationJobObject(self.handle, 3, c.byref(members), c.sizeof(members), None):
+            return "unavailable"
+        if members.assigned != members.listed or members.listed > len(members.pids):
+            return "incomplete"
+        counts = {}
+        known = {pid: label for pid, label in (
+            (launcher_pid, "launcher"), (omp_pid, "omp-host"), (companion_pid, "omp-companion")
+        ) if pid is not None}
+        def path_key(path):
+            return os.path.normcase(os.path.abspath(path))
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        images = {path_key(path): category for path, category in (
+            (executable, "same-omp-image"),
+            (sys.executable, "same-python-image"), (system / "conhost.exe", "system-conhost"),
+            (system / "OpenConsole.exe", "system-openconsole"),
+            (system / "WindowsPowerShell" / "v1.0" / "powershell.exe", "system-powershell"),
+        )}
+        if adapter is not None:
+            images[path_key(adapter)] = "same-adapter-image"
+        deadline = time.monotonic() + 3
+        for pid in members.pids[:members.listed]:
+            handle = self.observe(pid)  # Query/sync-only, with membership recheck.
+            if handle is None:
+                key = "unobserved"
+            else:
+                try:
+                    category = known.get(pid)
+                    if category is None:
+                        image = c.create_unicode_buffer(32768)
+                        size = w.DWORD(len(image))
+                        if self.kernel.QueryFullProcessImageNameW(handle, 0, image, c.byref(size)):
+                            category = images.get(path_key(image.value), "unmapped-image")
+                        else:
+                            category = "image-unavailable"
+                    key = category + ":" + self.state(handle)
+                    if key == "same-omp-image:alive":
+                        key += "/" + self.same_image_role(handle, pid, omp_pid, launcher_pid,
+                                                         deadline - time.monotonic())
+                finally:
+                    self.kernel.CloseHandle(handle)
+            counts[key] = counts.get(key, 0) + 1
+        return ",".join(f"{category}={counts[category]}" for category in sorted(counts)) or "empty"
 
     def terminate(self):
         if not self.kernel.TerminateJobObject(self.handle, 1):
@@ -154,6 +291,8 @@ def remove_owned_native_module(home):
     # Delete only the known native addon in this fixture's private OMP HOME.
     # Successful deletion, not a process count or a sleep, is the unlock gate.
     candidates = list((home / ".omp" / "natives" / "19.6.0").glob("embedded-*/pi_natives.win32-x64.node"))
+    if not candidates:
+        raise AssertionError("expected fixture native addon to prove unlock")
     for module in candidates:
         if not module.resolve().is_relative_to(home.resolve()):
             raise AssertionError("refuse native addon outside fixture HOME")
@@ -199,7 +338,8 @@ class Omp:
         home.mkdir()
         extension = profile / "extensions" / "open-agent-bridge.ts"
         extension.parent.mkdir(parents=True)
-        shutil.copy2(Path(__file__).resolve().parents[2] / "connectors/omp/agent-bridge.ts", extension)
+        if oab is not None:
+            shutil.copy2(Path(__file__).resolve().parents[2] / "connectors/omp/agent-bridge.ts", extension)
         provider = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         stack.callback(provider.server_close)
@@ -216,7 +356,7 @@ class Omp:
         self.base = base
         allow = {"systemroot","windir","comspec","pathext","path","temp","tmp","localappdata",
                  "computername","hostname",
-                 "xdg_runtime_dir","agent_bridge_state_dir","oab_db","oab_no_tailscale"}
+                 "xdg_runtime_dir","agent_bridge_state_dir","oab_db","oab_no_tailscale","omp_daemon_dir"}
         child_env = {k:v for k,v in env.items() if k.lower() in allow}
         child_env.update(HOME=str(home),USERPROFILE=str(home),APPDATA=str(home),
                          PI_CODING_AGENT_DIR=str(profile),PI_NO_TITLE="1")
@@ -225,23 +365,24 @@ class Omp:
         hub_env = {key.upper(): value for key, value in env.items()}
         self.pid_domain = "win32:" + hub_env.get("COMPUTERNAME", hub_env.get("HOSTNAME", "localhost")).lower()
         self.runtime = Path(hub_env["XDG_RUNTIME_DIR"])
-        runner_profile = hub_env.get("USERPROFILE", "")
-        assert runner_profile and Path(runner_profile).is_absolute(), "runner profile not available"
-        # Change only the OAB companion's USERPROFILE. The genuine OMP
-        # process, its logs, and explicit OAB state/DB roots stay isolated.
-        reference_status, reference = local_appdata_probe(env, project)
-        companion_status, resolved = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
-        same = reference is not None and resolved == reference
-        print(f"genuine-omp profile-match reference={reference_status} companion={companion_status} "
-              f"matches-reference={same}", flush=True)
-        assert reference_status == "ok" and companion_status == "ok" and same, (
-            "synthetic companion must resolve the same LocalAppData as the managed enrollment"
-        )
-        self.companion_env = {"OAB_OMP_PARENT_OWNER":str(oab), "USERPROFILE":runner_profile}
-        self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
-            "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
-            "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
-            "env":self.companion_env}}}),encoding="utf-8")
+        if oab is not None:
+            runner_profile = hub_env.get("USERPROFILE", "")
+            assert runner_profile and Path(runner_profile).is_absolute(), "runner profile not available"
+            # Change only the OAB companion's USERPROFILE. The genuine OMP
+            # process, its logs, and explicit OAB state/DB roots stay isolated.
+            reference_status, reference = local_appdata_probe(env, project)
+            companion_status, resolved = local_appdata_probe({**child_env, "USERPROFILE": runner_profile}, project)
+            same = reference is not None and resolved == reference
+            print(f"genuine-omp profile-match reference={reference_status} companion={companion_status} "
+                  f"matches-reference={same}", flush=True)
+            assert reference_status == "ok" and companion_status == "ok" and same, (
+                "synthetic companion must resolve the same LocalAppData as the managed enrollment"
+            )
+            self.companion_env = {"OAB_OMP_PARENT_OWNER":str(oab), "USERPROFILE":runner_profile}
+            self.config.write_text(json.dumps({"mcpServers":{"open-agent-bridge":{
+                "command":str(oab),"cwd":str(project),"enabled":False,"disabled":True,
+                "args":["mcp","start","--identity",identity,"--project",str(project),"--backend-url",base,"--no-auto-start"],
+                "env":self.companion_env}}}),encoding="utf-8")
         self.stderr_path = root / "omp.stderr"
         stderr = stack.enter_context(self.stderr_path.open("wb"))
         self.notice_count = 0
@@ -254,22 +395,60 @@ class Omp:
         pid_path = root / "omp-fixture.pid"
         self.child = subprocess.Popen([sys.executable, "-I", "-S", "-u", "-c", _OMP_LAUNCHER, str(pid_path),
             str(executable),"--mode","rpc","--no-ui","--tools","read","--no-extensions",
-            "--trusted-extension",str(extension),"--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
+            *(["--trusted-extension", str(extension)] if oab is not None else []),
+            "--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
             encoding="utf-8",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
         child = self.child
+        discard = threading.Event()
+        eof = threading.Event()
+        reader = None
+        self.host_pid = None
+
         def finish():
+            # Read stdout until EOF even when no further RPC messages are needed.
+            discard.set()
+            host = job.observe(self.host_pid)
+            companion_pid = self.companion_pid() if host is not None and oab is not None else None
+            companion = job.observe(companion_pid)
             try:
                 child.stdin.close()
-            finally:
                 if not job.wait(5):
+                    sidecar = (self.runtime / "open-agent-bridge" / f"omp-session-{self.host_pid}.json")
+                    print(f"genuine-omp cleanup launcher-alive={child.poll() is None} "
+                          f"host={job.state(host)} companion={job.state(companion)} job-active={job.active()} "
+                          f"stdout-eof={eof.is_set()} sidecar-present={sidecar.is_file()}", flush=True)
+                    # Only one independently attested, intentionally persistent
+                    # upstream helper may remain. Any product or unknown worker is red.
+                    try:
+                        members = job.membership_summary(child.pid, self.host_pid, companion_pid, executable, oab)
+                    except Exception:
+                        members = "unavailable"
+                    print(f"genuine-omp cleanup owned-job-members={members}", flush=True)
+                    accepted = (child.poll() == 0 and job.state(host) == "exit-ok"
+                                and job.state(companion) in ("exit-ok", "exit-nonzero")
+                                and eof.is_set() and not sidecar.is_file()
+                                and members == "same-omp-image:alive/role-daemon/parent-host=1"
+                                and job.active() == 1)
+                    # Terminate only this exact private kill-on-close fixture Job;
+                    # keep its handle open so empty accounting can be confirmed.
                     job.terminate()
                     if not job.wait(5):
                         raise RuntimeError("owned OMP processes did not exit")
-                    raise RuntimeError("owned OMP process tree needed forced cleanup")
+                    if not accepted:
+                        raise RuntimeError("unexpected owned OMP process needed forced cleanup")
+                    print("genuine-omp cleanup fixture-owned upstream daemon stopped by Job teardown; not graceful",
+                          flush=True)
                 rc = child.wait(timeout=5)
+                if reader is not None:
+                    reader.join(timeout=2)
                 remove_owned_native_module(home)
-                if rc != 0:
-                    raise RuntimeError(f"owned OMP launcher reported abnormal exit code={rc}")
+                if rc != 0 or job.state(host) != "exit-ok" or not eof.is_set():
+                    raise RuntimeError("genuine OMP did not prove zero exit and drained EOF")
+                print("genuine-omp cleanup verified real-child-exit-ok stdout-eof job-empty", flush=True)
+            finally:
+                for handle in (host, companion):
+                    if handle is not None:
+                        job.kernel.CloseHandle(handle)
 
         try:
             job.assign(child)
@@ -282,26 +461,39 @@ class Omp:
         self.frames = queue.Queue(maxsize=1024)
         self.identity = identity
         self.sid = self.aid = None
+        def post(frame):
+            while not discard.is_set():
+                try:
+                    self.frames.put(frame,timeout=.1)
+                    return
+                except queue.Full:
+                    pass
+
         def drain():
             try:
                 for line in child.stdout:
+                    if discard.is_set():
+                        continue
                     try:
                         frame = json.loads(line)
                     except ValueError:
                         if not self.ready.is_set() and self.notice_count < 8 and len(line) <= 2048:
                             self.notice_count += 1
                             continue
-                        break
+                        # Expose the malformed stream to assertions but keep draining.
+                        post(None)
+                        discard.set()
+                        continue
                     if isinstance(frame,dict) and frame.get("type")=="ready":
                         self.ready.set()
-                    self.frames.put(frame,timeout=3)
-            except (ValueError, queue.Full):
+                    post(frame)
+                eof.set()
+            except (ValueError, OSError):
                 pass
-            try:
-                self.frames.put(None,timeout=3)
-            except queue.Full:
-                pass
-        threading.Thread(target=drain,daemon=True).start()
+            post(None)
+
+        reader = threading.Thread(target=drain,daemon=True)
+        reader.start()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and child.poll() is None:
             try:
@@ -356,15 +548,21 @@ class Omp:
         self.diagnostics(stage)
         raise AssertionError(f"genuine OMP timeout at {stage}")
 
-    def rpc(self, command):
+    def rpc(self, command, **params):
         idx = uuid.uuid4().hex
-        self.child.stdin.write(json.dumps({"id":idx,"type":command})+"\n")
+        self.child.stdin.write(json.dumps({"id":idx,"type":command, **params})+"\n")
         self.child.stdin.flush()
         frame = self.receive(lambda f:f.get("type")=="response" and f.get("id")==idx, command)
-        if frame.get("success") is not True:
+        if frame.get("command") != command or frame.get("success") is not True:
             self.diagnostics(command)
-            raise AssertionError(f"genuine OMP refused {command}")
-        return frame["data"]
+            raise AssertionError(f"genuine OMP did not return a typed success for {command}")
+        # Normal upstream prompt admission deliberately omits the data field.
+        if command == "prompt" and "data" not in frame:
+            return None
+        data = frame.get("data")
+        if not isinstance(data, dict):
+            raise AssertionError("genuine OMP RPC response lacks its required data object")
+        return data
 
     def companion_log_diagnostics(self):
         # Read only the fixture HOME's existing extension log; never emit raw bytes.
@@ -477,23 +675,33 @@ class Omp:
                   f"healthy={sum(row.get('healthy') is True for row in own)} "
                   f"connected={sum(row.get('wsConnected') is True for row in own)}", flush=True)
 
-    def companion_status(self):
-        # Read-only, direct children of this owned fixture OMP only. No raw process rows.
+    def query_companion(self):
+        # Discover only direct children of this owned hosted OMP by exact
+        # executable. The PID is private and subsequently checked in our job.
         powershell = (Path(os.environ["SystemRoot"]) / "System32" /
                       "WindowsPowerShell" / "v1.0" / "powershell.exe")
         script = (
             "$ErrorActionPreference='Stop'; "
             f"$rows=Get-CimInstance Win32_Process -Filter 'ParentProcessId={self.host_pid}'; "
             "$exact=@($rows | Where-Object { $_.ExecutablePath -eq $env:OAB_FIXTURE_EXE }); "
-            "if ($exact.Count -gt 0) { exit 0 }; exit 3"
+            "if ($exact.Count -eq 1) { [Console]::Write($exact[0].ProcessId); exit 0 }; exit 3"
         )
         try:
             result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
                 env={**os.environ, "OAB_FIXTURE_EXE": str(self.oab)},
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
-            return "unavailable"
-        return {0:"present", 3:"not-observed"}.get(result.returncode, "unavailable")
+            return "unavailable", None
+        value = result.stdout.strip()
+        if result.returncode == 0 and 0 < len(value) <= 10 and value.isdigit():
+            return "present", int(value)
+        return ("not-observed" if result.returncode == 3 else "unavailable"), None
+
+    def companion_status(self):
+        return self.query_companion()[0]
+
+    def companion_pid(self):
+        return self.query_companion()[1]
 
     def route(self, http, first):
         if first:
