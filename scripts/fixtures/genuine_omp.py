@@ -107,6 +107,7 @@ class OwnedOmpJob:
             "IsProcessInJob": (w.BOOL, (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))),
             "WaitForSingleObject": (w.DWORD, (w.HANDLE, w.DWORD)),
             "GetExitCodeProcess": (w.BOOL, (w.HANDLE, c.POINTER(w.DWORD))),
+            "GetProcessId": (w.DWORD, (w.HANDLE,)),
             "QueryFullProcessImageNameW": (w.BOOL, (w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))),
         }
         for name, (restype, args) in signatures.items():
@@ -176,6 +177,61 @@ class OwnedOmpJob:
             time.sleep(.05)
         return True
 
+    def same_image_role(self, handle, pid, host_pid, launcher_pid, timeout):
+        # The retained handle came from an exact same-image member of our job.
+        # Never pass the raw command to Python or print fields from CIM.
+        def still_ours():
+            member = w.BOOL()
+            return (self.kernel.GetProcessId(handle) == pid and self.state(handle) == "alive"
+                    and self.kernel.IsProcessInJob(handle, self.handle, c.byref(member)) and member.value)
+        if timeout <= 0 or not still_ours():
+            return "role-unknown/parent-unknown"
+        powershell = (Path(os.environ["SystemRoot"]) / "System32" /
+                      "WindowsPowerShell" / "v1.0" / "powershell.exe")
+        script = r"""
+$ErrorActionPreference='Stop'
+$p = Get-CimInstance Win32_Process -Filter 'ProcessId=__PID__'
+if ($null -eq $p -or $p.ProcessId -ne __PID__) { exit 3 }
+$role = 'unknown'
+$cmd = $p.CommandLine
+# Verified allowlist: OMP v19.6.0 cli/worker-selectors.ts + daemon/protocol.ts.
+if ($cmd -is [string] -and $cmd.Length -le 8192 -and
+    $cmd -cmatch '^\s*(?:"[^"]+"|[^\s"]+)\s+(?:"(__omp_worker_[a-z_]+)"|(__omp_worker_[a-z_]+))(?=\s|$)') {
+    $selector = if ($matches[1]) { $matches[1] } else { $matches[2] }
+    $role = switch -CaseSensitive ($selector) {
+       '__omp_worker_daemon' { 'daemon' }
+       '__omp_worker_session_lease' { 'session-lease' }
+       '__omp_worker_transcript_index' { 'transcript-index' }
+       '__omp_worker_parent_watchdog' { 'parent-watchdog' }
+       '__omp_worker_auto_update' { 'auto-update' }
+       '__omp_worker_stats_activity' { 'stats-activity' }
+       '__omp_worker_judgment_cache' { 'judgment-cache' }
+       '__omp_worker_mnemopi_store' { 'mnemopi-store' }
+       '__omp_worker_computer' { 'computer' }
+       '__omp_worker_subagent' { 'subagent' }
+       default { 'unknown' }
+    }
+}
+$parent = if ($p.ParentProcessId -eq __HOST__) { 'host' }
+          elseif ($p.ParentProcessId -eq __LAUNCHER__) { 'launcher' }
+          else { 'other' }
+[Console]::Write("role-$role/parent-$parent")
+"""
+        script = script.replace("__PID__", str(pid)).replace("__HOST__", str(host_pid or 0)).replace(
+            "__LAUNCHER__", str(launcher_pid))
+        try:
+            observed = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return "role-unknown/parent-unknown"
+        roles = ("daemon", "session-lease", "transcript-index", "parent-watchdog", "auto-update",
+                 "stats-activity", "judgment-cache", "mnemopi-store", "computer", "subagent", "unknown")
+        allowed = {f"role-{role}/parent-{parent}".encode("ascii")
+                   for role in roles for parent in ("host", "launcher", "other")}
+        if observed.returncode == 0 and observed.stdout in allowed and still_ours():
+            return observed.stdout.decode("ascii")
+        return "role-unknown/parent-unknown"
+
     def membership_summary(self, launcher_pid, omp_pid, companion_pid, executable, adapter):
         members = self.MemberList()
         # JobObjectBasicProcessIdList, only for this exact unnamed owned Job.
@@ -198,6 +254,7 @@ class OwnedOmpJob:
         )}
         if adapter is not None:
             images[path_key(adapter)] = "same-adapter-image"
+        deadline = time.monotonic() + 3
         for pid in members.pids[:members.listed]:
             handle = self.observe(pid)  # Query/sync-only, with membership recheck.
             if handle is None:
@@ -213,6 +270,9 @@ class OwnedOmpJob:
                         else:
                             category = "image-unavailable"
                     key = category + ":" + self.state(handle)
+                    if key == "same-omp-image:alive":
+                        key += "/" + self.same_image_role(handle, pid, omp_pid, launcher_pid,
+                                                         deadline - time.monotonic())
                 finally:
                     self.kernel.CloseHandle(handle)
             counts[key] = counts.get(key, 0) + 1
