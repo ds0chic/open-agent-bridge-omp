@@ -101,7 +101,8 @@ class OwnedOmpJob:
             "SetInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)),
             "AssignProcessToJobObject": (w.BOOL, (w.HANDLE, w.HANDLE)),
             "QueryInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
-            "TerminateJobObject": (w.BOOL, (w.HANDLE, w.UINT)),
+            "TerminateProcess": (w.BOOL, (w.HANDLE, w.UINT)),
+            "CompareObjectHandles": (w.BOOL, (w.HANDLE, w.HANDLE)),
             "CloseHandle": (w.BOOL, (w.HANDLE,)),
             "OpenProcess": (w.HANDLE, (w.DWORD, w.BOOL, w.DWORD)),
             "IsProcessInJob": (w.BOOL, (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))),
@@ -232,55 +233,47 @@ $parent = if ($p.ParentProcessId -eq __HOST__) { 'host' }
             return observed.stdout.decode("ascii")
         return "role-unknown/parent-unknown"
 
-    def membership_summary(self, launcher_pid, omp_pid, companion_pid, executable, adapter):
+    def singleton_pid(self):
         members = self.MemberList()
-        # JobObjectBasicProcessIdList, only for this exact unnamed owned Job.
         if not self.kernel.QueryInformationJobObject(self.handle, 3, c.byref(members), c.sizeof(members), None):
-            return "unavailable"
-        if members.assigned != members.listed or members.listed > len(members.pids):
-            return "incomplete"
-        counts = {}
-        known = {pid: label for pid, label in (
-            (launcher_pid, "launcher"), (omp_pid, "omp-host"), (companion_pid, "omp-companion")
-        ) if pid is not None}
-        def path_key(path):
-            return os.path.normcase(os.path.abspath(path))
-        system = Path(os.environ["SystemRoot"]) / "System32"
-        images = {path_key(path): category for path, category in (
-            (executable, "same-omp-image"),
-            (sys.executable, "same-python-image"), (system / "conhost.exe", "system-conhost"),
-            (system / "OpenConsole.exe", "system-openconsole"),
-            (system / "WindowsPowerShell" / "v1.0" / "powershell.exe", "system-powershell"),
-        )}
-        if adapter is not None:
-            images[path_key(adapter)] = "same-adapter-image"
-        deadline = time.monotonic() + 3
-        for pid in members.pids[:members.listed]:
-            handle = self.observe(pid)  # Query/sync-only, with membership recheck.
-            if handle is None:
-                key = "unobserved"
-            else:
-                try:
-                    category = known.get(pid)
-                    if category is None:
-                        image = c.create_unicode_buffer(32768)
-                        size = w.DWORD(len(image))
-                        if self.kernel.QueryFullProcessImageNameW(handle, 0, image, c.byref(size)):
-                            category = images.get(path_key(image.value), "unmapped-image")
-                        else:
-                            category = "image-unavailable"
-                    key = category + ":" + self.state(handle)
-                    if key == "same-omp-image:alive":
-                        key += "/" + self.same_image_role(handle, pid, omp_pid, launcher_pid,
-                                                         deadline - time.monotonic())
-                finally:
-                    self.kernel.CloseHandle(handle)
-            counts[key] = counts.get(key, 0) + 1
-        return ",".join(f"{category}={counts[category]}" for category in sorted(counts)) or "empty"
+            return None
+        return members.pids[0] if members.assigned == members.listed == 1 else None
 
-    def terminate(self):
-        if not self.kernel.TerminateJobObject(self.handle, 1):
-            raise c.WinError(c.get_last_error())
+    def stop_attested_daemon(self, launcher_pid, omp_pid, companion_pid, executable):
+        daemon = self.singleton_pid()
+        if daemon is None or daemon in (launcher_pid, omp_pid, companion_pid):
+            raise RuntimeError("unexpected owned OMP membership at cleanup")
+        observed = self.observe(daemon)  # Query and synchronize only.
+        if observed is None:
+            raise RuntimeError("could not retain exact owned OMP daemon")
+        stop_handle = None
+        try:
+            image = c.create_unicode_buffer(32768)
+            size = w.DWORD(len(image))
+            if (not self.kernel.QueryFullProcessImageNameW(observed, 0, image, c.byref(size))
+                    or os.path.normcase(os.path.abspath(image.value)) !=
+                       os.path.normcase(os.path.abspath(executable))
+                    or self.same_image_role(observed, daemon, omp_pid, launcher_pid, 3)
+                       != "role-daemon/parent-host"):
+                raise RuntimeError("remaining owned member not confirmed as direct upstream daemon")
+            # The query handle keeps the original Windows object alive. Acquire
+            # terminate rights only after classifying this exact private member.
+            # CompareObjectHandles also excludes recycled numeric PIDs.
+            stop_handle = self.kernel.OpenProcess(0x0001, False, daemon)
+            member = w.BOOL()
+            if (not stop_handle or not self.kernel.CompareObjectHandles(observed, stop_handle)
+                    or self.singleton_pid() != daemon or self.state(observed) != "alive"
+                    or not self.kernel.IsProcessInJob(observed, self.handle, c.byref(member))
+                    or not member.value):
+                raise RuntimeError("owned OMP daemon changed before fixture cleanup")
+            if not self.kernel.TerminateProcess(stop_handle, 1):
+                raise RuntimeError("owned OMP daemon termination failed")
+            if self.kernel.WaitForSingleObject(observed, 5000) != 0 or not self.wait(1):
+                raise RuntimeError("exact owned daemon or its Job did not reach empty")
+        finally:
+            if stop_handle:
+                self.kernel.CloseHandle(stop_handle)
+            self.kernel.CloseHandle(observed)
 
     def close(self):
         if not self.kernel.CloseHandle(self.handle):
@@ -417,26 +410,14 @@ class Omp:
                     print(f"genuine-omp cleanup launcher-alive={child.poll() is None} "
                           f"host={job.state(host)} companion={job.state(companion)} job-active={job.active()} "
                           f"stdout-eof={eof.is_set()} sidecar-present={sidecar.is_file()}", flush=True)
-                    # Only one independently attested, intentionally persistent
-                    # upstream helper may remain. Any product or unknown worker is red.
-                    try:
-                        members = job.membership_summary(child.pid, self.host_pid, companion_pid, executable, oab)
-                    except Exception:
-                        members = "unavailable"
-                    print(f"genuine-omp cleanup owned-job-members={members}", flush=True)
-                    accepted = (child.poll() == 0 and job.state(host) == "exit-ok"
-                                and job.state(companion) in ("exit-ok", "exit-nonzero")
-                                and eof.is_set() and not sidecar.is_file()
-                                and members == "same-omp-image:alive/role-daemon/parent-host=1"
-                                and job.active() == 1)
-                    # Terminate only this exact private kill-on-close fixture Job;
-                    # keep its handle open so empty accounting can be confirmed.
-                    job.terminate()
-                    if not job.wait(5):
-                        raise RuntimeError("owned OMP processes did not exit")
-                    if not accepted:
-                        raise RuntimeError("unexpected owned OMP process needed forced cleanup")
-                    print("genuine-omp cleanup fixture-owned upstream daemon stopped by Job teardown; not graceful",
+                    if (child.poll() != 0 or job.state(host) != "exit-ok"
+                            or job.state(companion) not in ("exit-ok", "exit-nonzero")
+                            or not eof.is_set() or sidecar.is_file()):
+                        raise RuntimeError("unexpected owned OMP host or companion lifecycle")
+                    # The cleanup exception applies only to this retained,
+                    # attested upstream daemon object, not to the Job as a whole.
+                    job.stop_attested_daemon(child.pid, self.host_pid, companion_pid, executable)
+                    print("genuine-omp cleanup attested fixture-owned upstream daemon stopped; not graceful",
                           flush=True)
                 rc = child.wait(timeout=5)
                 if reader is not None:
