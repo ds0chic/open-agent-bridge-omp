@@ -571,6 +571,7 @@ async fn cmd_peers(backend_url: &str, refresh: bool, json_out: bool) -> Result<(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "Existing private discovery handler mirrors explicit CLI filters")]
 async fn cmd_discover(
     backend_url: &str,
     identity: &str,

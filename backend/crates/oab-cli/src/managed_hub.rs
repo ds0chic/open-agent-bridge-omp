@@ -10,7 +10,7 @@ use oab_sys::{
 };
 use serde_json::Value;
 use std::{fs::File, io::{self, Read, Write}, path::{Path, PathBuf}, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::{Child, Command}, time::{sleep, timeout, Instant}};
+use tokio::{io::AsyncWriteExt, process::{Child, Command}, time::{sleep, timeout}};
 use uuid::Uuid;
 
 const MANAGED_PORT: u16 = 4999;

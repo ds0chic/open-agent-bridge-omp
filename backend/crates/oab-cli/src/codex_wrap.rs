@@ -65,6 +65,7 @@ pub async fn cmd_wrap_codex(
     ).await
 }
 
+#[expect(clippy::too_many_arguments, reason = "Existing private wrapper mirrors explicit CLI inputs and its test hooks")]
 pub(crate) async fn cmd_wrap_codex_using<F, Fut>(
     project: Option<PathBuf>,
     thread_id_opt: Option<String>,
