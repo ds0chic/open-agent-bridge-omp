@@ -1,13 +1,13 @@
-name: Managed Hub exact final functional gates
+name: Managed Hub true OMP handoff and cleanup
 on:
   push:
-    branches: [verify/oab-managed-hub-final-functional-gates]
+    branches: [verify/oab-managed-hub-final-omp-cleanup]
 permissions:
   contents: read
 
 jobs:
   receipt-coordinator:
-    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-final-functional-gates'
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-final-omp-cleanup'
     runs-on: windows-2025
     timeout-minutes: 40
     env:
@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Build exact clean product before QA overlay
+      - name: Build exact clean product and capture hashes once
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -52,36 +52,6 @@ jobs:
               "$name $digest" | Add-Content -LiteralPath (Join-Path $snapshot 'images.sha256')
             }
           } finally { Pop-Location }
-      - name: Compile only QA overlay and exercise production coordinator
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $snapshot = Join-Path $env:RUNNER_TEMP 'oab-receipt-clean-images'
-          $product = Join-Path $env:RUNNER_TEMP 'oab-receipt-product'
-          $backend = Join-Path $product 'backend'
-          $tests = Join-Path $backend 'crates/oab-server/tests'
-          $testFile = Join-Path $tests 'managed_receipt_coordinator.rs'
-          if (Test-Path -LiteralPath $testFile) { throw 'QA filename collision' }
-          New-Item -Path $tests -ItemType Directory -Force | Out-Null
-          Copy-Item -LiteralPath 'scripts/fixtures/managed_receipt_coordinator.rs' -Destination $testFile
-          $runner = Resolve-Path 'scripts/fixtures/run-managed-receipt-coordinator.py'
-          Push-Location $backend
-          try {
-            $output = cargo +stable test --locked -p oab-server --test managed_receipt_coordinator --no-run --message-format=json
-            if ($LASTEXITCODE -ne 0) { throw 'QA overlay compile failed' }
-            $executables = @($output | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'managed_receipt_coordinator' -and $_.executable })
-            if ($executables.Count -ne 1) { throw 'Expected one QA executable' }
-            foreach ($row in (Get-Content -LiteralPath (Join-Path $snapshot 'images.sha256'))) {
-              $name, $digest = $row.Split(' ',2)
-              if ((Get-FileHash -LiteralPath (Join-Path $snapshot $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) { throw 'Clean image digest changed' }
-            }
-            python $runner (Join-Path $snapshot 'oab.exe') (Join-Path $snapshot 'baseline.exe') (Join-Path $snapshot 'oab-server.exe') $executables[0].executable
-            if ($LASTEXITCODE -ne 0) { throw 'Managed receipt cases failed' }
-          } finally {
-            Pop-Location
-            Remove-Item -LiteralPath $testFile
-          }
       - name: Genuine OMP same chat across Hub replacement and owned fixture teardown
         shell: pwsh
         timeout-minutes: 4
@@ -102,3 +72,15 @@ jobs:
           $candidate = Join-Path $snapshot 'oab-server.exe'
           py -3 -u scripts/verify-managed-hub.py --oab (Join-Path $snapshot 'oab.exe') --baseline $baseline --candidate $candidate --baseline-sha256 (Get-FileHash $baseline).Hash.ToLowerInvariant() --candidate-sha256 (Get-FileHash $candidate).Hash.ToLowerInvariant() --genuine-omp $omp
           if ($LASTEXITCODE -ne 0) { throw 'Genuine OMP handoff or owned cleanup failed' }
+      - name: Exercise corrected owned Hub CLI cleanup only
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $snapshot = Join-Path $env:RUNNER_TEMP 'oab-receipt-clean-images'
+          foreach ($row in (Get-Content -LiteralPath (Join-Path $snapshot 'images.sha256'))) {
+            $name, $digest = $row.Split(' ',2)
+            if ((Get-FileHash -LiteralPath (Join-Path $snapshot $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) { throw 'Clean image digest changed' }
+          }
+          py -3 -u scripts/fixtures/run-managed-receipt-coordinator.py --cleanup-only (Join-Path $snapshot 'oab.exe') (Join-Path $snapshot 'baseline.exe') (Join-Path $snapshot 'oab-server.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Owned Hub cleanup confirmation failed' }

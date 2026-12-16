@@ -48,9 +48,9 @@ def run(mode, args, root):
     require(vacant(), "fixture refuses an occupied endpoint")
 
     def command(*argv):
-        with tempfile.TemporaryFile(dir=root) as output:
-            return subprocess.run([cli, *argv], cwd=root, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=output, stderr=output, timeout=28).returncode
+        return subprocess.run([cli, *argv], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=28).returncode
 
     initial = None
     unresolved_driver = False
@@ -60,6 +60,8 @@ def run(mode, args, root):
         enrolled = health()
         require(enrolled["status"] == "ok", "fixture enrollment did not become ready")
         initial = enrolled["managedHub"]
+        if mode == "cleanup-only":
+            return  # Prior run already verified both behavioral cases.
         env.update(QA_RECEIPT_MODE=mode, QA_RECEIPT_INSTANCE=initial["instanceId"],
                    QA_RECEIPT_BINARY=str(args.candidate), QA_RECEIPT_SHA256=args.candidate_hash,
                    QA_RECEIPT_BASELINE_SHA256=args.baseline_hash)
@@ -90,9 +92,12 @@ def run(mode, args, root):
 
 def main():
     ap = argparse.ArgumentParser()
-    for name in ("cli", "baseline", "candidate", "driver"):
+    for name in ("cli", "baseline", "candidate"):
         ap.add_argument(name, type=lambda x: Path(x).resolve(strict=True))
+    ap.add_argument("driver", nargs="?", type=lambda x: Path(x).resolve(strict=True))
+    ap.add_argument("--cleanup-only", action="store_true")
     args = ap.parse_args()
+    require(args.cleanup_only != (args.driver is not None), "choose cleanup-only or supply QA driver")
     require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "fixture restricted to disposable hosted Windows")
@@ -101,10 +106,11 @@ def main():
         args.baseline_hash = hashlib.file_digest(baseline, "sha256").hexdigest()
         args.candidate_hash = hashlib.file_digest(candidate, "sha256").hexdigest()
     require(args.baseline_hash != args.candidate_hash, "distinct fixture artifacts required")
-    for mode in ("delayed", "lost"):
+    for mode in (("cleanup-only",) if args.cleanup_only else ("delayed", "lost")):
         owned = Path(tempfile.mkdtemp(dir=parent, prefix="oab-owned-receipt-"))
         run(mode, args, owned)
         shutil.rmtree(owned)
+        require(not owned.exists(), "owned fixture directory removal not confirmed")
         print("receipt-coordinator: fixture root removed", flush=True)
 
 

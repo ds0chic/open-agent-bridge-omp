@@ -55,11 +55,17 @@ def smoke(args, root):
     reached_omp_receipts = False
     standard_cleanup = set()
 
+    cli_index = 0
+
     def cli(*command):
+        nonlocal cli_index
+        cli_index += 1
         milestone(f"cli {command[0]} start")
         # Use files rather than capture pipes for short-lived coordinator
         # calls. Wait for its own process, not pipe EOF in Windows descendants.
-        with tempfile.TemporaryFile(dir=root) as out, tempfile.TemporaryFile(dir=root) as err:
+        # Stable owned files stay until fixture removal; unlike TemporaryFile,
+        # a late Windows stdio handle close cannot delete an enumerated entry.
+        with (root / f"cli-{cli_index}.out").open("x+b") as out, (root / f"cli-{cli_index}.err").open("x+b") as err:
             child = subprocess.Popen([str(oab), *command], env=env, cwd=root,
                                      stdin=subprocess.DEVNULL, stdout=out, stderr=err)
             try:
