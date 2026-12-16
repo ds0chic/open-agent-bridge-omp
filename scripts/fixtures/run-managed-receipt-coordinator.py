@@ -1,5 +1,6 @@
 """Run the already compiled QA overlay with exact production binaries (Windows only)."""
 import argparse
+from known_hub_exit import known_hub_exit
 import hashlib
 import json
 import os
@@ -75,13 +76,20 @@ def run(mode, args, root):
         require(result.returncode == 0, "managed receipt fixture assertions failed")
     finally:
         if not unresolved_driver and not vacant():
-            now = health()["managedHub"]
+            ready = health()
+            now = ready["managedHub"]
             handoff = root / "receipt-confirmed-instance"
             known = initial is not None and now["databaseId"] == initial["databaseId"]
             require(known and (now["instanceId"] == initial["instanceId"] or
                     (handoff.is_file() and now["instanceId"] == handoff.read_text())),
                     "fixture refuses to stop an unattested instance")
-            require(command("down", "--backend-url", BASE) == 0, "fixture Hub down failed")
+            digest = args.baseline_hash if now["instanceId"] == initial["instanceId"] else args.candidate_hash
+            with known_hub_exit(ready, now["databaseId"], now["instanceId"], digest) as owner:
+                require(command("down", "--backend-url", BASE) == 0, "fixture Hub down failed")
+                owner.wait()
+            print("receipt-coordinator: exact managed Hub owner exited", flush=True)
+        elif not unresolved_driver and initial is not None:
+            require(False, "owned fixture Hub vanished before exact down attestation")
         if not unresolved_driver:
             deadline = time.monotonic() + 5
             while not vacant():

@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 from fixtures.genuine_omp import Omp
+from fixtures.known_hub_exit import known_hub_exit
 import hashlib
 import json
 import os
@@ -51,7 +52,8 @@ def smoke(args, root):
         env["OMP_DAEMON_DIR"] = str(root / "private-omp-daemon")
     process = None
     omp_resources = ExitStack()
-    known = set()
+    known = {}
+    exit_handles = ExitStack()
     reached_omp_receipts = False
     standard_cleanup = set()
 
@@ -128,7 +130,8 @@ def smoke(args, root):
         old_id = old["managedHub"]["instanceId"]
         database_id = old["managedHub"]["databaseId"]
         require(len(database_id) == 64, "missing frozen database identity")
-        known.add(old_id)
+        known[old_id] = args.baseline_sha256
+        old_exit = exit_handles.enter_context(known_hub_exit(old, database_id, old_id, args.baseline_sha256))
         message, conversation = uuid.uuid4().hex, uuid.uuid4().hex
         milestone("persist synthetic inbox record")
         initial = http("/channel/messages", {
@@ -193,7 +196,8 @@ def smoke(args, root):
         milestone("read replacement health")
         replacement = http("/health")
         new_id = replacement["managedHub"]["instanceId"]
-        known.add(new_id)
+        known[new_id] = args.candidate_sha256
+        old_exit.wait(ms=0)
         require(replacement["managedHub"]["databaseId"] == database_id, "replacement changed database identity")
         require(new_id != old_id and replacement["status"] == "ok", "instance did not change")
 
@@ -222,7 +226,7 @@ def smoke(args, root):
             rolled_back = http("/health")
             rolled_back_id = rolled_back["managedHub"]["instanceId"]
             if rolled_back["managedHub"]["databaseId"] == database_id:
-                known.add(rolled_back_id)
+                known[rolled_back_id] = args.candidate_sha256
             require(failure.returncode != 0 and "exited before readiness" in failure.stderr
                     and "previous Hub is serving the same database" in failure.stderr,
                     "candidate must fail after reservation and before activation, then roll back: " + failure.stderr)
@@ -264,8 +268,14 @@ def smoke(args, root):
             if health is not None:
                 instance = health.get("managedHub", {}).get("instanceId")
                 require(instance in known, "refuse to stop an unknown Hub instance")
-                result = cli("down", "--backend-url", base)
-                require(result.returncode == 0, "owned managed Hub down failed")
+                with known_hub_exit(health, database_id, instance, known[instance]) as owner:
+                    result = cli("down", "--backend-url", base)
+                    require(result.returncode == 0, "owned managed Hub down failed")
+                    owner.wait()
+                standard_cleanup.add("hub-owner-exit")
+                milestone("exact current managed Hub owner exited")
+            else:
+                require(not known, "owned Hub disappeared before exact shutdown attestation")
             for _ in range(30):
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -281,11 +291,12 @@ def smoke(args, root):
 
         try:
             with ExitStack() as cleanup:
+                cleanup.callback(exit_handles.close)
                 cleanup.callback(stop_hub)
                 cleanup.callback(stop_adapter)
                 cleanup.callback(omp_resources.close)
         finally:
-            if args.cleanup_proof and reached_omp_receipts and standard_cleanup == {"adapter", "hub-vacant"}:
+            if args.cleanup_proof and reached_omp_receipts and standard_cleanup == {"adapter", "hub-owner-exit", "hub-vacant"}:
                 # Path chosen by the hosted QA workflow. An OMP teardown error
                 # still propagates; this marker only permits independent rollback.
                 args.cleanup_proof.touch(exist_ok=False)
