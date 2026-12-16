@@ -174,6 +174,15 @@ class Omp:
             print("genuine-omp companion-log unavailable", flush=True)
             return
         tags = {
+            b"omp-register-stage=managed-verified": "managed-verified",
+            b"omp-register-stage=managed-not-configured": "managed-not-configured",
+            b"omp-register-stage=managed-precheck-failed": "managed-precheck-failed",
+            b"omp-register-stage=no-registration-data": "no-registration-data",
+            b"omp-register-stage=post-transport-failed": "post-transport-failed",
+            b"omp-register-stage=post-2xx": "post-2xx",
+            b"omp-register-stage=post-4xx": "post-4xx",
+            b"omp-register-stage=post-5xx": "post-5xx",
+            b"omp-register-stage=post-other-status": "post-other-status",
             b"[oab-mcp] backend unavailable at startup": "backend-startup",
             b"managed Hub endpoint is temporarily unavailable": "managed-health-unavailable",
             b"managed Hub is not ready": "managed-not-ready",

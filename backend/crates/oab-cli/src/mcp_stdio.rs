@@ -340,9 +340,25 @@ impl BridgeRuntime {
     }
 
     async fn register_with_backend(&self) -> Result<()> {
-        let _ = self.expected_managed_generation().await?;
+        // Fixed stage codes for the isolated OMP diagnostic build. Never log
+        // endpoint values, identities, session identifiers or response bodies.
+        let trace_omp = self.client_name.read().await.as_str() == "omp-coding-agent";
+        let trace = |stage| {
+            if trace_omp {
+                eprintln!("[oab-mcp] omp-register-stage={stage}");
+            }
+        };
+        match self.expected_managed_generation().await {
+            Ok(Some(_)) => trace("managed-verified"),
+            Ok(None) => trace("managed-not-configured"),
+            Err(error) => {
+                trace("managed-precheck-failed");
+                return Err(error);
+            }
+        }
         let regs = self.build_registrations().await;
         if regs.is_empty() {
+            trace("no-registration-data");
             return Ok(());
         }
         let url = format!(
@@ -350,7 +366,24 @@ impl BridgeRuntime {
             self.opts.backend_url.trim_end_matches('/')
         );
         for reg in regs {
-            self.http.post(&url).json(&reg).send().await?.error_for_status()?;
+            let response = match self.http.post(&url).json(&reg).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    trace("post-transport-failed");
+                    return Err(error.into());
+                }
+            };
+            let status = response.status();
+            trace(if status.is_success() {
+                "post-2xx"
+            } else if status.is_client_error() {
+                "post-4xx"
+            } else if status.is_server_error() {
+                "post-5xx"
+            } else {
+                "post-other-status"
+            });
+            response.error_for_status()?;
         }
         Ok(())
     }
