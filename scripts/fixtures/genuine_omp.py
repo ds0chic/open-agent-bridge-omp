@@ -733,6 +733,16 @@ class Omp:
         self.route_diagnostics(http)
         raise AssertionError("no native WS route for genuine OMP pid/SID")
 
+    def require_transcript_isolated(self, own, other):
+        assert self.child.poll() is None and self.rpc("get_state").get("isSettled") is True, (
+            "genuine OMP host is not alive and settled")
+        rows = self.rpc("get_messages")["messages"]
+        transcript = json.dumps(rows)
+        native = json.dumps([row for row in rows if row.get("customType") == "open-agent-bridge"])
+        assert all(native.count(marker) == transcript.count(marker) == 1 for marker in own), (
+            "own native delivery absent or duplicated")
+        assert all(marker not in transcript for marker in other), "other profile's marker crossed into transcript"
+
     def deliver(self, http, markers):
         msg=http("/channel/messages",{"identity":self.identity,"fromAgentId":"omp-native-fixture",
             "toAgentId":self.aid,"content":markers[-1],"expectsResponse":False,

@@ -35,6 +35,24 @@ def stop_owned(child):
     child.wait(timeout=5)
 
 
+def omp_cycle(omps, markers, first, http):
+    # Register both before either delivery, then prove four independent
+    # direct receipts and two uncrossed transcripts across the swap.
+    for omp in omps:
+        omp.route(http, first=first)
+    bindings = [(omp.host_pid, omp.sid, omp.aid) for omp in omps]
+    require(all(all(binding) for binding in bindings), "missing native PID, SID or AID")
+    if len(omps) == 2:
+        require(all(a != b for a, b in zip(*bindings)), "OMP fixtures share PID, SID or AID")
+    for omp, own in zip(omps, markers):
+        own.append(f"native-{'before' if first else 'after'}-{uuid.uuid4().hex}")
+        omp.deliver(http, own)
+    if len(omps) == 2:
+        for i, omp in enumerate(omps):
+            omp.require_transcript_isolated(markers[i], markers[1-i])
+    return bindings
+
+
 def smoke(args, root):
     milestone("fixture setup")
     root = Path(root)
@@ -55,6 +73,7 @@ def smoke(args, root):
     known = {}
     exit_handles = ExitStack()
     reached_omp_receipts = False
+    omps, markers = [], []
     standard_cleanup = set()
 
     cli_index = 0
@@ -167,11 +186,23 @@ def smoke(args, root):
 
         if args.genuine_omp:
             milestone("start pinned genuine OMP")
-            markers = [f"native-before-{uuid.uuid4().hex}"]
-            omp = Omp(omp_resources, root, args.genuine_omp, oab, env, identity, base, stop_owned)
-            omp.route(http, first=True)
-            omp.deliver(http, markers)
-            milestone("genuine OMP native delivery confirmed before upgrade")
+            for n in range(2 if args.dual_omp else 1):
+                profile_env = env
+                profile_root = root
+                if args.dual_omp:
+                    profile_root = root / f"genuine-omp-{n}"
+                    profile_root.mkdir()
+                    # Keep the same managed DB and namespace; use separate native
+                    # HOME/config/project/Sock daemon and a distinct unnamed Job.
+                    profile_env = {**env, "OMP_DAEMON_DIR": str(profile_root / "private-omp-daemon")}
+                omps.append(Omp(omp_resources, profile_root, args.genuine_omp, oab,
+                                profile_env, identity, base, stop_owned))
+                markers.append([])
+            before_bindings = omp_cycle(omps, markers, first=True, http=http)
+            if args.dual_omp:
+                milestone("two live genuine OMP PID/SID/AID tuples with isolated native receipts before upgrade")
+            else:
+                milestone("genuine OMP native delivery confirmed before upgrade")
             if args.native_no_switch:
                 after = http("/health")
                 require(after["status"] == "ok" and after["managedHub"] == old["managedHub"],
@@ -210,10 +241,12 @@ def smoke(args, root):
         require([m["messageId"] for m in observed["messages"]] == [message],
                 "original database record was lost or duplicated")
         if args.genuine_omp:
-            markers.append(f"native-after-{uuid.uuid4().hex}")
-            omp.route(http, first=False)
-            omp.deliver(http, markers)
-            milestone("same genuine OMP PID/SID confirmed with both unique transcript entries")
+            after_bindings = omp_cycle(omps, markers, first=False, http=http)
+            require(after_bindings == before_bindings, "one original genuine OMP PID/SID/AID changed")
+            if args.dual_omp:
+                milestone("two original OMP PID/SID/AID tuples retained; four unique receipts and no crossed transcript")
+            else:
+                milestone("same genuine OMP PID/SID confirmed with both unique transcript entries")
             reached_omp_receipts = True
         if args.rollback_candidate:
             record_path = Path(os.environ["LOCALAPPDATA"]) / "open-agent-bridge-hub-dev" / database_id / "instance.json"
@@ -317,7 +350,12 @@ def main():
     parser.add_argument("--rollback-sha256")
     parser.add_argument("--cleanup-proof", type=Path)
     parser.add_argument("--native-no-switch", action="store_true")
+    parser.add_argument("--dual-omp", action="store_true")
     args = parser.parse_args()
+    if args.dual_omp:
+        require(args.genuine_omp and not args.native_no_switch and not args.rollback_candidate
+                and not args.cleanup_proof and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                "dual OMP requires genuine profiles and one isolated hosted replacement")
     if args.native_no_switch:
         require(args.genuine_omp and not args.candidate and not args.rollback_candidate,
                 "no-switch requires genuine OMP and no replacement fixture")
