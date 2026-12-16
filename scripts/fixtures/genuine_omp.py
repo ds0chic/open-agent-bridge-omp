@@ -100,6 +100,10 @@ class OwnedOmpJob:
             "QueryInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
             "TerminateJobObject": (w.BOOL, (w.HANDLE, w.UINT)),
             "CloseHandle": (w.BOOL, (w.HANDLE,)),
+            "OpenProcess": (w.HANDLE, (w.DWORD, w.BOOL, w.DWORD)),
+            "IsProcessInJob": (w.BOOL, (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))),
+            "WaitForSingleObject": (w.DWORD, (w.HANDLE, w.DWORD)),
+            "GetExitCodeProcess": (w.BOOL, (w.HANDLE, c.POINTER(w.DWORD))),
         }
         for name, (restype, args) in signatures.items():
             fn = getattr(self.kernel, name)
@@ -129,17 +133,44 @@ class OwnedOmpJob:
         if not self.kernel.AssignProcessToJobObject(self.handle, int(child._handle)):
             raise c.WinError(c.get_last_error())
 
+    def active(self):
+        data = self.Accounting()
+        if not self.kernel.QueryInformationJobObject(self.handle, 1, c.byref(data), c.sizeof(data), None):
+            raise c.WinError(c.get_last_error())
+        return data.active
+
+    def observe(self, pid):
+        if pid is None or not 0 < pid < 2**32:
+            return None
+        handle = self.kernel.OpenProcess(0x100000 | 0x1000, False, pid)
+        if not handle:
+            return None
+        member = w.BOOL()
+        if not self.kernel.IsProcessInJob(handle, self.handle, c.byref(member)) or not member.value:
+            self.kernel.CloseHandle(handle)
+            return None
+        return handle
+
+    def state(self, handle):
+        if handle is None:
+            return "unobserved"
+        waited = self.kernel.WaitForSingleObject(handle, 0)
+        if waited == 258:
+            return "alive"
+        if waited != 0:
+            return "query-failed"
+        code = w.DWORD()
+        if not self.kernel.GetExitCodeProcess(handle, c.byref(code)):
+            return "query-failed"
+        return "exit-ok" if code.value == 0 else "exit-nonzero"
+
     def wait(self, seconds):
         deadline = time.monotonic() + seconds
-        data = self.Accounting()
-        while True:
-            if not self.kernel.QueryInformationJobObject(self.handle, 1, c.byref(data), c.sizeof(data), None):
-                raise c.WinError(c.get_last_error())
-            if not data.active:
-                return True
+        while self.active():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(.05)
+        return True
 
     def terminate(self):
         if not self.kernel.TerminateJobObject(self.handle, 1):
@@ -257,19 +288,38 @@ class Omp:
             "--trusted-extension",str(extension),"--model",f"fixture/{MODEL}"],cwd=project,env=child_env,
             encoding="utf-8",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
         child = self.child
+        discard = threading.Event()
+        eof = threading.Event()
+        reader = None
+        self.host_pid = None
+
         def finish():
+            # Read stdout until EOF even when no further RPC messages are needed.
+            discard.set()
+            host = job.observe(self.host_pid)
+            companion = job.observe(self.companion_pid()) if host is not None else None
             try:
                 child.stdin.close()
-            finally:
                 if not job.wait(5):
+                    sidecar = (self.runtime / "open-agent-bridge" / f"omp-session-{self.host_pid}.json")
+                    print(f"genuine-omp cleanup launcher-alive={child.poll() is None} "
+                          f"host={job.state(host)} companion={job.state(companion)} job-active={job.active()} "
+                          f"stdout-eof={eof.is_set()} sidecar-present={sidecar.is_file()}", flush=True)
                     job.terminate()
                     if not job.wait(5):
                         raise RuntimeError("owned OMP processes did not exit")
                     raise RuntimeError("owned OMP process tree needed forced cleanup")
                 rc = child.wait(timeout=5)
+                if reader is not None:
+                    reader.join(timeout=2)
                 remove_owned_native_module(home)
-                if rc != 0:
-                    raise RuntimeError(f"owned OMP launcher reported abnormal exit code={rc}")
+                if rc != 0 or job.state(host) != "exit-ok" or not eof.is_set():
+                    raise RuntimeError("genuine OMP did not prove zero exit and drained EOF")
+                print("genuine-omp cleanup verified real-child-exit-ok stdout-eof job-empty", flush=True)
+            finally:
+                for handle in (host, companion):
+                    if handle is not None:
+                        job.kernel.CloseHandle(handle)
 
         try:
             job.assign(child)
@@ -282,26 +332,39 @@ class Omp:
         self.frames = queue.Queue(maxsize=1024)
         self.identity = identity
         self.sid = self.aid = None
+        def post(frame):
+            while not discard.is_set():
+                try:
+                    self.frames.put(frame,timeout=.1)
+                    return
+                except queue.Full:
+                    pass
+
         def drain():
             try:
                 for line in child.stdout:
+                    if discard.is_set():
+                        continue
                     try:
                         frame = json.loads(line)
                     except ValueError:
                         if not self.ready.is_set() and self.notice_count < 8 and len(line) <= 2048:
                             self.notice_count += 1
                             continue
-                        break
+                        # Expose the malformed stream to assertions but keep draining.
+                        post(None)
+                        discard.set()
+                        continue
                     if isinstance(frame,dict) and frame.get("type")=="ready":
                         self.ready.set()
-                    self.frames.put(frame,timeout=3)
-            except (ValueError, queue.Full):
+                    post(frame)
+                eof.set()
+            except (ValueError, OSError):
                 pass
-            try:
-                self.frames.put(None,timeout=3)
-            except queue.Full:
-                pass
-        threading.Thread(target=drain,daemon=True).start()
+            post(None)
+
+        reader = threading.Thread(target=drain,daemon=True)
+        reader.start()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and child.poll() is None:
             try:
@@ -477,23 +540,33 @@ class Omp:
                   f"healthy={sum(row.get('healthy') is True for row in own)} "
                   f"connected={sum(row.get('wsConnected') is True for row in own)}", flush=True)
 
-    def companion_status(self):
-        # Read-only, direct children of this owned fixture OMP only. No raw process rows.
+    def query_companion(self):
+        # Discover only direct children of this owned hosted OMP by exact
+        # executable. The PID is private and subsequently checked in our job.
         powershell = (Path(os.environ["SystemRoot"]) / "System32" /
                       "WindowsPowerShell" / "v1.0" / "powershell.exe")
         script = (
             "$ErrorActionPreference='Stop'; "
             f"$rows=Get-CimInstance Win32_Process -Filter 'ParentProcessId={self.host_pid}'; "
             "$exact=@($rows | Where-Object { $_.ExecutablePath -eq $env:OAB_FIXTURE_EXE }); "
-            "if ($exact.Count -gt 0) { exit 0 }; exit 3"
+            "if ($exact.Count -eq 1) { [Console]::Write($exact[0].ProcessId); exit 0 }; exit 3"
         )
         try:
             result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
                 env={**os.environ, "OAB_FIXTURE_EXE": str(self.oab)},
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
-            return "unavailable"
-        return {0:"present", 3:"not-observed"}.get(result.returncode, "unavailable")
+            return "unavailable", None
+        value = result.stdout.strip()
+        if result.returncode == 0 and 0 < len(value) <= 10 and value.isdigit():
+            return "present", int(value)
+        return ("not-observed" if result.returncode == 3 else "unavailable"), None
+
+    def companion_status(self):
+        return self.query_companion()[0]
+
+    def companion_pid(self):
+        return self.query_companion()[1]
 
     def route(self, http, first):
         if first:

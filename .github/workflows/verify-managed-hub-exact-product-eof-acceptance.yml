@@ -1,0 +1,145 @@
+name: Exact uninstrumented Windows managed Hub acceptance
+
+on:
+  push:
+    branches: [verify/oab-managed-hub-exact-product-eof-acceptance]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-hub-windows-verification
+  cancel-in-progress: false
+
+jobs:
+  windows-managed-hub:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-exact-product-eof-acceptance'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PRODUCT_SHA: a0e2e4b99510ad4c8a78dd316724764c2d59a3d0
+      SOURCE_SHA: 8fcdbb03e84eac30aea8656b6cc0ac54804a5d58
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify wrapper, source and native runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Expected hosted Windows x64' }
+          $parents = git show -s --format=%P HEAD
+          if ($LASTEXITCODE -ne 0 -or $parents -ne $env:SOURCE_SHA) { throw 'Unexpected audited QA and product parents' }
+          $paths = @(git diff --name-only $env:SOURCE_SHA HEAD)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 3 -or '.github/workflows/verify-managed-hub-exact-product-eof-acceptance.yml' -notin $paths -or 'scripts/fixtures/genuine_omp.py' -notin $paths -or 'scripts/verify-managed-hub.py' -notin $paths) { throw 'Unexpected changed QA files' }
+          if ((git rev-parse "${env:PRODUCT_SHA}^") -ne 'b912c130be6dc461cd14694cf6227f79ffc716ea') { throw 'Unexpected product base' }
+          Write-Host "Source: $env:SOURCE_SHA; run wrapper: $env:GITHUB_SHA"
+
+      - name: Record native Rust toolchain
+        run: |
+          rustc +stable -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable Rust unavailable' }
+          cargo +stable clippy --version
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable Clippy unavailable' }
+
+      - name: Materialize and verify exact uninstrumented product checkout
+        run: |
+          $product = Join-Path $env:RUNNER_TEMP 'oab-r5-exact'
+          git worktree add --detach "$product" $env:PRODUCT_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Exact product checkout failed' }
+          if ((git -C "$product" rev-parse HEAD) -ne $env:PRODUCT_SHA -or
+              (git -C "$product" rev-parse 'HEAD^{tree}') -ne 'c7b5dfb293b551055e16381988b0f547d66607e6' -or
+              (git -C "$product" rev-parse 'HEAD:backend/Cargo.lock') -ne '77b17d0de4a3cdad394336c7b838e35997204b74' -or
+              (git -C "$product" rev-parse 'HEAD:connectors/omp/agent-bridge.ts') -ne 'cbb04664aff92eaf971277c6621f22ee861319f8' -or
+              (git hash-object connectors/omp/agent-bridge.ts) -ne 'cbb04664aff92eaf971277c6621f22ee861319f8' -or
+              @(git -C "$product" status --porcelain).Count -ne 0) { throw 'Product source or fixture extension mismatch' }
+          "OAB_PRODUCT_ROOT=$product" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'oab-r5-exact-target')" >> $env:GITHUB_ENV
+
+      - name: Validate exact Windows Hub and CLI source
+        run: |
+          Set-Location -LiteralPath (Join-Path $env:OAB_PRODUCT_ROOT "backend")
+          cargo +stable test --locked -p oab-server -p oab-cli
+          if ($LASTEXITCODE -ne 0) { throw 'Exact product native tests failed' }
+          cargo +stable clippy --locked -p oab-server -p oab-cli --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Exact product Clippy failed' }
+
+      - name: Build exact product images
+        run: |
+          Set-Location -LiteralPath (Join-Path $env:OAB_PRODUCT_ROOT "backend")
+          cargo +stable build --locked --bin oab-server
+          if ($LASTEXITCODE -ne 0) { throw 'Exact product baseline build failed' }
+          cargo +stable build --locked --release --bin oab --bin oab-server
+          if ($LASTEXITCODE -ne 0) { throw 'Exact product release-mode build failed' }
+          if (@(git -C "$env:OAB_PRODUCT_ROOT" status --porcelain).Count -ne 0) { throw 'Product source changed during build' }
+
+      - name: Verify pinned official OMP Windows x64 executable
+        run: |
+          $omp = Join-Path $env:RUNNER_TEMP 'omp.exe'
+          Invoke-WebRequest -Uri 'https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe' -OutFile $omp -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $omp -Algorithm SHA256).Hash.ToLowerInvariant() -ne '691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3') { throw 'OMP asset digest mismatch' }
+          $version = & $omp --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '(^|[^0-9.])19[.]6[.]0([^0-9.]|$)') { throw 'OMP version verification failed' }
+
+          & $omp --mode rpc --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'OMP RPC help exited unsuccessfully' }
+          Write-Host 'Pinned OMP RPC help exited successfully; the actual fixture exercises the explicit argv.'
+
+      - name: Genuine OMP Windows native receipts across Hub transition
+        id: genuine_omp
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:CARGO_TARGET_DIR
+          $oab = Join-Path $root 'release/oab.exe'
+          $baseline = Join-Path $root 'debug/oab-server.exe'
+          $candidate = Join-Path $root 'release/oab-server.exe'
+          $baseHash = (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash.ToLowerInvariant()
+          $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+          $cliHash = (Get-FileHash -LiteralPath $oab -Algorithm SHA256).Hash.ToLowerInvariant()
+          "OAB_QA_CLI_SHA=$cliHash" >> $env:GITHUB_ENV
+          "OAB_QA_BASE_SHA=$baseHash" >> $env:GITHUB_ENV
+          "OAB_QA_CANDIDATE_SHA=$candidateHash" >> $env:GITHUB_ENV
+          Write-Host "Exact product CLI: $cliHash; debug Hub: $baseHash; optimized Hub: $candidateHash"
+          $cleanupProof = Join-Path $env:RUNNER_TEMP "oab-omp-cleanup-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.ok"
+          if (Test-Path -LiteralPath $cleanupProof) { throw 'Unexpected stale cleanup witness' }
+          "OAB_QA_CLEANUP_PROOF=$cleanupProof" >> $env:GITHUB_ENV
+          py -3 -u scripts/verify-managed-hub.py --oab $oab --baseline $baseline --baseline-sha256 $baseHash --candidate $candidate --candidate-sha256 $candidateHash --genuine-omp (Join-Path $env:RUNNER_TEMP "omp.exe") --cleanup-proof $cleanupProof
+          if ($LASTEXITCODE -ne 0) { throw 'Managed Hub smoke failed' }
+
+      - name: Verify failed candidate rollback against the exact same product binaries
+        if: ${{ !cancelled() && (steps.genuine_omp.outcome == 'success' || steps.genuine_omp.outcome == 'failure') }}
+        timeout-minutes: 4
+        run: |
+          if (-not $env:OAB_QA_CLEANUP_PROOF -or -not (Test-Path -LiteralPath $env:OAB_QA_CLEANUP_PROOF -PathType Leaf)) {
+            throw 'Rollback not attempted: genuine OMP receipts and independent adapter/Hub cleanup were not proven'
+          }
+          $oab = Join-Path $env:CARGO_TARGET_DIR 'release/oab.exe'
+          $baseline = Join-Path $env:CARGO_TARGET_DIR 'debug/oab-server.exe'
+          $candidate = Join-Path $env:CARGO_TARGET_DIR 'release/oab-server.exe'
+          $rollback = Join-Path $env:RUNNER_TEMP 'hub-fails-before-listening.exe'
+          rustc +stable scripts/fixtures/hub-fails-before-listening.rs -o $rollback
+          if ($LASTEXITCODE -ne 0) { throw 'Rollback fixture compilation failed' }
+          $baseHash = (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash.ToLowerInvariant()
+          $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-FileHash -LiteralPath $oab -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:OAB_QA_CLI_SHA -or
+              $baseHash -ne $env:OAB_QA_BASE_SHA -or $candidateHash -ne $env:OAB_QA_CANDIDATE_SHA) {
+            throw 'Product images changed between the two acceptance steps'
+          }
+          $rollbackHash = (Get-FileHash -LiteralPath $rollback -Algorithm SHA256).Hash.ToLowerInvariant()
+          py -3 -u scripts/verify-managed-hub.py --oab $oab --baseline $baseline --baseline-sha256 $baseHash --candidate $candidate --candidate-sha256 $candidateHash --rollback-candidate $rollback --rollback-sha256 $rollbackHash
+          if ($LASTEXITCODE -ne 0) { throw 'Exact product rollback acceptance failed' }
+
+      - name: Record acceptance boundaries
+        if: always()
+        run: |
+          @'
+          Product is the exact uninstrumented lint-only successor of b912c130. This workflow tests an isolated same-source two-image transition and a failed-candidate rollback; it is not upgrade from a public legacy binary.
+          Genuine OMP is a pinned upstream executable with a disposable synthetic model; no package, artifacts for release, user installation, tags, or release writes are created.
+          GUI reconnect, coordinator interruption, publication and deployment are separate gates.
+          '@ >> $env:GITHUB_STEP_SUMMARY

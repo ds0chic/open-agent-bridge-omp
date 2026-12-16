@@ -49,6 +49,8 @@ def smoke(args, root):
     process = None
     omp_resources = ExitStack()
     known = set()
+    reached_omp_receipts = False
+    standard_cleanup = set()
 
     def cli(*command):
         milestone(f"cli {command[0]} start")
@@ -190,6 +192,7 @@ def smoke(args, root):
             omp.route(http, first=False)
             omp.deliver(http, markers)
             milestone("same genuine OMP PID/SID confirmed with both unique transcript entries")
+            reached_omp_receipts = True
         if args.rollback_candidate:
             record_path = Path(os.environ["LOCALAPPDATA"]) / "open-agent-bridge-hub-dev" / database_id / "instance.json"
             previous_record = json.loads(record_path.read_bytes())
@@ -233,6 +236,7 @@ def smoke(args, root):
                     stop_owned(process)
                     raise RuntimeError("owned stdio adapter needed forced cleanup")
                 require(rc == 0, "owned stdio adapter exited abnormally")
+            standard_cleanup.add("adapter")
 
         def stop_hub():
             try:
@@ -249,6 +253,7 @@ def smoke(args, root):
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                     try:
                         probe.bind(("127.0.0.1", 4999))
+                        standard_cleanup.add("hub-vacant")
                         return  # No listen; the probe releases its bind here.
                     except OSError as error:
                         if error.winerror not in (10013, 10048):  # WSAEACCES, WSAEADDRINUSE
@@ -256,10 +261,16 @@ def smoke(args, root):
                 time.sleep(.1)
             raise RuntimeError("managed test port is not vacant after cleanup")
 
-        with ExitStack() as cleanup:
-            cleanup.callback(stop_hub)
-            cleanup.callback(stop_adapter)
-            cleanup.callback(omp_resources.close)
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(stop_hub)
+                cleanup.callback(stop_adapter)
+                cleanup.callback(omp_resources.close)
+        finally:
+            if args.cleanup_proof and reached_omp_receipts and standard_cleanup == {"adapter", "hub-vacant"}:
+                # Path chosen by the hosted QA workflow. An OMP teardown error
+                # still propagates; this marker only permits independent rollback.
+                args.cleanup_proof.touch(exist_ok=False)
         milestone("fixture cleanup verified")
 
 
@@ -275,6 +286,7 @@ def main():
     parser.add_argument("--genuine-omp", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--rollback-candidate", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--rollback-sha256")
+    parser.add_argument("--cleanup-proof", type=Path)
     args = parser.parse_args()
     milestone("validate fixture digests")
     for name in ("baseline", "candidate"):
