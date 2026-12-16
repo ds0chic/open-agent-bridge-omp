@@ -1,13 +1,13 @@
 name: Managed Hub true OMP handoff and cleanup
 on:
   push:
-    branches: [verify/oab-managed-hub-final-omp-cleanup]
+    branches: [verify/oab-managed-hub-final-omp-abi]
 permissions:
   contents: read
 
 jobs:
   receipt-coordinator:
-    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-final-omp-cleanup'
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-final-omp-abi'
     runs-on: windows-2025
     timeout-minutes: 40
     env:
@@ -20,6 +20,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Verify owned Win32 Job ABI before Rust compilation
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          py -3 -c "import runpy; runpy.run_path('scripts/fixtures/genuine_omp.py')['verify_owned_job_abi']()"
+          if ($LASTEXITCODE -ne 0) { throw 'Owned Win32 Job ABI verification failed' }
       - name: Build exact clean product and capture hashes once
         shell: pwsh
         run: |

@@ -102,7 +102,6 @@ class OwnedOmpJob:
             "AssignProcessToJobObject": (w.BOOL, (w.HANDLE, w.HANDLE)),
             "QueryInformationJobObject": (w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
             "TerminateProcess": (w.BOOL, (w.HANDLE, w.UINT)),
-            "CompareObjectHandles": (w.BOOL, (w.HANDLE, w.HANDLE)),
             "CloseHandle": (w.BOOL, (w.HANDLE,)),
             "OpenProcess": (w.HANDLE, (w.DWORD, w.BOOL, w.DWORD)),
             "IsProcessInJob": (w.BOOL, (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))),
@@ -114,6 +113,10 @@ class OwnedOmpJob:
         for name, (restype, args) in signatures.items():
             fn = getattr(self.kernel, name)
             fn.restype, fn.argtypes = restype, args
+        # Win32 documents this symbol in Kernelbase.dll, not Kernel32.dll.
+        self.compare_objects = c.WinDLL("kernelbase", use_last_error=True).CompareObjectHandles
+        self.compare_objects.restype = w.BOOL
+        self.compare_objects.argtypes = (w.HANDLE, w.HANDLE)
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise c.WinError(c.get_last_error())
@@ -261,7 +264,7 @@ $parent = if ($p.ParentProcessId -eq __HOST__) { 'host' }
             # CompareObjectHandles also excludes recycled numeric PIDs.
             stop_handle = self.kernel.OpenProcess(0x0001, False, daemon)
             member = w.BOOL()
-            if (not stop_handle or not self.kernel.CompareObjectHandles(observed, stop_handle)
+            if (not stop_handle or not self.compare_objects(observed, stop_handle)
                     or self.singleton_pid() != daemon or self.state(observed) != "alive"
                     or not self.kernel.IsProcessInJob(observed, self.handle, c.byref(member))
                     or not member.value):
@@ -278,6 +281,27 @@ $parent = if ($p.ParentProcessId -eq __HOST__) { 'host' }
     def close(self):
         if not self.kernel.CloseHandle(self.handle):
             raise c.WinError(c.get_last_error())
+
+
+def verify_owned_job_abi():
+    """Compile-free hosted preflight; opens only this Python process and own empty Job."""
+    job = OwnedJob()
+    handles = []
+    try:
+        for _ in range(2):
+            handle = job.kernel.OpenProcess(0x1000, False, os.getpid())  # query only
+            if not handle:
+                raise RuntimeError("same-process ABI fixture could not open its own handle")
+            handles.append(handle)
+        if handles[0] == handles[1] or not job.compare_objects(*handles):
+            raise RuntimeError("owned ABI fixture rejected two handles to the same object")
+        if job.compare_objects(handles[0], job.handle) or job.active() != 0:
+            raise RuntimeError("owned ABI fixture did not distinguish the empty Job object")
+    finally:
+        for handle in handles:
+            job.kernel.CloseHandle(handle)
+        job.close()
+    print("owned Win32 Job ABI verified: same process and distinct empty Job", flush=True)
 
 
 def remove_owned_native_module(home):
