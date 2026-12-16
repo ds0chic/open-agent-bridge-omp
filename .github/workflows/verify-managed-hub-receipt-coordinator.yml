@@ -1,0 +1,66 @@
+name: Managed Hub coordinator receipts
+on:
+  push:
+    branches: [verify/oab-managed-hub-receipt-coordinator]
+permissions:
+  contents: read
+
+jobs:
+  receipt-coordinator:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && github.ref == 'refs/heads/verify/oab-managed-hub-receipt-coordinator'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      PRODUCT_SHA: a0e2e4b99510ad4c8a78dd316724764c2d59a3d0
+      PRODUCT_TREE: c7b5dfb293b551055e16381988b0f547d66607e6
+      PRODUCT_LOCK: 77b17d0de4a3cdad394336c7b838e35997204b74
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build exact clean product before QA overlay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $product = Join-Path $env:RUNNER_TEMP 'oab-receipt-product'
+          git worktree add --detach $product $env:PRODUCT_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Exact worktree unavailable' }
+          Push-Location $product
+          try {
+            if ((git rev-parse HEAD) -ne $env:PRODUCT_SHA -or
+                (git rev-parse 'HEAD^{tree}') -ne $env:PRODUCT_TREE -or
+                (git rev-parse 'HEAD:backend/Cargo.lock') -ne $env:PRODUCT_LOCK -or
+                (git status --porcelain)) { throw 'Bad product inputs' }
+            Set-Location backend
+            cargo +stable build --locked --bin oab-server
+            if ($LASTEXITCODE -ne 0) { throw 'Debug Hub build failed' }
+            cargo +stable build --locked --release --bin oab --bin oab-server
+            if ($LASTEXITCODE -ne 0) { throw 'Release product build failed' }
+            if (git status --porcelain) { throw 'Product source changed during builds' }
+          } finally { Pop-Location }
+      - name: Compile only QA overlay and exercise production coordinator
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $product = Join-Path $env:RUNNER_TEMP 'oab-receipt-product'
+          $backend = Join-Path $product 'backend'
+          $tests = Join-Path $backend 'crates/oab-server/tests'
+          $testFile = Join-Path $tests 'managed_receipt_coordinator.rs'
+          if (Test-Path -LiteralPath $testFile) { throw 'QA filename collision' }
+          New-Item -Path $tests -ItemType Directory -Force | Out-Null
+          Copy-Item -LiteralPath 'scripts/fixtures/managed_receipt_coordinator.rs' -Destination $testFile
+          $runner = Resolve-Path 'scripts/fixtures/run-managed-receipt-coordinator.py'
+          Push-Location $backend
+          try {
+            $output = cargo +stable test --locked -p oab-server --test managed_receipt_coordinator --no-run --message-format=json
+            if ($LASTEXITCODE -ne 0) { throw 'QA overlay compile failed' }
+            $executables = @($output | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'managed_receipt_coordinator' -and $_.executable })
+            if ($executables.Count -ne 1) { throw 'Expected one QA executable' }
+            python $runner (Join-Path $backend 'target/release/oab.exe') (Join-Path $backend 'target/debug/oab-server.exe') (Join-Path $backend 'target/release/oab-server.exe') $executables[0].executable
+            if ($LASTEXITCODE -ne 0) { throw 'Managed receipt cases failed' }
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $testFile
+          }

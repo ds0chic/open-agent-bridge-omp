@@ -60,7 +60,8 @@ def run(mode, args, root):
         require(enrolled["status"] == "ok", "fixture enrollment did not become ready")
         initial = enrolled["managedHub"]
         env.update(QA_RECEIPT_MODE=mode, QA_RECEIPT_INSTANCE=initial["instanceId"],
-                   QA_RECEIPT_BINARY=str(args.candidate), QA_RECEIPT_SHA256=args.candidate_hash)
+                   QA_RECEIPT_BINARY=str(args.candidate), QA_RECEIPT_SHA256=args.candidate_hash,
+                   QA_RECEIPT_BASELINE_SHA256=args.baseline_hash)
         result = subprocess.run([args.driver, "--exact", "managed_receipt_through_real_coordinator",
                                  "--nocapture"], env=env, cwd=root, stdin=subprocess.DEVNULL,
                                 timeout=45)
@@ -90,8 +91,9 @@ def main():
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "fixture restricted to disposable hosted Windows")
     parent = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
-    args.baseline_hash = hashlib.file_digest(args.baseline.open("rb"), "sha256").hexdigest()
-    args.candidate_hash = hashlib.file_digest(args.candidate.open("rb"), "sha256").hexdigest()
+    with args.baseline.open("rb") as baseline, args.candidate.open("rb") as candidate:
+        args.baseline_hash = hashlib.file_digest(baseline, "sha256").hexdigest()
+        args.candidate_hash = hashlib.file_digest(candidate, "sha256").hexdigest()
     require(args.baseline_hash != args.candidate_hash, "distinct fixture artifacts required")
     for mode in ("delayed", "lost"):
         with tempfile.TemporaryDirectory(dir=parent, prefix="oab-owned-receipt-") as owned:

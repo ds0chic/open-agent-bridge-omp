@@ -137,7 +137,7 @@ async fn managed_receipt_through_real_coordinator() -> Result<()> {
         }
     }).await.context("coordinator finish deadline")??;
     let end = get(&client, "/health").await?;
-    ensure!(end["status"] == "ok" && end["managedHub"]["databaseId"] == old["managedHub"]["databaseId"],
+    ensure!(end["managedHub"]["databaseId"] == old["managedHub"]["databaseId"],
         "ready database no longer matches fixture");
     let live = end["managedHub"]["instanceId"].as_str().context("ready fixture instance missing")?;
     let layout = oab_sys::hub_upgrade::Layout::for_db(&std::fs::canonicalize(&db)?)?;
@@ -145,11 +145,17 @@ async fn managed_receipt_through_real_coordinator() -> Result<()> {
     ensure!(deployment.pending.is_none() && deployment.active_instance.as_deref() == Some(live),
         "ready fixture journal did not settle");
     let artifact = deployment.current.context("fixture deployed artifact missing")?;
+    let baseline = env::var("QA_RECEIPT_BASELINE_SHA256")?;
+    if live != expected_instance && (artifact.sha256 == digest || artifact.sha256 == baseline) {
+        let instance: oab_sys::hub_upgrade::Instance =
+            oab_sys::hub_upgrade::read_optional(&layout.instance())?.context("fixture owner missing")?;
+        ensure!(instance.id.to_string() == live && instance.artifact == artifact &&
+            instance.owner.is_current(instance.owner.pid), "fixture cleanup replacement owner not confirmed");
+        // Record cleanup ownership even if the coordinator reports a rollback/failure.
+        std::fs::write(root.join("receipt-confirmed-instance"), live)?;
+    }
+    ensure!(end["status"] == "ok", "fixture instance is not ready");
     if delayed {
-        if live != expected_instance && artifact.sha256 == digest {
-            // Handoff for cleanup only, independently tied to the owned DB journal.
-            std::fs::write(root.join("receipt-confirmed-instance"), live)?;
-        }
         ensure!(rc.success() && live != expected_instance && artifact.sha256 == digest,
             "candidate did not become ready after terminal");
     } else {
