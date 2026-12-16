@@ -285,7 +285,7 @@ $parent = if ($p.ParentProcessId -eq __HOST__) { 'host' }
 
 def verify_owned_job_abi():
     """Compile-free hosted preflight; opens only this Python process and own empty Job."""
-    job = OwnedJob()
+    job = OwnedOmpJob()
     handles = []
     try:
         for _ in range(2):
