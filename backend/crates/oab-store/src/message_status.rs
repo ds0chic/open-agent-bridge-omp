@@ -106,6 +106,7 @@ pub fn compute_message_status(
         Some(ChannelDeliveryState::DeliveredToBridge) => "dispatched",
         Some(ChannelDeliveryState::Queued) | None => "queued",
         Some(ChannelDeliveryState::NativeInserted) => "native_inserted",
+        Some(ChannelDeliveryState::Unknown) => "unknown",
         Some(ChannelDeliveryState::Failed) if !effective.is_some_and(is_unknown_failure) => {
             "failed"
         }

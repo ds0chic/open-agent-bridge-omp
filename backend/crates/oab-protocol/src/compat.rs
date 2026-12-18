@@ -163,6 +163,7 @@ pub enum ChannelDeliveryState {
     DisplayedToClient,
     Answered,
     Failed,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,8 +340,10 @@ pub fn is_resendable_failure(ack: &ChannelAck) -> bool {
 pub fn is_unknown_failure(ack: &ChannelAck) -> bool {
     // The legacy pre-native prefix included arbitrary callback exceptions.
     // Free text (including an absent detail) can never authorize re-injection.
-    ack.state == ChannelDeliveryState::Failed && !is_resendable_failure(ack)
-        && !ack.detail.as_deref().is_some_and(|d| d.starts_with(POST_ACCEPT_FAILURE))
+    ack.state == ChannelDeliveryState::Unknown
+        || (ack.state == ChannelDeliveryState::Failed
+            && !is_resendable_failure(ack)
+            && !ack.detail.as_deref().is_some_and(|d| d.starts_with(POST_ACCEPT_FAILURE)))
 }
 
 /// Chronological inputs. A positive receipt wins; otherwise any uncertainty
@@ -353,6 +356,7 @@ pub fn decisive_ack<'a>(acks: impl IntoIterator<Item = &'a ChannelAck>, attempt:
             ChannelDeliveryState::Answered => 8,
             ChannelDeliveryState::DisplayedToClient => 7,
             ChannelDeliveryState::NativeInserted => 6,
+            ChannelDeliveryState::Unknown => 5,
             ChannelDeliveryState::Failed if is_unknown_failure(ack) => 5,
             ChannelDeliveryState::Failed if !is_resendable_failure(ack) => 4,
             ChannelDeliveryState::Accepted => 3,

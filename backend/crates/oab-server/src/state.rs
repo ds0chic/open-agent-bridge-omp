@@ -132,7 +132,12 @@ impl Submission {
     /// Do not let a panel mistake a lost outcome for a retryable refusal.
     pub(crate) async fn response_json(self, state: &AppState, include_receipt: bool) -> Value {
         let mut body=self.into_json(include_receipt);
-        if include_receipt && body["deliveryState"]=="failed" {
+        if include_receipt
+            && matches!(
+                body["deliveryState"].as_str(),
+                Some("failed" | "unknown")
+            )
+        {
             let receipt=match serde_json::from_value(body["message"].clone()) {
                 Ok(msg)=>state.stored_ack_for_attempt(&msg).await.ok().flatten(),
                 Err(_)=>None,
@@ -2508,12 +2513,14 @@ impl AppState {
             msg.to_agent_id = Some(inner_target.to_string());
         }
 
-        if self
+        let dispatch_state = self
             .dispatch_with_receipt(&msg, route)
             .await
-            .map_err(internal)?
-            == ChannelDeliveryState::Failed
-        {
+            .map_err(internal)?;
+        if matches!(
+            dispatch_state,
+            ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown
+        ) {
             return Err((
                 StatusCode::CONFLICT,
                 json!({
@@ -2558,7 +2565,7 @@ impl AppState {
         let conv_id = req
             .conversation_id
             .unwrap_or_else(|| deterministic_conv_id(&qualified_from, &provisional_to));
-        let msg_id = submissions::peer_message_id(&self_pid,request.as_ref());
+        let msg_id = submissions::peer_message_id(&self_pid, request.as_ref());
         let from_name = req.from_agent_name.or_else(|| Some("oab".into()));
 
         let deliver_req = PeerDeliverRequest {
@@ -2579,49 +2586,38 @@ impl AppState {
             attempt_count: 1,
         };
 
+        let msg = ChannelMessage {
+            conversation_id: conv_id.clone(),
+            message_id: msg_id.clone(),
+            reply_to: None,
+            from_agent_id: request
+                .as_ref()
+                .map(|r| r.actor_id.clone())
+                .unwrap_or(local_from),
+            from_agent_name: from_name,
+            to_agent_id: Some(provisional_to.clone()),
+            task_id: None,
+            kind: ChannelMessageKind::Chat,
+            content: req.message,
+            meta: delivery_meta(None, req.mode),
+            created_at: now_ms(),
+            expires_at: expects_response.then(|| now_ms() + 300_000),
+            attempt_count: Some(1),
+            requires_ack: Some(true),
+            expects_response: Some(expects_response),
+            identity: Some(identity.to_string()),
+        };
+        let msg_clone = msg.clone();
+        let req_clone = request.clone();
+        let (saved, created) = self
+            .db(move |db| db.create_routed_message_once(msg_clone, None, req_clone.as_ref()))
+            .await
+            .map_err(store_write_error)?;
+        if !created {
+            return self.replayed(&saved).await;
+        }
+
         match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
-            Ok(Err(peer_err)) => Err(peer_err),
-            Err(net_err) if net_err.is_connect() => Err((
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to connect to Tailscale peer `{remote_peer_id}`: {net_err}; the message was not stored."),
-            )),
-            Err(net_err) => {
-                // Request was sent across TCP, response lost mid-flight: record DELIVERY_UNKNOWN
-                let msg = ChannelMessage {
-                    conversation_id: conv_id.clone(),
-                    message_id: msg_id.clone(),
-                    reply_to: None,
-                    from_agent_id: request.as_ref().map(|r|r.actor_id.clone()).unwrap_or(local_from),
-                    from_agent_name: from_name,
-                    to_agent_id: Some(provisional_to.clone()),
-                    task_id: None,
-                    kind: ChannelMessageKind::Chat,
-                    content: req.message,
-                    meta: delivery_meta(None, req.mode),
-                    created_at: now_ms(),
-                    expires_at: expects_response.then(|| now_ms() + 300_000),
-                    attempt_count: Some(1),
-                    requires_ack: Some(true),
-                    expects_response: Some(expects_response),
-                    identity: Some(identity.to_string()),
-                };
-                let _ = self.db(move |db| db.create_routed_message_once(msg,None,request.as_ref())).await.map_err(store_write_error)?;
-                let _ = self.record_and_broadcast_ack(ChannelAck {
-                    refusal: None,
-                    conversation_id: conv_id,
-                    message_id: msg_id,
-                    state: ChannelDeliveryState::Failed,
-                    actor_id: provisional_to,
-                    actor_type: "peer".into(),
-                    timestamp: now_ms(),
-                    detail: Some(format!("{DELIVERY_UNKNOWN} remote peer response lost: {net_err}")),
-                    attempt_count: Some(1),
-                }).await;
-                Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    format!("No valid delivery receipt from peer `{remote_peer_id}`: {net_err}; delivery outcome unknown. Check the original message before retrying."),
-                ))
-            }
             Ok(Ok(peer_resp)) => {
                 let peer_resp = untrusted_peer_delivery(peer_resp);
                 let final_to = peer_resp
@@ -2629,40 +2625,57 @@ impl AppState {
                     .as_deref()
                     .map(|a| qualify_peer_target(remote_peer_id, a))
                     .unwrap_or(provisional_to);
-                let msg = ChannelMessage {
-                    conversation_id: conv_id.clone(),
-                    message_id: msg_id.clone(),
-                    reply_to: None,
-                    from_agent_id: request.as_ref().map(|r|r.actor_id.clone()).unwrap_or(local_from),
-                    from_agent_name: from_name,
-                    to_agent_id: Some(final_to.clone()),
-                    task_id: None,
-                    kind: ChannelMessageKind::Chat,
-                    content: req.message,
-                    meta: delivery_meta(peer_resp.target_session_id, req.mode),
-                    created_at: now_ms(),
-                    expires_at: expects_response.then(|| now_ms() + 300_000),
-                    attempt_count: Some(1),
-                    requires_ack: Some(true),
-                    expects_response: Some(expects_response),
-                    identity: Some(identity.to_string()),
-                };
-                let (saved, created) = self.db(move |db| db.create_routed_message_once(msg,None,request.as_ref())).await.map_err(store_write_error)?;
-                if !created {return self.replayed(&saved).await;}
                 self.record_and_broadcast_ack(ChannelAck {
                     refusal: None,
                     conversation_id: conv_id,
                     message_id: msg_id,
                     state: peer_resp.delivery_state.clone(),
-                    actor_id: final_to.clone(),
+                    actor_id: final_to,
                     actor_type: "peer".into(),
                     timestamp: now_ms(),
                     detail: peer_resp.detail,
                     attempt_count: Some(1),
-                }).await
+                })
+                .await
                 .map_err(internal_error)?;
                 self.record_routed_activity(&saved, &peer_resp.delivery_state).await;
                 Ok(Submission::direct(&saved, Some(remote_peer_id), peer_resp.delivery_state))
+            }
+            Ok(Err(peer_err)) => {
+                let (state, refusal, detail, http_err) =
+                    classify_peer_deliver_err(remote_peer_id, 1, Ok(peer_err));
+                let _ = self
+                    .record_and_broadcast_ack(ChannelAck {
+                        refusal,
+                        conversation_id: conv_id,
+                        message_id: msg_id,
+                        state,
+                        actor_id: provisional_to,
+                        actor_type: "peer".into(),
+                        timestamp: now_ms(),
+                        detail: Some(detail),
+                        attempt_count: Some(1),
+                    })
+                    .await;
+                Err(http_err)
+            }
+            Err(net_err) => {
+                let (state, refusal, detail, http_err) =
+                    classify_peer_deliver_err(remote_peer_id, 1, Err(net_err));
+                let _ = self
+                    .record_and_broadcast_ack(ChannelAck {
+                        refusal,
+                        conversation_id: conv_id,
+                        message_id: msg_id,
+                        state,
+                        actor_id: provisional_to,
+                        actor_type: "peer".into(),
+                        timestamp: now_ms(),
+                        detail: Some(detail),
+                        attempt_count: Some(1),
+                    })
+                    .await;
+                Err(http_err)
             }
         }
     }
@@ -2735,23 +2748,69 @@ impl AppState {
             attempt_count: 1,
         };
 
+        let msg_clone = msg.clone();
+        let orig_id = original.message_id.clone();
+        let orig_attempt = original.attempt_count;
+        let req_clone = request.clone();
+        let (saved, created) = self
+            .db(move |db| {
+                db.create_pending_peer_reply_once(
+                    msg_clone,
+                    &orig_id,
+                    orig_attempt,
+                    req_clone.as_ref(),
+                )
+            })
+            .await
+            .map_err(store_write_error)?;
+        if !created {
+            return self.replayed(&saved).await;
+        }
+
         // The peer committed the reply before its success response. A
         // peer-local native witness cannot prove insertion here, but it
         // must not turn that committed reply back into a pending question.
         let peer_resp = match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
             Ok(Ok(r)) => untrusted_peer_delivery(r),
-            Ok(Err(peer_err)) => return Err(peer_err),
+            Ok(Err(peer_err)) => {
+                let (state, refusal, detail, http_err) =
+                    classify_peer_deliver_err(remote_peer_id, 1, Ok(peer_err));
+                let _ = self
+                    .record_and_broadcast_ack(ChannelAck {
+                        refusal,
+                        conversation_id: saved.conversation_id.clone(),
+                        message_id: saved.message_id.clone(),
+                        state,
+                        actor_id: original.from_agent_id.clone(),
+                        actor_type: "peer".into(),
+                        timestamp: now_ms(),
+                        detail: Some(detail),
+                        attempt_count: Some(1),
+                    })
+                    .await;
+                return Err(http_err);
+            }
             Err(net_err) => {
-                let detail = if net_err.is_connect() {
-                    "could not connect"
-                } else {
-                    "no valid delivery receipt; outcome unknown. Check the original message before retrying"
-                };
-                return Err((StatusCode::BAD_GATEWAY, format!(
-                    "Reply to origin peer `{remote_peer_id}`: {detail} ({net_err}); local question remains pending."
-                )));
+                let (state, refusal, detail, http_err) =
+                    classify_peer_deliver_err(remote_peer_id, 1, Err(net_err));
+                let _ = self
+                    .record_and_broadcast_ack(ChannelAck {
+                        refusal,
+                        conversation_id: saved.conversation_id.clone(),
+                        message_id: saved.message_id.clone(),
+                        state,
+                        actor_id: original.from_agent_id.clone(),
+                        actor_type: "peer".into(),
+                        timestamp: now_ms(),
+                        detail: Some(detail),
+                        attempt_count: Some(1),
+                    })
+                    .await;
+                return Err(http_err);
             }
         };
+        let saved_id = saved.message_id.clone();
+        let _ = self.db(move |db| db.confirm_peer_reply(&saved_id)).await;
         let answered_ack = ChannelAck {
             refusal: None,
             conversation_id: original.conversation_id.clone(),
@@ -2763,10 +2822,9 @@ impl AppState {
             detail: Some("replied across Tailscale".into()),
             attempt_count: original.attempt_count,
         };
-        let (saved, saved_ack, ack_created) = self.db(move |db| db.create_routed_reply_once(msg,answered_ack,None,request.as_ref())).await
-            .map_err(store_write_error)?;
-        if !ack_created {return self.replayed(&saved).await;}
-        self.publish_ack(&saved_ack).await.map_err(internal_error)?;
+        self.record_and_broadcast_ack(answered_ack)
+            .await
+            .map_err(internal_error)?;
         self.record_and_broadcast_ack(ChannelAck {
             refusal: None,
             conversation_id: saved.conversation_id.clone(),
@@ -2777,7 +2835,8 @@ impl AppState {
             timestamp: now_ms(),
             detail: peer_resp.detail,
             attempt_count: Some(1),
-        }).await
+        })
+        .await
         .map_err(internal_error)?;
 
         self.record_routed_activity(&saved, &peer_resp.delivery_state).await;
@@ -2831,28 +2890,33 @@ impl AppState {
                     attempt_count: Some(attempt),
                 }
             }
-            Ok(Err((_, why))) => ChannelAck {
-                refusal: None,
-                conversation_id: msg.conversation_id.clone(),
-                message_id: msg.message_id.clone(),
-                state: ChannelDeliveryState::Failed,
-                actor_id: qualified_to,
-                actor_type: "peer".into(),
-                timestamp: now_ms(),
-                detail: Some(format!("{DELIVERY_UNKNOWN} remote peer returned an error: {why}")),
-                attempt_count: Some(attempt),
-            },
-            Err(net_err) => {
-                let prefix = DELIVERY_UNKNOWN;
+            Ok(Err(peer_err)) => {
+                let (state, refusal, detail, _) =
+                    classify_peer_deliver_err(remote_peer_id, attempt, Ok(peer_err));
                 ChannelAck {
-                    refusal: None,
+                    refusal,
                     conversation_id: msg.conversation_id.clone(),
                     message_id: msg.message_id.clone(),
-                    state: ChannelDeliveryState::Failed,
+                    state,
                     actor_id: qualified_to,
                     actor_type: "peer".into(),
                     timestamp: now_ms(),
-                    detail: Some(format!("{prefix} {net_err}")),
+                    detail: Some(detail),
+                    attempt_count: Some(attempt),
+                }
+            }
+            Err(net_err) => {
+                let (state, refusal, detail, _) =
+                    classify_peer_deliver_err(remote_peer_id, attempt, Err(net_err));
+                ChannelAck {
+                    refusal,
+                    conversation_id: msg.conversation_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    state,
+                    actor_id: qualified_to,
+                    actor_type: "peer".into(),
+                    timestamp: now_ms(),
+                    detail: Some(detail),
                     attempt_count: Some(attempt),
                 }
             }
@@ -2965,7 +3029,7 @@ impl AppState {
                 .dispatch_peer_inbound_and_await_ack(&bumped, route, &mut ev_rx)
                 .await?;
             return Ok(PeerDeliverResponse {
-                accepted: st != ChannelDeliveryState::Failed,
+                accepted: !matches!(st, ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown),
                 delivery_state: st,
                 detail: det,
                 resolved_agent_id: bumped.to_agent_id,
@@ -3016,7 +3080,7 @@ impl AppState {
                 .dispatch_peer_inbound_and_await_ack(&saved, route, &mut ev_rx)
                 .await?;
             Ok(PeerDeliverResponse {
-                accepted: st != ChannelDeliveryState::Failed,
+                accepted: !matches!(st, ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown),
                 delivery_state: st,
                 detail: det,
                 resolved_agent_id: Some(resolved_to),
@@ -3153,7 +3217,7 @@ impl AppState {
             };
 
             Ok(PeerDeliverResponse {
-                accepted: st != ChannelDeliveryState::Failed,
+                accepted: !matches!(st, ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown),
                 delivery_state: st,
                 detail: det,
                 resolved_agent_id: Some(local_recipient),
@@ -3262,12 +3326,51 @@ fn check_peer_message_sender(msg: &ChannelMessage, sender: &str) -> Result<(), (
     Ok(())
 }
 
+fn classify_peer_deliver_err(
+    remote_peer_id: &str,
+    attempt: u32,
+    err: Result<(StatusCode, String), reqwest::Error>,
+) -> (ChannelDeliveryState, Option<RefusalProof>, String, (StatusCode, String)) {
+    match err {
+        Ok((status, peer_err)) if status.is_client_error() => (
+            ChannelDeliveryState::Failed,
+            Some(RefusalProof::NotQueued(attempt)),
+            format!("{PRE_NATIVE_FAILURE} remote peer rejected ({status}): {peer_err}"),
+            (status, peer_err),
+        ),
+        Ok((status, peer_err)) => (
+            ChannelDeliveryState::Unknown,
+            None,
+            format!("{DELIVERY_UNKNOWN} remote peer error ({status}): {peer_err}"),
+            (status, peer_err),
+        ),
+        Err(net_err) if net_err.is_connect() => (
+            ChannelDeliveryState::Failed,
+            Some(RefusalProof::NotQueued(attempt)),
+            format!("{PRE_NATIVE_FAILURE} failed to connect to peer `{remote_peer_id}`: {net_err}"),
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to connect to Tailscale peer `{remote_peer_id}`: {net_err}"),
+            ),
+        ),
+        Err(net_err) => (
+            ChannelDeliveryState::Unknown,
+            None,
+            format!("{DELIVERY_UNKNOWN} remote peer response lost: {net_err}"),
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("No valid delivery receipt from peer `{remote_peer_id}`: {net_err}; delivery outcome unknown. Check the original message before retrying."),
+            ),
+        ),
+    }
+}
+
 // A remote reply cannot establish local OMP proof. Do not classify
 // an unsupported positive receipt as a retryable failure after sending.
 fn untrusted_peer_delivery(mut reply: PeerDeliverResponse) -> PeerDeliverResponse {
     if reply.delivery_state == ChannelDeliveryState::NativeInserted {
         reply.accepted = false;
-        reply.delivery_state = ChannelDeliveryState::Failed;
+        reply.delivery_state = ChannelDeliveryState::Unknown;
         reply.detail = Some(format!("{DELIVERY_UNKNOWN} native evidence is not a peer receipt"));
     }
     reply
@@ -3275,7 +3378,9 @@ fn untrusted_peer_delivery(mut reply: PeerDeliverResponse) -> PeerDeliverRespons
 
 fn peer_replay_response(msg: ChannelMessage, latest: Option<ChannelAck>) -> PeerDeliverResponse {
     let (delivery_state, detail) = match latest {
-        Some(ack) if ack.state == ChannelDeliveryState::Failed => (ack.state, ack.detail),
+        Some(ack) if matches!(ack.state, ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown) => {
+            (ack.state, ack.detail)
+        }
         Some(ack) => (ack.state, Some("idempotent replay".into())),
         None => (ChannelDeliveryState::Queued, Some("idempotent replay".into())),
     };
@@ -3286,7 +3391,7 @@ fn peer_replay_response(msg: ChannelMessage, latest: Option<ChannelAck>) -> Peer
         .and_then(Value::as_str)
         .map(str::to_owned);
     PeerDeliverResponse {
-        accepted: delivery_state != ChannelDeliveryState::Failed,
+        accepted: !matches!(delivery_state, ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown),
         delivery_state,
         detail,
         resolved_agent_id: msg.to_agent_id,

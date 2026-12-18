@@ -547,7 +547,8 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
             .store
             .list_conversations(false)
             .unwrap()
-            .is_empty(),
+            .iter()
+            .all(|c| node_win.state.store.pending_message_ids(&c.conversation_id).unwrap().is_empty()),
         "failed cross-peer send to offline session must not leave orphan pending rows"
     );
 

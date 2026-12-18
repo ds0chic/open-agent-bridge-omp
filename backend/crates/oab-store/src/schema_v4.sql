@@ -17,6 +17,7 @@ WHERE CASE WHEN json_valid(payload_json)
 CREATE TABLE IF NOT EXISTS oab_client_requests (
     identity TEXT NOT NULL, actor_id TEXT NOT NULL, client_message_id TEXT NOT NULL,
     intent BLOB NOT NULL CHECK(length(intent)=32), kind TEXT NOT NULL, message_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (identity, actor_id, client_message_id)
 ) WITHOUT ROWID;
 

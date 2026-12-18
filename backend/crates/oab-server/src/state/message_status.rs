@@ -41,6 +41,55 @@ impl AppState {
         Ok(Some(receipts.status(live, reason.as_deref())))
     }
 
+    pub(crate) async fn reconcile_remote_peer_status(
+        &self,
+        peer: &str,
+        msg: &ChannelMessage,
+    ) -> anyhow::Result<bool> {
+        let Some(receipts) = self
+            .receipts(&msg.conversation_id, &msg.message_id, Some(message_identity(msg)))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(remote) = self
+            .tailscale
+            .fetch_peer_message_status(
+                peer,
+                &msg.conversation_id,
+                &msg.message_id,
+                message_identity(msg),
+            )
+            .await
+        else {
+            return Ok(false);
+        };
+        self.merge_peer_receipts(peer, &receipts, remote.acks.clone()).await?;
+        if let Some(orig_id) = msg.reply_to.clone() {
+            let confirmed = !remote.acks.is_empty()
+                && !remote.acks.iter().all(|a| {
+                    a.state == ChannelDeliveryState::Failed && !oab_protocol::compat::is_unknown_failure(a)
+                });
+            if confirmed {
+                let mid = msg.message_id.clone();
+                let _ = self.db(move |db| db.confirm_peer_reply(&mid)).await;
+                let answered = ChannelAck {
+                    refusal: None,
+                    conversation_id: msg.conversation_id.clone(),
+                    message_id: orig_id,
+                    state: ChannelDeliveryState::Answered,
+                    actor_id: msg.from_agent_id.clone(),
+                    actor_type: "client".into(),
+                    timestamp: oab_store::now_ms(),
+                    detail: Some("replied across Tailscale".into()),
+                    attempt_count: Some(1),
+                };
+                self.record_and_broadcast_ack(answered).await?;
+            }
+        }
+        Ok(true)
+    }
+
     async fn merge_peer_receipts(
         &self,
         peer: &str,

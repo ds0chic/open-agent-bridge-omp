@@ -122,7 +122,10 @@ impl AppState {
                     ack.refusal = ack.attempt_count.map(RefusalProof::NotQueued);
                     format!("{PRE_NATIVE_FAILURE} WebSocket closed before writing the delivery")
                 }
-                Outcome::Unknown => format!("{DELIVERY_UNKNOWN} WebSocket write not confirmed"),
+                Outcome::Unknown => {
+                    ack.state = State::Unknown;
+                    format!("{DELIVERY_UNKNOWN} WebSocket write not confirmed")
+                }
             });
             ack.timestamp = oab_store::now_ms();
             let outcome = ack.state.clone();

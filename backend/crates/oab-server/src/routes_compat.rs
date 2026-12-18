@@ -223,8 +223,21 @@ async fn handle_delete_agent(State(state): State<Arc<AppState>>,Path(id):Path<St
     remove_legacy(&state,id).await
 }
 
-async fn handle_get_agent(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let list = state.list_agents_enriched(&AgentQuery::default()).await;
+async fn handle_get_agent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<ScopeQuery>,
+) -> Response {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let query = AgentQuery {
+        identity: Some(scope),
+        ..AgentQuery::default()
+    };
+    let list = state.list_agents_enriched(&query).await;
     if let Some(entry) = list.into_iter().find(|e| e.registration.agent_id == id) {
         Json(entry).into_response()
     } else {
@@ -383,7 +396,7 @@ pub(crate) async fn acknowledge(
         || req.phase.as_deref().is_some_and(|phase| phase != "pre_native" || req.state != "failed")
     { return Err(invalid()); }
     let unknown = req.state == "unknown";
-    let phase = if unknown { ChannelDeliveryState::Failed } else {
+    let phase = if unknown { ChannelDeliveryState::Unknown } else {
         serde_json::from_value::<ChannelDeliveryState>(Value::String(req.state)).map_err(|_|invalid())?
     };
     if (phase == ChannelDeliveryState::NativeInserted) != req.native_entry_id.is_some() { return Err(invalid()); }
@@ -479,18 +492,52 @@ fn not_found(what: &str) -> Response {
 
 #[derive(Debug, Deserialize)]
 struct ScopeQuery {
-    /// V1 clients send no identity and keep the unscoped V1 behaviour; a caller that
-    /// sends one only sees and changes that identity's conversations (RC-5).
     identity: Option<String>,
+}
+
+async fn resolve_compat_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_identity: Option<String>,
+) -> Result<String, Response> {
+    let auth = state.authenticate(headers).await.map_err(|code| {
+        (
+            code,
+            Json(json!({ "error": "invalid session credentials" })),
+        )
+            .into_response()
+    })?;
+    if let Some((_agent, principal)) = auth {
+        if let Some(q_id) = query_identity.as_deref() {
+            if q_id != principal.identity {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "identity mismatch" })),
+                )
+                    .into_response());
+            }
+        }
+        Ok(principal.identity)
+    } else {
+        Ok(query_identity.unwrap_or_else(|| "global".to_owned()))
+    }
 }
 
 async fn handle_get_conversation(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ConvQuery>,
 ) -> Response {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let include_suppressed = q.include_suppressed.as_deref() == Some("true");
-    match state.conversation_in(&id, q.identity.as_deref(), include_suppressed).await {
+    match state
+        .conversation_in(&id, Some(&scope), include_suppressed)
+        .await
+    {
         Ok(Some(snap)) => Json(snap).into_response(),
         Ok(None) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -499,15 +546,23 @@ async fn handle_get_conversation(
 
 async fn handle_get_message(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(message_id): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let msg = match state.message(&message_id).await {
         Ok(Some(m)) => m,
         Ok(None) => return not_found("Message not found"),
         Err(e) => return internal(e),
     };
-    match state.conversation_in(&msg.conversation_id, q.identity.as_deref(), false).await {
+    match state
+        .conversation_in(&msg.conversation_id, Some(&scope), false)
+        .await
+    {
         Ok(Some(snap)) => Json(snap).into_response(),
         Ok(None) => not_found("Message not found"),
         Err(e) => internal(e),
@@ -516,10 +571,18 @@ async fn handle_get_message(
 
 async fn handle_message_status(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path((conv_id, msg_id)): Path<(String, String)>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    match state.message_status_view(&conv_id, &msg_id, q.identity.as_deref()).await {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .message_status_view(&conv_id, &msg_id, Some(&scope))
+        .await
+    {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => not_found("Message not found"),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
@@ -528,10 +591,15 @@ async fn handle_message_status(
 
 async fn handle_resend_message(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path((conv_id, msg_id)): Path<(String, String)>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    match state.resend(&conv_id, &msg_id, q.identity.as_deref()).await {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state.resend(&conv_id, &msg_id, Some(&scope)).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err((code, detail)) => (code, Json(detail)).into_response(),
     }
@@ -539,17 +607,26 @@ async fn handle_resend_message(
 
 async fn handle_list_conversations(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<ConvQuery>,
 ) -> Response {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let pending_only = q.pending.as_deref() == Some("true");
     let include_suppressed = q.include_suppressed.as_deref() == Some("true");
-    // An `agentId` filter has always implied the caller's identity (default `global`).
-    let scope = q
-        .identity
-        .as_deref()
-        .or(q.agent_id.as_ref().map(|_| "global"));
-    match state.page(scope, q.agent_id.as_deref(), pending_only, include_suppressed,
-        q.limit.unwrap_or(50).min(200), q.offset.unwrap_or(0)).await {
+    match state
+        .page(
+            Some(&scope),
+            q.agent_id.as_deref(),
+            pending_only,
+            include_suppressed,
+            q.limit.unwrap_or(50).min(200),
+            q.offset.unwrap_or(0),
+        )
+        .await
+    {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal(e),
     }
@@ -557,10 +634,18 @@ async fn handle_list_conversations(
 
 async fn handle_suppress_conv(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    match state.set_conversation_archived(&id, q.identity.as_deref(), true).await {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .set_conversation_archived(&id, Some(&scope), true)
+        .await
+    {
         Ok(true) => Json(json!({ "suppressed": true })).into_response(),
         Ok(false) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -569,10 +654,18 @@ async fn handle_suppress_conv(
 
 async fn handle_revive_conv(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    match state.set_conversation_archived(&id, q.identity.as_deref(), false).await {
+    let scope = match resolve_compat_scope(&state, &headers, q.identity).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .set_conversation_archived(&id, Some(&scope), false)
+        .await
+    {
         Ok(true) => Json(json!({ "revived": true })).into_response(),
         Ok(false) => not_found("Conversation not suppressed"),
         Err(e) => internal(e),
@@ -611,4 +704,247 @@ async fn health_and_status_share_the_existing_readiness_labels() {
     check(&state, "ok").await;
     assert!(drain.close_when_idle(Duration::from_secs(1)).await);
     check(&state, "draining").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn compat_routes_enforce_identity_isolation_and_legacy_global() {
+    use oab_protocol::compat::{AgentRegistration, ChannelMessage, ChannelMessageKind};
+    use oab_protocol::mcp::{HEADER_AGENT_ID, HEADER_SESSION_TOKEN};
+    use oab_store::BridgeStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("compat-iso.sqlite")).unwrap());
+    let (shutdown, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, shutdown, dir.path().to_owned());
+
+    // Register one agent in "global" and one in "team-a".
+    for (agent_id, ident) in [("agent-global", None), ("agent-a", Some("team-a"))] {
+        let reg: AgentRegistration = serde_json::from_value(json!({
+            "agentId": agent_id,
+            "name": agent_id,
+            "url": "http://127.0.0.1:1",
+            "projectName": "p",
+            "projectPath": "/tmp",
+            "identity": ident,
+            "registeredAt": now_ms(),
+        }))
+        .unwrap();
+        state.register_agent(reg).await.unwrap();
+    }
+
+    // Seed one conversation+message in "global" and one in "team-a".
+    for (cid, mid, from, ident) in [
+        ("conv-global", "msg-global", "agent-global", "global"),
+        ("conv-a", "msg-a", "agent-a", "team-a"),
+    ] {
+        let msg = ChannelMessage {
+            conversation_id: cid.into(),
+            message_id: mid.into(),
+            reply_to: None,
+            from_agent_id: from.into(),
+            from_agent_name: None,
+            to_agent_id: None,
+            task_id: None,
+            kind: ChannelMessageKind::Chat,
+            content: format!("hello {ident}"),
+            meta: None,
+            created_at: now_ms(),
+            expires_at: None,
+            attempt_count: Some(1),
+            requires_ack: Some(false),
+            expects_response: None,
+            identity: Some(ident.into()),
+        };
+        state
+            .db(move |db| db.create_routed_message(msg, None))
+            .await
+            .unwrap();
+    }
+
+    // Bind an authenticated V4 session in "team-b".
+    let reg_b: AgentRegistration = serde_json::from_value(json!({
+        "agentId": "agent-b",
+        "name": "agent-b",
+        "url": "http://127.0.0.1:1",
+        "projectName": "p",
+        "projectPath": "/tmp",
+        "identity": "team-b",
+        "session": { "client": "claude", "id": "sess-b" },
+        "sessionStatus": "bound",
+        "registeredAt": now_ms(),
+    }))
+    .unwrap();
+    state.register_agent(reg_b).await.unwrap();
+    let (ws_tx_b, _ws_rx_b) = tokio::sync::mpsc::channel(8);
+    {
+        let mut idx = state.registry.write().await;
+        idx.ws_clients.insert(1, ws_tx_b);
+        idx.agent_ws.insert("agent-b".into(), 1);
+        idx.bindings.insert(
+            "agent-b".into(),
+            SessionBinding {
+                connection: 1,
+                identity: "team-b".into(),
+                session: "sess-b".into(),
+                epoch: 1,
+                token: "tok-b".into(),
+                direct_omp: false,
+            },
+        );
+    }
+
+    // 1. Legacy unauthenticated client without ?identity only sees "global", not "team-a".
+    let r = handle_get_agent(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path("agent-global".into()),
+        Query(ScopeQuery { identity: None }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = handle_get_agent(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path("agent-a".into()),
+        Query(ScopeQuery { identity: None }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let r = handle_get_conversation(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path("conv-global".into()),
+        Query(ConvQuery {
+            limit: None,
+            offset: None,
+            pending: None,
+            include_suppressed: None,
+            agent_id: None,
+            identity: None,
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = handle_get_conversation(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path("conv-a".into()),
+        Query(ConvQuery {
+            limit: None,
+            offset: None,
+            pending: None,
+            include_suppressed: None,
+            agent_id: None,
+            identity: None,
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let r = handle_get_message(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path("msg-a".into()),
+        Query(ScopeQuery { identity: None }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let r = handle_message_status(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path(("conv-a".into(), "msg-a".into())),
+        Query(ScopeQuery { identity: None }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let r = handle_suppress_conv(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Path("conv-a".into()),
+        Query(ScopeQuery { identity: None }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let r = handle_list_conversations(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Query(ConvQuery {
+            limit: None,
+            offset: None,
+            pending: None,
+            include_suppressed: None,
+            agent_id: None,
+            identity: None,
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(r.into_body(), 16384).await.unwrap();
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["conversationId"], "conv-global");
+
+    // 2. Authenticated "team-b" client: bad token -> 401; mismatched ?identity=team-a -> 403;
+    //    omitted ?identity -> locked to "team-b" (cannot see "global" or "team-a").
+    let mut bad_headers = HeaderMap::new();
+    bad_headers.insert(HEADER_AGENT_ID, "agent-b".parse().unwrap());
+    bad_headers.insert(HEADER_SESSION_TOKEN, "wrong".parse().unwrap());
+    let r = handle_get_conversation(
+        State(Arc::clone(&state)),
+        bad_headers,
+        Path("conv-global".into()),
+        Query(ConvQuery {
+            limit: None,
+            offset: None,
+            pending: None,
+            include_suppressed: None,
+            agent_id: None,
+            identity: None,
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let mut auth_headers = HeaderMap::new();
+    auth_headers.insert(HEADER_AGENT_ID, "agent-b".parse().unwrap());
+    auth_headers.insert(HEADER_SESSION_TOKEN, "tok-b".parse().unwrap());
+    let r = handle_get_conversation(
+        State(Arc::clone(&state)),
+        auth_headers.clone(),
+        Path("conv-a".into()),
+        Query(ConvQuery {
+            limit: None,
+            offset: None,
+            pending: None,
+            include_suppressed: None,
+            agent_id: None,
+            identity: Some("team-a".into()),
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let r = handle_get_conversation(
+        State(Arc::clone(&state)),
+        auth_headers,
+        Path("conv-global".into()),
+        Query(ConvQuery {
+            limit: None,
+            offset: None,
+            pending: None,
+            include_suppressed: None,
+            agent_id: None,
+            identity: None,
+        }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

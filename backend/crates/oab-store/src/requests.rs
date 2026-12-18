@@ -167,9 +167,9 @@ fn bind_request(
 ) -> Result<()> {
     check_row_owner(tx, req, kind, msg)?;
     tx.execute(
-        "INSERT INTO oab_client_requests(identity,actor_id,client_message_id,intent,kind,message_id)
-         VALUES (?1,?2,?3,?4,?5,?6)",
-        params![req.identity, req.actor_id, req.client_message_id, intent_digest(req)?.as_slice(), kind, msg.message_id],
+        "INSERT INTO oab_client_requests(identity,actor_id,client_message_id,intent,kind,message_id,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![req.identity, req.actor_id, req.client_message_id, intent_digest(req)?.as_slice(), kind, msg.message_id, crate::now_ms()],
     )?;
     Ok(())
 }
@@ -190,6 +190,16 @@ fn insert_message(
     msg: &ChannelMessage,
     route: Option<ReceiptRoute>,
     keyed: bool,
+) -> Result<(ChannelMessage, bool)> {
+    insert_message_with_pending_peer_reply(tx, msg, route, keyed, false)
+}
+
+fn insert_message_with_pending_peer_reply(
+    tx: &Transaction<'_>,
+    msg: &ChannelMessage,
+    route: Option<ReceiptRoute>,
+    keyed: bool,
+    pending_peer_reply: bool,
 ) -> Result<(ChannelMessage, bool)> {
     let requested = identity(msg);
     let conflict = |existing: &str| ConversationIdentityConflict {
@@ -229,6 +239,12 @@ fn insert_message(
     if let Some(existing) = owner.filter(|owner| owner != requested) {
         return Err(conflict(&existing).into());
     }
+    let mut payload = message_payload(msg, route)?;
+    if pending_peer_reply {
+        let mut value: serde_json::Value = serde_json::from_str(&payload)?;
+        value["_oabPeerReplyPending"] = serde_json::Value::Bool(true);
+        payload = serde_json::to_string(&value)?;
+    }
     tx.execute(
         "INSERT INTO channel_messages (message_id, conversation_id, created_at, payload_json)
          VALUES (?1, ?2, ?3, ?4)",
@@ -236,7 +252,7 @@ fn insert_message(
             msg.message_id,
             msg.conversation_id,
             msg.created_at,
-            message_payload(msg, route)?
+            payload
         ],
     )?;
     Ok((msg.clone(), true))
@@ -428,6 +444,59 @@ impl BridgeStore {
             }
             tx.commit()?;
             Ok((saved, ack, true))
+        })
+    }
+
+    /// Outbox-first cross-device reply: persists the reply message and binds the
+    /// client request in one IMMEDIATE transaction WITHOUT inserting `Answered` ACK yet.
+    pub fn create_pending_peer_reply_once(
+        &self,
+        msg: ChannelMessage,
+        original_message_id: &str,
+        original_attempt: Option<u32>,
+        request: Option<&ClientRequest>,
+    ) -> Result<(ChannelMessage, bool)> {
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if let Some(req) = request {
+                check_row_owner(&tx, req, "reply", &msg)?;
+                if let Some(saved) = request_root(&tx, req, Some("reply"))? {
+                    ensure!(saved.content == msg.content, RequestConflict);
+                    return Ok((saved, false));
+                }
+            }
+            let (saved, created) =
+                insert_message_with_pending_peer_reply(&tx, &msg, None, request.is_some(), true)?;
+            if !created {
+                return Ok((saved, false));
+            }
+            let original = stored_message(&tx, original_message_id)?.ok_or(RequestConflict)?;
+            ensure!(
+                msg.reply_to.as_deref() == Some(original_message_id)
+                    && identity(&original) == identity(&msg)
+                    && original.conversation_id == msg.conversation_id
+                    && original.message_id != msg.message_id
+                    && original.expects_response != Some(false)
+                    && original.attempt_count.unwrap_or(1) == original_attempt.unwrap_or(1),
+                RequestConflict
+            );
+            if let Some(req) = request {
+                bind_request(&tx, req, "reply", &msg)?;
+            }
+            tx.commit()?;
+            Ok((saved, true))
+        })
+    }
+
+    /// Clear `_oabPeerReplyPending` once remote peer confirms receipt of the reply.
+    pub fn confirm_peer_reply(&self, message_id: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE channel_messages SET payload_json=json_remove(payload_json,'$._oabPeerReplyPending')
+                 WHERE message_id=?1 AND json_type(payload_json,'$._oabPeerReplyPending') IS 'true'",
+                params![message_id],
+            )?;
+            Ok(())
         })
     }
 

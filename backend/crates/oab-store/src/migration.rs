@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 fn version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -64,9 +64,38 @@ impl BridgeStore {
     }
 }
 
+fn is_valid_standalone_backup(path: &Path, expected_version: u32) -> bool {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if beside_db(path, suffix).is_ok_and(|p| p.try_exists().unwrap_or(false)) {
+            return false;
+        }
+    }
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    if version(&conn).ok() != Some(expected_version) {
+        return false;
+    }
+    conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        .ok()
+        .as_deref()
+        == Some("ok")
+}
+
 fn online_backup(conn: &Connection, path: &Path, old: u32) -> Result<PathBuf> {
-    let destination = beside_db(path, &format!(".v{old}.bak"))?;
+    let mut destination = beside_db(path, &format!(".v{old}.bak"))?;
     let parent = path.parent().context("Missing database directory")?;
+    // Never overwrite an existing valid standalone backup; write a unique sibling instead.
+    if destination.try_exists()? && is_valid_standalone_backup(&destination, old) {
+        let ts = crate::now_ms();
+        let mut candidate = beside_db(path, &format!(".v{old}.{ts}.bak"))?;
+        let mut counter = 1u32;
+        while candidate.try_exists()? {
+            candidate = beside_db(path, &format!(".v{old}.{ts}.{counter}.bak"))?;
+            counter += 1;
+        }
+        destination = candidate;
+    }
     // Keep the last good backup intact on disk-full, busy, corrupt or interrupted writes.
     for suffix in ["-wal", "-shm", "-journal"] {
         ensure!(
@@ -179,6 +208,17 @@ fn open_owned(path: &Path, migrate: bool, fresh: bool) -> Result<Connection> {
     initialize_base_schema(&tx)?;
     tx.execute_batch(include_str!("schema_v2.sql"))?;
     tx.execute_batch(include_str!("schema_v4.sql"))?;
+    let has_req_created_at: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_client_requests') WHERE name='created_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_req_created_at {
+        tx.execute_batch(
+            "ALTER TABLE oab_client_requests ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    tx.execute_batch(include_str!("schema_v5.sql"))?;
     rebuild_ack_index(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     validate_current(&tx)?;
@@ -233,9 +273,12 @@ pub(crate) fn validate_current(conn: &Connection) -> Result<()> {
         ("table", "channel_heads", "conversation_id, message_id, seq, created_at, identity, sender, recipient"),
         ("table", "channel_pending", "message_id, conversation_id, created_at, attempt, due"),
         ("table", "oab_activity", "identity, client, session_id, last_activity_at, idle_floor_ms"),
-        ("table", "oab_client_requests", "identity, actor_id, client_message_id, intent, kind, message_id"),
+        ("table", "oab_client_requests", "identity, actor_id, client_message_id, intent, kind, message_id, created_at"),
         ("table", "oab_broadcast_rows", "root_id, ordinal, message_id"),
         ("table", "oab_delivery_bindings", "conversation_id, message_id, attempt, identity, actor_id, session_id, session_epoch, delivery_token"),
+        ("table", "oab_conversation_controls", "conversation_id, identity, multi_turn, max_turns, turn_count, paused, updated_at"),
+        ("index", "idx_client_requests_created_at", ""),
+        ("index", "idx_messages_conv_created", ""),
         ("view", "oab_receipt_source", "ack_id, conversation_id, message_id, timestamp, payload_json, seq"),
         ("view", "oab_heads_source", "conversation_id, message_id, seq, created_at, identity, sender, recipient"),
         ("view", "oab_pending_source", "message_id, conversation_id, created_at, attempt, due"),

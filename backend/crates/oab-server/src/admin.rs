@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(gate.status(), "ok");
         assert!(rx.try_recv().is_err());
 
-        let backup = beside_db(&db, ".v4.bak").unwrap();
+        let backup = beside_db(&db, &format!(".v{}.bak", oab_store::SCHEMA_VERSION)).unwrap();
         let marker = beside_db(&backup, "-wal").unwrap();
         std::fs::write(&marker, b"synthetic busy backup").unwrap();
         assert_eq!(
@@ -505,7 +505,7 @@ mod tests {
         ] {
             let (_temp, state, mut shutdown) = fixture();
             let mut frames = bound_socket(&state).await;
-            let backup = beside_db(state.store.db_path(), ".v4.bak").unwrap();
+            let backup = beside_db(state.store.db_path(), &format!(".v{}.bak", oab_store::SCHEMA_VERSION)).unwrap();
             let request = tokio::spawn(inbound_peer(state.clone()));
             let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
                 .await
@@ -550,7 +550,7 @@ mod tests {
         let mut frames = bound_socket(&state).await;
         let gate = state.drain.get().unwrap();
         let db = &state.runtime.get().unwrap().database;
-        let backup = beside_db(db, ".v4.bak").unwrap();
+        let backup = beside_db(db, &format!(".v{}.bak", oab_store::SCHEMA_VERSION)).unwrap();
         let request = submit(&state, "queued");
         tokio::time::timeout(Duration::from_secs(2), async {
             while frames.is_empty() {
@@ -629,10 +629,15 @@ mod tests {
                 }
                 _ => drop(frame),
             }
-            assert_eq!(request.await.unwrap(), Delivery::Failed);
+            let expected_delivery = if id == "unsent" {
+                Delivery::Failed
+            } else {
+                Delivery::Unknown
+            };
+            assert_eq!(request.await.unwrap(), expected_delivery);
             let saved = status(&state.store, id);
             assert_eq!(saved.acknowledgements.len(), 1);
-            assert_eq!(saved.acknowledgements[0].state, Delivery::Failed);
+            assert_eq!(saved.acknowledgements[0].state, expected_delivery);
             let view = saved.status(true, None);
             if id == "unsent" {
                 assert_eq!(view.state, "failed");

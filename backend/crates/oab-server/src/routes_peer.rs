@@ -173,6 +173,13 @@ async fn handle_peer_deliver(
     Extension(authed): Extension<AuthorizedPeer>,
     Json(req): Json<PeerDeliverRequest>,
 ) -> Response {
+    if req.origin_peer_id != authed.peer_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "origin_peer_id does not match authenticated Tailscale peer" })),
+        )
+            .into_response();
+    }
     match state.receive_peer_delivery(&authed, req).await {
         Ok(resp) => (StatusCode::CREATED, Json(resp)).into_response(),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),

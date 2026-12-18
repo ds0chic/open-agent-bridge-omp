@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -95,14 +95,48 @@ pub fn profile_dir() -> PathBuf {
 }
 
 pub fn ensure_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)
     }
-    builder.create(path)
+    #[cfg(windows)]
+    {
+        ensure_dir_windows(path)
+    }
+}
+
+#[cfg(windows)]
+fn ensure_dir_windows(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::ERROR_ALREADY_EXISTS,
+        Storage::FileSystem::CreateDirectoryW,
+    };
+
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir_windows(parent)?;
+        }
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    crate::private_file::with_owner_attributes(true, |attrs| unsafe {
+        if CreateDirectoryW(wide.as_ptr(), attrs) != 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) && path.is_dir() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    })
 }
 
 fn select_db(
@@ -341,23 +375,43 @@ impl Runtime {
     pub fn publish(&self) -> Result<()> {
         let dir = profile_dir();
         ensure_dir(&dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(tmp.as_file_mut(), self)?;
-        tmp.flush()?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(dir.join("runtime.json")).map_err(|e| e.error)?;
+        let bytes = serde_json::to_vec(self)?;
+        let path = dir.join("runtime.json");
+        #[cfg(windows)]
+        crate::private_file::replace_durable(&path, &bytes)?;
         #[cfg(unix)]
-        File::open(&dir)?.sync_all()?;
+        {
+            crate::private_file::replace(&path, &bytes)?;
+            File::open(&dir)?.sync_all()?;
+        }
         Ok(())
     }
 }
 
+fn open_runtime_file(path: &Path) -> io::Result<Option<File>> {
+    for attempt in 0..5 {
+        match File::open(path) {
+            Ok(f) => return Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(windows)]
+            Err(e)
+                if matches!(e.raw_os_error(), Some(32 | 5)) && attempt < 4 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = attempt;
+                return Err(e);
+            }
+        }
+    }
+    unreachable!()
+}
+
 pub fn read_runtime() -> Result<Option<Runtime>> {
     let path = profile_dir().join("runtime.json");
-    let f = match File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(f) = open_runtime_file(&path)? else {
+        return Ok(None);
     };
     let r: Runtime = serde_json::from_reader(f).with_context(|| {
         format!(
@@ -437,6 +491,7 @@ pub fn tail_log(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     #[test]
     fn rotation_does_not_hide_unrelated_errors() {
         let dir = tempfile::tempdir().unwrap();

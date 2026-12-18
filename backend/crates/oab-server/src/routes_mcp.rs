@@ -235,12 +235,14 @@ async fn submission_result(state: &AppState, submission: Submission) -> Value {
     let summary = match &submission {
         Submission::Direct { body, state: dispatch } => {
             let id = body["message"]["messageId"].as_str().unwrap_or("(not returned)");
-            if *dispatch == ChannelDeliveryState::Failed {
-                // The immediate state uses the legacy Failed enum for both
-                // outcomes. Only a decisive stored ACK resolves uncertainty.
+            if matches!(
+                *dispatch,
+                ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown
+            ) {
+                // Only a decisive stored ACK resolves uncertainty.
                 let ack = match serde_json::from_value(body["message"].clone()) {
-                    Ok(msg)=>state.stored_ack_for_attempt(&msg).await.ok().flatten(),
-                    Err(_)=>None,
+                    Ok(msg) => state.stored_ack_for_attempt(&msg).await.ok().flatten(),
+                    Err(_) => None,
                 };
                 match ack {
                     Some(ack) if ack.state == ChannelDeliveryState::Failed && !is_unknown_failure(&ack) =>

@@ -232,11 +232,15 @@ impl Target {
             )
         })?;
         let sha256 = hub::hash_file(&path)?;
-        ensure!(
-            expected.is_none_or(|s| s.eq_ignore_ascii_case(&sha256)),
-            "Hub SHA-256 mismatch: {}",
-            path.display()
-        );
+        if let Some(exp) = expected {
+            ensure!(
+                exp.eq_ignore_ascii_case(&sha256),
+                "Hub SHA-256 mismatch for {}: expected {exp}, got {sha256}.\nIf you intentionally replaced the Hub binary, run `oab up --binary {} --sha256 {sha256}` or `oab upgrade-hub --binary {} --sha256 {sha256}`.",
+                path.display(),
+                path.display(),
+                path.display(),
+            );
+        }
         let run = |arg: &str| -> Result<Command> {
             let mut cmd = self.command(&path, &sha256, settings)?;
             cmd.arg(arg)
@@ -279,6 +283,13 @@ impl Target {
     }
 
     fn spawn(&self, pkg: &Package, id: &str, no_migrate: bool) -> Result<Child> {
+        let actual_sha256 = hub::hash_file(&pkg.path)?;
+        ensure!(
+            actual_sha256.eq_ignore_ascii_case(&pkg.sha256),
+            "Hub binary digest changed before spawn for {}: expected {}, got {actual_sha256}",
+            pkg.path.display(),
+            pkg.sha256
+        );
         let log = hub::open_log(LOG)?;
         let mut cmd = self.command(&pkg.path, &pkg.sha256, Some(&pkg.settings))?;
         if no_migrate {
@@ -618,14 +629,15 @@ mod tests {
             "httpMcpEndpoint":"http://127.0.0.1:5432/mcp","hub":r.health()});
         assert!(verify_health(&body, &r).is_ok());
         assert!(!body.to_string().contains(&r.admin_token));
-        let mut receipt = json!({"drained":true, "hub": r.health(), "backup":"db.v4.bak"});
+        let expected_bak = format!("db.v{SCHEMA_VERSION}.bak");
+        let mut receipt = json!({"drained":true, "hub": r.health(), "backup":expected_bak});
         assert_eq!(
             verify_drain(&receipt, &r).unwrap(),
-            PathBuf::from("db.v4.bak")
+            PathBuf::from(&expected_bak)
         );
-        receipt["backup"] = json!("another.v4.bak");
+        receipt["backup"] = json!(format!("another.v{SCHEMA_VERSION}.bak"));
         assert!(verify_drain(&receipt, &r).is_err());
-        receipt["backup"] = json!("db.v4.bak");
+        receipt["backup"] = json!(expected_bak);
         receipt["drained"] = json!(false);
         assert!(verify_drain(&receipt, &r).is_err());
         receipt["drained"] = json!(true);
@@ -679,10 +691,50 @@ mod tests {
 
     #[test]
     fn never_roll_back_across_a_committed_schema_change() {
-        assert!(rollback_compatible(4, 4));
-        assert!(!rollback_compatible(3, 4));
-        assert!(!rollback_compatible(2, 4));
-        assert!(!rollback_compatible(4, 5));
-        assert!(!rollback_compatible(3, 3));
+        assert!(rollback_compatible(SCHEMA_VERSION, SCHEMA_VERSION));
+        assert!(!rollback_compatible(4, SCHEMA_VERSION));
+        assert!(!rollback_compatible(3, SCHEMA_VERSION));
+        assert!(!rollback_compatible(2, SCHEMA_VERSION));
+        assert!(!rollback_compatible(SCHEMA_VERSION, SCHEMA_VERSION + 1));
+        assert!(!rollback_compatible(4, 4));
+    }
+
+    #[tokio::test]
+    async fn up_refuses_swapped_binary_without_explicit_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("oab-server.exe");
+        std::fs::write(&bin, b"original-binary").unwrap();
+        let expected_sha = hub::hash_file(&bin).unwrap();
+
+        // Swap binary on disk without updating runtime.json or passing --sha256.
+        std::fs::write(&bin, b"tampered-binary").unwrap();
+        let actual_sha = hub::hash_file(&bin).unwrap();
+
+        let target = Target::new(5499, dir.path().join("registry-v2.sqlite")).unwrap();
+        let err = target
+            .preflight(&bin, Some(&expected_sha), None)
+            .await
+            .err()
+            .expect("swapped binary must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&expected_sha), "missing expected sha in: {msg}");
+        assert!(msg.contains(&actual_sha), "missing actual sha in: {msg}");
+        assert!(msg.contains("--sha256"), "missing --sha256 hint in: {msg}");
+        assert!(msg.contains("upgrade-hub"), "missing upgrade-hub hint in: {msg}");
+
+        // Also verify spawn re-verifies the binary digest before launching.
+        let pkg = Package {
+            path: bin.clone(),
+            sha256: expected_sha.clone(),
+            version: "2.2.1".into(),
+            settings: Settings::default(),
+        };
+        let spawn_err = target
+            .spawn(&pkg, "launch-id", false)
+            .err()
+            .expect("spawn must re-verify digest");
+        let spawn_msg = format!("{spawn_err:#}");
+        assert!(spawn_msg.contains(&expected_sha), "missing expected sha in: {spawn_msg}");
+        assert!(spawn_msg.contains(&actual_sha), "missing actual sha in: {spawn_msg}");
     }
 }

@@ -175,7 +175,7 @@ async fn bare_keyed_mesh_reply_recovers_after_lost_native_receipt_without_reinje
         .unwrap();
     assert_eq!(ack_response.status(), 200);
     let lost = lost.await.unwrap().unwrap();
-    assert_eq!(lost.status(), 502);
+    assert_eq!(lost.status(), 504);
     assert!(lost.json::<Value>().await.unwrap()["error"]
         .as_str().unwrap().contains("outcome unknown"));
     let (status, first) = responses.try_recv().unwrap();
@@ -196,7 +196,7 @@ async fn bare_keyed_mesh_reply_recovers_after_lost_native_receipt_without_reinje
     let mut changed = key.clone();
     changed["message"] = json!("other answer");
     assert_eq!(reply(&changed).await.unwrap().status(), 409);
-    assert_eq!(responses.try_recv().unwrap().0, 409);
+    assert!(responses.try_recv().is_err());
 
     let recovered = reply(&key).await.unwrap();
     assert_eq!(recovered.status(), 201);
@@ -204,10 +204,7 @@ async fn bare_keyed_mesh_reply_recovers_after_lost_native_receipt_without_reinje
     assert_eq!(recovered["message"]["messageId"], rid);
     assert_eq!(recovered["message"]["fromAgentId"], "destination");
     assert_eq!(recovered["deliveryState"], "unknown");
-    let (status, replay) = responses.try_recv().unwrap();
-    assert_eq!(status, 201);
-    assert_eq!(replay["detail"], "idempotent replay");
-    assert_eq!(replay["deliveryState"], "native_inserted");
+    assert!(responses.try_recv().is_err());
 
     // There is no pending item left to resolve. Subsequent equal retries
     // terminate locally. Changed arguments must never reach the peer.

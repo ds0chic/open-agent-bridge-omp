@@ -91,16 +91,30 @@ impl AppState {
     }
 
     pub(super) async fn replayed(&self, msg: &ChannelMessage) -> Outcome {
-        let receipt = self
+        let mut receipt = self
             .stored_ack_for_attempt(msg)
             .await
             .map_err(internal_error)?;
-        let state = receipt.map_or(ChannelDeliveryState::Queued, |r| r.state);
         let peer = msg
             .to_agent_id
             .as_deref()
             .and_then(parse_peer_target)
             .map(|(peer, _)| peer);
+        if let Some(peer) = peer {
+            let self_pid = self.tailscale.self_peer_id().await;
+            let needs_reconcile = receipt.as_ref().is_none_or(|ack| {
+                ack.state == ChannelDeliveryState::Queued
+                    || oab_protocol::compat::is_unknown_failure(ack)
+            });
+            if peer != "local" && self_pid.as_deref() != Some(peer) && needs_reconcile {
+                let _ = self.reconcile_remote_peer_status(peer, msg).await;
+                receipt = self
+                    .stored_ack_for_attempt(msg)
+                    .await
+                    .map_err(internal_error)?;
+            }
+        }
+        let state = receipt.map_or(ChannelDeliveryState::Queued, |r| r.state);
         Ok(Submission::direct(msg, peer, state))
     }
 

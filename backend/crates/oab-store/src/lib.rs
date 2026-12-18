@@ -1130,7 +1130,7 @@ mod tests {
         let store = BridgeStore::open(&db).unwrap();
         assert_eq!(store.session_activity("ns", "omp", "s", 99).unwrap(), 30);
         let conn = Connection::open(&db).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), i64::from(SCHEMA_VERSION));
     }
 
     #[test]

@@ -128,7 +128,7 @@ fn v2_wal_backup_migrates_facts_and_rebuilds_colliding_keys_and_pending() {
             > 32
     );
     let store = BridgeStore::open(&path).unwrap();
-    assert_eq!(schema_version(&path).unwrap(), 4);
+    assert_eq!(schema_version(&path).unwrap(), crate::SCHEMA_VERSION);
     let backup_path = dir.path().join("registry-v2.sqlite.v2.bak");
     assert_eq!(schema_version(&backup_path).unwrap(), 2);
     let backup =
@@ -186,7 +186,7 @@ fn v2_wal_backup_migrates_facts_and_rebuilds_colliding_keys_and_pending() {
     let reopened = BridgeStore::open(&path).unwrap();
     current_status(&reopened, &msg, "unknown");
     let image = reopened.backup().unwrap();
-    assert_eq!(schema_version(&image).unwrap(), 4);
+    assert_eq!(schema_version(&image).unwrap(), crate::SCHEMA_VERSION);
     assert_eq!(schema_version(&backup_path).unwrap(), 2);
     // Explicit offline restore from the SQLite backup, never copying active WAL files.
     let restore = dir.path().join("restored.sqlite");
@@ -313,7 +313,7 @@ fn failed_backup_or_failed_rebuild_never_commits_v4() {
     db.execute_batch("DROP TRIGGER fail_rebuild").unwrap();
     drop(db);
     drop(BridgeStore::open(&db_path).unwrap());
-    assert_eq!(schema_version(&db_path).unwrap(), 4);
+    assert_eq!(schema_version(&db_path).unwrap(), crate::SCHEMA_VERSION);
 }
 
 fn plain(mid: &str, state: State) -> ChannelAck {
@@ -958,7 +958,9 @@ fn large_wal_backup_steps_are_portable_and_preserve_the_last_good_backup_on_faul
     store.create_message(msg.clone()).unwrap();
     let image = store.backup().unwrap();
     assert_eq!(schema_version(&image).unwrap(), SCHEMA_VERSION);
-    let sidecar = dir.path().join("large.sqlite.v4.bak-shm");
+    let sidecar = dir
+        .path()
+        .join(format!("large.sqlite.v{SCHEMA_VERSION}.bak-shm"));
     std::fs::write(&sidecar, b"busy").unwrap();
     store.create_message(rc7_message("after-image")).unwrap();
     assert!(store.backup().is_err());
@@ -990,7 +992,7 @@ fn implicit_start_never_enrolls_an_existing_legacy_store() {
     assert!(!root.path().join("legacy.sqlite.v2.bak").exists());
     let fresh = root.path().join("new.sqlite");
     drop(BridgeStore::open_current(&fresh).unwrap());
-    assert_eq!(crate::schema_version(&fresh).unwrap(), 4);
+    assert_eq!(crate::schema_version(&fresh).unwrap(), SCHEMA_VERSION);
     drop(BridgeStore::open_current(&fresh).unwrap());
     let unknown = root.path().join("unversioned.sqlite");
     std::fs::write(&unknown, []).unwrap();
@@ -1067,4 +1069,127 @@ fn bare_peer_reply_namespace_never_authorizes_a_different_actor_or_local_send() 
         .lookup_request(&explicit)
         .unwrap_err()
         .is::<RequestConflict>());
+}
+
+#[test]
+fn identical_rereport_of_legacy_failed_unknown_and_explicit_unknown() {
+    use oab_protocol::compat::DELIVERY_UNKNOWN;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unknown-rereport.sqlite");
+    let store = BridgeStore::open(&path).unwrap();
+    let msg = ChannelMessage {
+        to_agent_id: Some("peer-b::a2".into()),
+        ..rc7_message("m-unknown")
+    };
+    store.create_message(msg.clone()).unwrap();
+
+    // 1. Legacy Failed(delivery_unknown: ...) stored in DB, then re-reported as Unknown.
+    let legacy_ack = ChannelAck {
+        conversation_id: msg.conversation_id.clone(),
+        message_id: msg.message_id.clone(),
+        state: State::Failed,
+        actor_id: "peer-b::a2".into(),
+        actor_type: "peer".into(),
+        timestamp: 100,
+        detail: Some(format!("{DELIVERY_UNKNOWN} timeout")),
+        attempt_count: Some(1),
+        refusal: None,
+    };
+    let (_, created1) = store.add_ack(legacy_ack.clone()).unwrap();
+    assert!(created1);
+
+    let rereport_unknown = ChannelAck {
+        state: State::Unknown,
+        timestamp: 200,
+        ..legacy_ack.clone()
+    };
+    let (saved, created2) = store.add_ack(rereport_unknown.clone()).unwrap();
+    assert!(!created2, "re-report of legacy Failed(delivery_unknown:) as Unknown must be idempotent");
+    assert_eq!(saved.state, State::Failed);
+
+    // Also via record_routed_ack (the strict commit_ack path):
+    let routed = store
+        .record_routed_ack(&msg, &rereport_unknown, |_| ReceiptAccess::Accept, |_| {})
+        .unwrap();
+    let (saved_routed, created_routed) = routed.expect("must not be rejected as Prior::Conflict");
+    assert!(!created_routed);
+    assert_eq!(saved_routed.state, State::Failed);
+
+    // 2. Explicit Unknown stored in DB, then re-reported as Unknown.
+    let msg2 = ChannelMessage {
+        to_agent_id: Some("peer-b::a3".into()),
+        ..rc7_message("m-unknown-2")
+    };
+    store.create_message(msg2.clone()).unwrap();
+    let explicit_unknown = ChannelAck {
+        conversation_id: msg2.conversation_id.clone(),
+        message_id: msg2.message_id.clone(),
+        state: State::Unknown,
+        actor_id: "peer-b::a3".into(),
+        actor_type: "peer".into(),
+        timestamp: 300,
+        detail: Some(format!("{DELIVERY_UNKNOWN} 504")),
+        attempt_count: Some(1),
+        refusal: None,
+    };
+    let (_, c1) = store.add_ack(explicit_unknown.clone()).unwrap();
+    assert!(c1);
+    let (s2, c2) = store
+        .record_routed_ack(
+            &msg2,
+            &ChannelAck {
+                timestamp: 400,
+                ..explicit_unknown
+            },
+            |_| ReceiptAccess::Accept,
+            |_| {},
+        )
+        .unwrap()
+        .expect("explicit Unknown re-report must succeed idempotently");
+    assert!(!c2);
+    assert_eq!(s2.state, State::Unknown);
+}
+
+#[test]
+fn existing_valid_v4_backup_is_not_overwritten_on_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mig.sqlite");
+    // Create a minimal v4 DB with channel_messages and channel_acks.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE channel_messages (message_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL);
+         CREATE TABLE channel_acks (ack_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload_json TEXT NOT NULL);
+         PRAGMA user_version = 4;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Pre-create a valid standalone .v4.bak with sentinel data.
+    let bak_path = dir.path().join("mig.sqlite.v4.bak");
+    let bak_conn = Connection::open(&bak_path).unwrap();
+    bak_conn
+        .execute_batch(
+            "CREATE TABLE sentinel (val TEXT NOT NULL);
+             INSERT INTO sentinel VALUES ('preserve-me');
+             PRAGMA journal_mode=DELETE;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    drop(bak_conn);
+    let original_bytes = std::fs::read(&bak_path).unwrap();
+
+    // Opening with migration (v4 -> v5) must NOT overwrite the existing valid .v4.bak.
+    let store = BridgeStore::open(&path).unwrap();
+    assert_eq!(schema_version(store.db_path()).unwrap(), SCHEMA_VERSION);
+    assert_eq!(std::fs::read(&bak_path).unwrap(), original_bytes);
+
+    // A sibling .v4.<ts>.bak should have been created instead.
+    let has_sibling = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("mig.sqlite.v4.") && name.ends_with(".bak")
+        });
+    assert!(has_sibling, "expected a sibling .v4.<ts>.bak backup file");
 }

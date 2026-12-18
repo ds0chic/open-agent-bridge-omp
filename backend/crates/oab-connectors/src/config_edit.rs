@@ -11,16 +11,20 @@ use toml_edit::{Array, DocumentMut, Item, Table};
 
 /// Write `contents` to a sibling temp file, then rename it over `path`.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
     let parent = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
     std::fs::create_dir_all(parent)?;
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".oab-tmp");
-    let tmp = parent.join(tmp_name);
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("replace {} with {}", path.display(), tmp.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".oab-")
+        .tempfile_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    tmp.write_all(contents.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }
 

@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use oab_protocol::compat::{
     decisive_ack, is_resendable_failure, ChannelAck, ChannelDeliveryState as State, ChannelMessage,
+    DELIVERY_UNKNOWN,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
@@ -48,15 +49,59 @@ fn equivalent(
     }
     let saved: ChannelAck = serde_json::from_value(value)?;
     // A new server timestamp after a lost HTTP response is not a new fact.
+    // Also treat an explicit Unknown re-report as equivalent to a legacy
+    // Failed(delivery_unknown:...) receipt with identical provenance.
+    let state_matches = saved.state == ack.state
+        || (saved.state == State::Failed
+            && ack.state == State::Unknown
+            && saved.refusal.is_none()
+            && ack.refusal.is_none()
+            && saved
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with(DELIVERY_UNKNOWN)))
+        || (saved.state == State::Unknown
+            && ack.state == State::Failed
+            && saved.refusal.is_none()
+            && ack.refusal.is_none()
+            && ack
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with(DELIVERY_UNKNOWN)));
     let exact = saved.conversation_id == ack.conversation_id
         && saved.message_id == ack.message_id
         && saved.attempt_count.unwrap_or(1) == ack.attempt_count.unwrap_or(1)
         && saved.actor_id == ack.actor_id
         && saved.actor_type == ack.actor_type
-        && saved.state == ack.state
+        && state_matches
         && saved.detail == ack.detail
         && saved.refusal == ack.refusal;
     Ok(exact.then_some(saved))
+}
+
+fn scan_equivalent(
+    conn: &Connection,
+    ack: &ChannelAck,
+    witness: Option<&NativeInsertionProof>,
+    expiry: bool,
+) -> Result<Option<ChannelAck>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT payload_json FROM channel_acks WHERE message_id=?1 AND conversation_id=?2
+         AND coalesce(json_extract(payload_json,'$.attemptCount'),1)=?3
+         AND json_extract(payload_json,'$.actorId')=?4 ORDER BY timestamp,rowid",
+    )?;
+    let mut rows = stmt.query(params![
+        ack.message_id,
+        ack.conversation_id,
+        ack.attempt_count.unwrap_or(1),
+        ack.actor_id
+    ])?;
+    while let Some(row) = rows.next()? {
+        if let Some(saved) = equivalent(&row.get::<_, String>(0)?, ack, witness, expiry)? {
+            return Ok(Some(saved));
+        }
+    }
+    Ok(None)
 }
 
 enum Prior {
@@ -74,31 +119,29 @@ fn prior(
     let raw: Option<String> = conn.query_row(
         "SELECT a.payload_json FROM channel_ack_dedup d JOIN channel_acks a USING(ack_id) WHERE d.dedup_key=?1",
         [ack_key(ack,expiry)?],|row|row.get(0)).optional()?;
-    let Some(raw) = raw else {
-        return Ok(Prior::New);
-    };
-    if let Some(saved) = equivalent(&raw, ack, witness, expiry)? {
-        return Ok(Prior::Exact(saved));
+    if let Some(raw) = raw {
+        if let Some(saved) = equivalent(&raw, ack, witness, expiry)? {
+            return Ok(Prior::Exact(saved));
+        }
+        // Only a conflicting lookup needs the slower scan, bounded by this
+        // message. Legacy databases could contain multiple facts for one key.
+        if let Some(saved) = scan_equivalent(conn, ack, witness, expiry)? {
+            return Ok(Prior::Exact(saved));
+        }
+        return Ok(Prior::Conflict);
     }
-    // Only a conflicting lookup needs the slower scan, bounded by this
-    // message. Legacy databases could contain multiple facts for one key.
-    let mut stmt = conn.prepare_cached(
-        "SELECT payload_json FROM channel_acks WHERE message_id=?1 AND conversation_id=?2
-         AND coalesce(json_extract(payload_json,'$.attemptCount'),1)=?3
-         AND json_extract(payload_json,'$.actorId')=?4 ORDER BY timestamp,rowid",
-    )?;
-    let mut rows = stmt.query(params![
-        ack.message_id,
-        ack.conversation_id,
-        ack.attempt_count.unwrap_or(1),
-        ack.actor_id
-    ])?;
-    while let Some(row) = rows.next()? {
-        if let Some(saved) = equivalent(&row.get::<_, String>(0)?, ack, witness, expiry)? {
+    if ack.state == State::Unknown
+        && ack.refusal.is_none()
+        && ack
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with(DELIVERY_UNKNOWN))
+    {
+        if let Some(saved) = scan_equivalent(conn, ack, witness, expiry)? {
             return Ok(Prior::Exact(saved));
         }
     }
-    Ok(Prior::Conflict)
+    Ok(Prior::New)
 }
 
 fn append(
@@ -164,10 +207,13 @@ fn may_advance(tx: &Transaction<'_>, msg: &ChannelMessage, ack: &ChannelAck) -> 
         Some(State::Accepted) => {
             matches!(
                 next,
-                State::NativeInserted | State::DisplayedToClient | State::Answered
+                State::NativeInserted
+                    | State::DisplayedToClient
+                    | State::Answered
+                    | State::Unknown
             ) || (*next == State::Failed && !is_resendable_failure(ack))
         }
-        Some(State::Failed) => matches!(
+        Some(State::Unknown) | Some(State::Failed) => matches!(
             next,
             State::NativeInserted | State::DisplayedToClient | State::Answered
         ),

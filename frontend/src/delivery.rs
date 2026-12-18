@@ -1,6 +1,5 @@
 use crate::api_client::{maintenance_retry, ApiClient, HttpError};
 use crate::state::{BroadcastBatchSummary, UiUpdate, WorkspaceRequest};
-use oab_protocol::api::parse_peer_target;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -41,18 +40,8 @@ impl Submissions {
         request: &WorkspaceRequest,
     ) -> Option<SubmissionKey> {
         let intent = match request {
-            WorkspaceRequest::Send(r) => {
-                if r.target.as_deref().and_then(parse_peer_target).is_some() {
-                    return None;
-                }
-                serde_json::json!(["send", identity, r])
-            }
-            WorkspaceRequest::Reply(r) => {
-                if r.to.as_deref().and_then(parse_peer_target).is_some() {
-                    return None;
-                }
-                serde_json::json!(["reply", identity, r])
-            }
+            WorkspaceRequest::Send(r) => serde_json::json!(["send", identity, r]),
+            WorkspaceRequest::Reply(r) => serde_json::json!(["reply", identity, r]),
         };
         let mut pending = self.0.lock().expect("submission keys");
         if let Some(previous) = pending.get(draft).filter(|p| p.intent == intent) {
@@ -227,5 +216,45 @@ pub async fn submit(
         } else {
             format!("{kind}已提交，送达以回执为准。")
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oab_protocol::api::{ReplyRequest, SendRequest};
+
+    #[test]
+    fn peer_send_and_reply_receive_stable_submission_keys() {
+        let store = Submissions::default();
+
+        let send_req = WorkspaceRequest::Send(SendRequest {
+            target: Some("peer-alpha::agent-1".into()),
+            message: "hello peer".into(),
+            ..Default::default()
+        });
+        let k1 = store
+            .begin("draft-send", "global", &send_req)
+            .expect("peer send must get a SubmissionKey");
+        let k2 = store
+            .begin("draft-send", "global", &send_req)
+            .expect("identical peer send retry must reuse SubmissionKey");
+        assert_eq!(k1.id, k2.id);
+
+        let reply_req = WorkspaceRequest::Reply(ReplyRequest {
+            to: Some("peer-alpha::agent-1".into()),
+            conversation_id: Some("conv-1".into()),
+            reply_to: Some("msg-1".into()),
+            message: "reply peer".into(),
+            ..Default::default()
+        });
+        let r1 = store
+            .begin("draft-reply", "global", &reply_req)
+            .expect("peer reply must get a SubmissionKey");
+        let r2 = store
+            .begin("draft-reply", "global", &reply_req)
+            .expect("identical peer reply retry must reuse SubmissionKey");
+        assert_eq!(r1.id, r2.id);
+        assert_ne!(k1.id, r1.id);
     }
 }

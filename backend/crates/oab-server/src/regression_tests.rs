@@ -268,7 +268,7 @@ mod rc3 {
 
     async fn acks(c: &reqwest::Client, base: &str, conv: &Value) -> Vec<Value> {
         let v: Value = c
-            .get(format!("{base}/channel/conversations/{}", conv.as_str().unwrap()))
+            .get(format!("{base}/channel/conversations/{}?identity={ID}", conv.as_str().unwrap()))
             .send()
             .await
             .unwrap()
@@ -525,8 +525,11 @@ async fn rc5_conversations_are_scoped_by_identity() {
     assert_eq!(status(format!("{base}/channel/conversations/{ycid}?identity=rc5-x")).await, 404);
     assert_eq!(status(format!("{base}/channel/messages/{ymid}?identity=rc5-x")).await, 404);
     assert_eq!(status(format!("{base}/channel/messages/{ycid}/{ymid}/status?identity=rc5-x")).await, 404);
-    // V1 clients send no identity on these routes; they keep working.
-    assert_eq!(status(format!("{base}/channel/conversations/{ycid}")).await, 200);
+    // Legacy unauthenticated compat calls without ?identity are restricted to "global".
+    let g = post_in(&c, &base, "global", "agent-g1", "agent-g2", "rc5 global body").await;
+    let gcid = g["conversationId"].as_str().unwrap();
+    assert_eq!(status(format!("{base}/channel/conversations/{ycid}")).await, 404);
+    assert_eq!(status(format!("{base}/channel/conversations/{gcid}")).await, 200);
 
     let list: Value = c.get(format!("{base}/channel/conversations?identity=rc5-x")).send().await.unwrap().json().await.unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1, "compat list scoped when identity is given");
@@ -1031,7 +1034,7 @@ async fn rc4_forged_ack_is_refused() {
         assert_eq!(code, if actor.is_null(){400}else{409}, "forged ack by {actor} accepted: {body}");
     }
     let status: Value = c
-        .get(format!("{base}/channel/messages/{conv}/{mid}/status"))
+        .get(format!("{base}/channel/messages/{conv}/{mid}/status?identity={ID}"))
         .send()
         .await
         .unwrap()
@@ -1039,7 +1042,7 @@ async fn rc4_forged_ack_is_refused() {
         .await
         .unwrap();
     assert_eq!(status["resendable"], false, "{status}");
-    let r = c.post(format!("{base}/channel/messages/{conv}/{mid}/resend")).send().await.unwrap();
+    let r = c.post(format!("{base}/channel/messages/{conv}/{mid}/resend?identity={ID}")).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 409);
     assert!(channel_frames(&mut ws, Duration::from_millis(400)).await.is_empty());
 
