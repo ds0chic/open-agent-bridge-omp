@@ -336,10 +336,8 @@ impl HarnessConnector for CodexConnector {
     }
 
     fn descriptor(&self) -> HarnessDescriptor {
-        let codex_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".codex");
-        let installed = codex_dir.is_dir();
+        let installed = dirs::home_dir().is_some_and(|home|
+            crate::install_probe::toml_stdio(&home.join(".codex/config.toml")));
         HarnessDescriptor {
             id: "codex".into(),
             display_name: "Codex CLI (app-server)".into(),
@@ -350,9 +348,9 @@ impl HarnessConnector for CodexConnector {
             setup_command: "oab setup codex --project <path> && oab wrap codex".into(),
             installed,
             status_detail: if installed {
-                format!("检测到 Codex 目录 {}", codex_dir.display())
+                "已检测到 Codex 用户配置中的 OAB MCP 条目".into()
             } else {
-                "未检测到 ~/.codex 目录".into()
+                "未确认用户级 OAB 配置；不检查项目级 .codex/config.toml".into()
             },
             config_snippet: "oab wrap codex".into(),
         }

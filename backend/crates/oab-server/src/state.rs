@@ -1388,45 +1388,7 @@ impl AppState {
             // Driver descriptors inspect installed plugins and per-user configuration.
             return vec![oab_connectors::http_mcp_descriptor(&base)];
         }
-        let mut list = self.connectors.descriptors(&base);
-        // Enrich Antigravity / Claude installation detection dynamically when possible
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        for d in &mut list {
-            match d.id.as_str() {
-                "antigravity" => {
-                    let plugin_dir = home.join(".gemini").join("config").join("plugins").join("oab");
-                    if plugin_dir.exists() {
-                        d.installed = true;
-                        d.status_detail = format!("Plugin installed at {}", plugin_dir.display());
-                    }
-                }
-                "claude" => {
-                    let mcp_global = home.join(".claude.json");
-                    if mcp_global.exists() {
-                        d.installed = true;
-                    }
-                }
-                "codex" => {
-                    let cfg = home.join(".codex").join("config.toml");
-                    if cfg.exists() {
-                        if let Ok(raw) = std::fs::read_to_string(&cfg) {
-                            if raw.contains("open-agent-bridge") {
-                                d.installed = true;
-                                d.status_detail = format!("Configured in {}", cfg.display());
-                            }
-                        }
-                    }
-                }
-                "omp" => {
-                    let ext = home.join(".omp").join("agent").join("extensions");
-                    if ext.exists() {
-                        d.installed = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        list
+        self.connectors.descriptors(&base)
     }
 
     pub async fn setup_harness(

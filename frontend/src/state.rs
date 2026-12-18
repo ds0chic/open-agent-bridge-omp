@@ -376,7 +376,6 @@ pub struct PanelState {
 
     // Harness setup form
     pub setup_project_path: String,
-    pub setup_desktop: bool,
 
     // Non-blocking toast queue, queued follow-up actions & persistent connection state
     pub toast_queue: Vec<ToastEvent>,
@@ -399,9 +398,6 @@ fn detect_local_hostname() -> String {
 impl PanelState {
     pub fn new(backend_url: String) -> Self {
         let backend_url = crate::api_client::normalize_backend_url(&backend_url);
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".into());
         Self {
             backend_url: backend_url.clone(),
             backend_generation: 0,
@@ -449,8 +445,7 @@ impl PanelState {
             include_suppressed: false,
             visible_msg_limit: DEFAULT_VISIBLE_MESSAGES,
             broadcast_history: Vec::new(),
-            setup_project_path: cwd,
-            setup_desktop: true,
+            setup_project_path: String::new(),
             toast_queue: Vec::new(),
             pending_actions: Vec::new(),
             archived_conv_ids: HashSet::new(),

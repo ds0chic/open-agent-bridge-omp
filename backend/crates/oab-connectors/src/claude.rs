@@ -70,8 +70,8 @@ impl HarnessConnector for ClaudeConnector {
     }
 
     fn descriptor(&self) -> HarnessDescriptor {
-        let dir = claude_config_dir(&HashMap::new());
-        let installed = dir.join("sessions").is_dir() || dir.is_dir();
+        let home = dirs::home_dir();
+        let installed = home.as_deref().is_some_and(|h| crate::install_probe::claude(&h.join(".claude.json")));
         HarnessDescriptor {
             id: "claude".into(),
             display_name: "Claude Code (≥ 2.1.224)".into(),
@@ -82,9 +82,9 @@ impl HarnessConnector for ClaudeConnector {
             setup_command: "oab setup claude --project <path>".into(),
             installed,
             status_detail: if installed {
-                format!("检测到 Claude 目录 {}", dir.display())
+                "已检测到 Claude 用户配置中的 OAB MCP 条目".into()
             } else {
-                "未检测到 ~/.claude 目录".into()
+                "未确认用户级 OAB 配置；不检查项目级 .mcp.json".into()
             },
             config_snippet: serde_json::to_string_pretty(&json!({
                 "mcpServers": {

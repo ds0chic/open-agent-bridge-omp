@@ -30,8 +30,8 @@ fn grok_home(env: &HashMap<String, String>) -> PathBuf {
         })
 }
 
-/// `[cli] use_leader` from Grok's config; a missing file or key means off.
-fn leader_setting(cfg: &Path) -> anyhow::Result<bool> {
+/// A generic leader setting alone does not install the bridge.
+fn bridge_configured(cfg: &Path) -> anyhow::Result<bool> {
     if !cfg.exists() {
         return Ok(false);
     }
@@ -40,7 +40,7 @@ fn leader_setting(cfg: &Path) -> anyhow::Result<bool> {
         .get("cli")
         .and_then(|cli| cli.get("use_leader"))
         .and_then(|v| v.as_bool())
-        == Some(true))
+        == Some(true) && crate::install_probe::has_toml_stdio(&doc))
 }
 
 pub fn is_grok_leader(host_pid: u32, home: &Path) -> bool {
@@ -251,8 +251,7 @@ impl HarnessConnector for GrokConnector {
     fn descriptor(&self) -> HarnessDescriptor {
         let home = grok_home(&HashMap::new());
         let cfg = home.join("config.toml");
-        let leader = leader_setting(&cfg);
-        let leader_on = matches!(leader, Ok(true));
+        let configured = bridge_configured(&cfg);
         HarnessDescriptor {
             id: "grok".into(),
             display_name: "Grok Build".into(),
@@ -261,10 +260,10 @@ impl HarnessConnector for GrokConnector {
             plain_mcp_limitation: "Grok 仅在开启 `[cli] use_leader = true` 时才能通过 `grok agent --leader stdio` 接收同会话入站队列，且必须从子进程继承 GROK_SESSION_ID。".into(),
             wake_mechanism: "读取 GROK_SESSION_ID 并通过 `grok agent --leader stdio` 发送 JSON-RPC `session/prompt`。".into(),
             setup_command: "oab setup grok".into(),
-            installed: leader_on,
-            status_detail: match leader {
-                Ok(true) => format!("已开启 leader 模式 ({})", cfg.display()),
-                Ok(false) => format!("未检测到 use_leader = true ({})", cfg.display()),
+            installed: matches!(configured, Ok(true)),
+            status_detail: match configured {
+                Ok(true) => format!("已检测到 OAB MCP 配置和 leader 模式 ({})", cfg.display()),
+                Ok(false) => format!("未确认用户级 OAB MCP 配置和 leader 模式 ({})", cfg.display()),
                 Err(e) => format!("无法读取 {}: {e:#}", cfg.display()),
             },
             config_snippet: "[cli]\nuse_leader = true".into(),

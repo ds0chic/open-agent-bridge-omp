@@ -5,19 +5,8 @@ disable-model-invocation: true
 allowed-tools: mcp__open-agent-bridge__channel_inbox, mcp__open-agent-bridge__reply, AskUserQuestion
 ---
 
-Show the channel messages waiting on this session.
+Show this session's inbox. Arguments: `$ARGUMENTS`.
 
-Raw slash-command arguments: `$ARGUMENTS`
-
-1. Call `channel_inbox(pendingOnly=true)`, or `channel_inbox(pendingOnly=false)`
-   when the arguments contain `--all`.
-2. For each conversation, show who sent it, when, and the message text. Keep it
-   scannable — one block per conversation, no invented summaries.
-3. If nothing is pending, say so in one line and stop.
-4. If exactly one message is pending, ask the user (AskUserQuestion) whether to
-   reply now. If they answer with reply text, send it with `reply`, copying the
-   `agentId`, `conversationId` and `replyTo` fields from that entry's
-   `replyWith` block **verbatim** — never re-derive or substitute them, that is
-   the usual cause of a lost reply.
-
-Do not answer on the user's behalf without asking.
+1. Call `channel_inbox(pendingOnly=true)` (false for `--all`). In a shared host pass the exact `fromAgentId` from this window's hook on every inbox call. Without the caller identity, stop rather than select a different window.
+2. For pending entries, use their `pendingMessageIds` and read `channel_inbox(conversationId=…)` when needed. Show the actual incoming sender and content. Do not treat an outgoing last message as a pending request.
+3. If exactly one incoming message is pending, ask whether and what to reply. Only send the user's authorized text with `reply`: `agentId` is the incoming sender, `conversationId` the thread, and `replyTo` the incoming `messageId`. In a shared host set `fromAgentId` to this window, not the sender. Do not replay an uncertain reply.

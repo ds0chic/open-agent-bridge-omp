@@ -48,12 +48,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
                         .desired_width(340.0)
                         .hint_text("C:\\path\\to\\project"),
                 );
-                theme::checkbox(
-                    ui,
-                    &mut state.setup_desktop,
-                    "全局 / 桌面级接入 (Antigravity / OpenCode / Claude 等)",
-                    &p,
-                );
+                ui.weak("面板仅写入指定的项目目录。用户级或桌面接入请在 Hub 所在机器运行相应 CLI 命令。");
             });
 
             theme::soft_separator(ui, &p);
@@ -79,7 +74,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
                 .show(ui, |ui| {
                     if !installed.is_empty() {
                         ui.label(
-                            egui::RichText::new(format!("已接入就绪 ({})", installed.len()))
+                            egui::RichText::new(format!("已检测到配置 ({})", installed.len()))
                                 .size(13.0)
                                 .strong()
                                 .color(p.ink_muted),
@@ -93,7 +88,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
 
                     if !pending.is_empty() {
                         ui.label(
-                            egui::RichText::new(format!("待安装配置 ({})", pending.len()))
+                            egui::RichText::new(format!("未确认配置 ({})", pending.len()))
                                 .size(13.0)
                                 .strong()
                                 .color(p.ink_muted),
@@ -123,9 +118,9 @@ fn render_harness_card(
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 let (dot_lbl, dot_col) = if h.installed {
-                    ("● 已接入", p.success)
+                    ("● 已检测到配置", p.success)
                 } else {
-                    ("○ 未配置", p.warning)
+                    ("○ 未确认配置", p.warning)
                 };
                 ui.colored_label(dot_col, egui::RichText::new(dot_lbl).small().strong());
                 ui.strong(egui::RichText::new(&h.display_name).size(14.5));
@@ -167,33 +162,18 @@ fn render_harness_card(
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                let btn = if h.installed {
-                    theme::subtle_button(theme::ic_job(Icon::RefreshCw, "重新写入配置", 12.5, p.ink), p)
-                } else {
-                    theme::ic_primary_button(Icon::Zap, "一键安装接入", p)
-                };
-                if ui
-                    .add_enabled(!state.in_maintenance(), btn)
-                    .on_hover_text(parity_tooltip(
+                if let Some(req) = project_setup_request(&h.id, state) {
+                    let btn = theme::subtle_button(theme::ic_job(Icon::Zap, "写入项目配置", 12.5, p.ink), p);
+                    if ui.add_enabled(!state.in_maintenance(), btn).on_hover_text(parity_tooltip(
                         &format!("POST /api/v1/harnesses/{}/setup", h.id),
                         &format!("manage_connectors(action=\"setup\", harness=\"{}\")", h.id),
-                    ))
-                    .clicked()
-                {
-                    let proj = if state.setup_project_path.trim().is_empty() {
-                        None
-                    } else {
-                        Some(state.setup_project_path.trim().to_string())
-                    };
-                    let _ = action_tx.send(UiAction::SetupHarness {
-                        harness_id: h.id.clone(),
-                        req: ConnectorSetupRequest {
-                            project_path: proj,
-                            identity: state.explicit_identity.then(|| state.identity.clone()),
-                            desktop: Some(state.setup_desktop),
-                            backend_url: Some(state.backend_url.clone()),
-                        },
-                    });
+                    )).clicked() {
+                        let _ = action_tx.send(UiAction::SetupHarness {
+                            harness_id: h.id.clone(), req,
+                        });
+                    }
+                } else if h.id != "http-mcp" && h.id != "dsh" {
+                    ui.weak("写入项目配置前请先填写路径");
                 }
 
                 if !h.config_snippet.is_empty()
@@ -248,4 +228,38 @@ fn render_harness_card(
             }
         });
     ui.add_space(8.0);
+}
+
+/// HTTP connector setup is project-scoped. Direct HTTP MCP needs no setup;
+/// DSH's plugin is installed by its own CLI, not by the Hub.
+fn project_setup_request(id: &str, state: &PanelState) -> Option<ConnectorSetupRequest> {
+    let path = state.setup_project_path.trim();
+    if path.is_empty() || matches!(id, "dsh" | "http-mcp") {
+        return None;
+    }
+    Some(ConnectorSetupRequest {
+        project_path: Some(path.to_owned()),
+        identity: state.explicit_identity.then(|| state.identity.clone()),
+        desktop: Some(false),
+        backend_url: Some(state.backend_url.clone()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_offers_only_explicit_project_writes() {
+        let mut state = PanelState::new("http://127.0.0.1:5002".into());
+        assert!(project_setup_request("omp", &state).is_none());
+        state.setup_project_path = "    ".into();
+        assert!(project_setup_request("claude", &state).is_none());
+        state.setup_project_path = "  /chosen/project  ".into();
+        let req = project_setup_request("antigravity", &state).unwrap();
+        assert_eq!(req.project_path.as_deref(), Some("/chosen/project"));
+        assert_eq!(req.desktop, Some(false));
+        assert!(project_setup_request("dsh", &state).is_none());
+        assert!(project_setup_request("http-mcp", &state).is_none());
+    }
 }

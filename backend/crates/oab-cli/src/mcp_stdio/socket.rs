@@ -108,6 +108,11 @@ impl BridgeRuntime {
                 _ = changes.changed() => None,
                 result = self.serve_socket(desired, epoch, dispatcher) => Some(result),
             };
+            if matches!(result, Some(Ok(()))) {
+                // Sticky: this socket loop will not reconnect. Publish before
+                // clearing active so both pending and future callers see it.
+                self.superseded.store(true, Ordering::Release);
+            }
             if self.active.send_replace(None).is_some() {
                 delay = 250;
             }

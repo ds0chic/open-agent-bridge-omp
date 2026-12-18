@@ -24,7 +24,6 @@ impl HarnessConnector for DshConnector {
     fn descriptor(&self) -> HarnessDescriptor {
         let dsh_dir = oab_sys::proc_tree::find_connectors_dir()
             .and_then(|c| c.parent().map(|r| r.join("dsh")));
-        let installed = dsh_dir.as_ref().is_some_and(|d| d.join("lib").join("plugin.js").exists());
         HarnessDescriptor {
             id: "dsh".into(),
             display_name: "DeepSeek Harness (DSH)".into(),
@@ -33,11 +32,11 @@ impl HarnessConnector for DshConnector {
             plain_mcp_limitation: "DSH 窗口/网页客户端支持离线目录恢复 (agents.resume)，需要 Cordis 插件直连后端 WebSocket 接收 deliver 帧。".into(),
             wake_mechanism: "Cordis 插件 (`dsh/`) 通过 WebSocket 连入后端 :4999/ws (`hello` / `catalog` / `deliver` / `ack`)。".into(),
             setup_command: "dsh plugin add <repo>/dsh".into(),
-            installed,
-            status_detail: if let Some(d) = dsh_dir {
-                format!("DSH 插件路径 {}", d.display())
+            installed: false, // A bundled plugin is not evidence of a host installation.
+            status_detail: if let Some(d) = dsh_dir.filter(|d| d.join("lib/plugin.js").is_file()) {
+                format!("随包插件位于 {}；未确认 DSH 已接入", d.display())
             } else {
-                "仓库内 dsh/ 插件就绪".into()
+                "未检测到随包 DSH 插件；未确认 DSH 已接入".into()
             },
             config_snippet: "dsh plugin --profile web add <repo>/dsh".into(),
         }

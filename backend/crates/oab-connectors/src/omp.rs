@@ -18,7 +18,7 @@ pub struct OmpConnector;
 /// Keep the native MCP duplicate disabled (OMP 19.x reads "enabled").
 /// The extension reads this HTTP entry beside its own install, not the
 /// current workspace's config. No companion command or credentials.
-fn http_entry(profile: &str, identity: Option<&str>, backend: Option<&str>) -> Result<Value> {
+pub(super) fn http_entry(profile: &str, identity: Option<&str>, backend: Option<&str>) -> Result<Value> {
     let base = match backend.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => url.trim_end_matches('/'),
         None if profile == "default" => oab_protocol::DEFAULT_BACKEND_URL,
@@ -57,10 +57,8 @@ impl HarnessConnector for OmpConnector {
     }
 
     fn descriptor(&self) -> HarnessDescriptor {
-        let ext = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".omp/agent/extensions/open-agent-bridge.ts");
-        let installed = ext.exists();
+        let installed = dirs::home_dir().is_some_and(|home|
+            crate::install_probe::omp(&home.join(".omp/agent")));
         HarnessDescriptor {
             id: "omp".into(),
             display_name: self.display_name().into(),
@@ -73,9 +71,9 @@ impl HarnessConnector for OmpConnector {
             setup_command: "oab setup omp".into(),
             installed,
             status_detail: if installed {
-                format!("已安装扩展 {}", ext.display())
+                "已检测到用户级 OMP 扩展和 OAB 直连配置".into()
             } else {
-                format!("未找到扩展 {}", ext.display())
+                "未确认用户级 OMP 扩展和直连配置；不检查项目级 .omp/".into()
             },
             config_snippet: "oab setup omp".into(),
         }

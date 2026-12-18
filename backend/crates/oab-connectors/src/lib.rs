@@ -6,6 +6,7 @@ pub mod codex;
 pub mod config_edit;
 pub mod dsh;
 pub mod grok;
+mod install_probe;
 pub mod omp;
 pub mod opencode;
 pub mod prompt;

@@ -221,7 +221,7 @@ impl HarnessConnector for OpenCodeConnector {
             .join("opencode")
             .join("plugins")
             .join("open-agent-bridge.ts");
-        let installed = global_plugin.exists();
+        let installed = global_plugin.is_file();
         HarnessDescriptor {
             id: "opencode".into(),
             display_name: "OpenCode (2.x / 1.x)".into(),
@@ -495,11 +495,8 @@ impl HarnessConnector for OpenCodeConnector {
             identity,
             req.backend_url.as_deref(),
         ));
-        let rendered = std::fs::read_to_string(&src)?.replacen(
-            "command: [\"oab\", \"mcp\", \"start\"]",
-            &format!("command: {}", serde_json::to_string(&cmd_vec)?),
-            1,
-        );
+        let template = std::fs::read_to_string(&src)?;
+        let rendered = render_mcp_command(&template, &cmd_vec)?;
         let dest = dest_dir.join("open-agent-bridge.ts");
         crate::config_edit::write_atomic(&dest, &rendered)?;
         Ok(ConnectorSetupResponse {
@@ -509,6 +506,15 @@ impl HarnessConnector for OpenCodeConnector {
             detail: format!("已安装 OpenCode 插件到 {}", dest.display()),
         })
     }
+}
+
+const MCP_COMMAND_SLOT: &str = r#"command: ["oab", "mcp", "start"]"#;
+
+fn render_mcp_command(template: &str, command: &[String]) -> Result<String> {
+    let (prefix, suffix) = template.split_once(MCP_COMMAND_SLOT)
+        .ok_or_else(|| anyhow::anyhow!("OpenCode plugin template is missing its MCP command slot"))?;
+    anyhow::ensure!(!suffix.contains(MCP_COMMAND_SLOT), "OpenCode plugin template has multiple MCP command slots");
+    Ok(format!("{prefix}command: {}{suffix}", serde_json::to_string(command)?))
 }
 
 fn pipe_exists(path: &str) -> bool {
@@ -528,6 +534,41 @@ fn pipe_exists(path: &str) -> bool {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn opencode_setup_requires_one_mcp_command_slot_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let connectors = tmp.path().join("connectors");
+        let project = tmp.path().join("project");
+        let src = connectors.join("opencode/agent-bridge.ts");
+        let dest = project.join(".opencode/plugins/open-agent-bridge.ts");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let req = ConnectorSetupRequest {
+            project_path: Some(project.display().to_string()),
+            identity: Some("work".into()),
+            backend_url: Some("http://127.0.0.1:53129".into()),
+            ..Default::default()
+        };
+        let bin = Path::new("oab test");
+        let setup = || OpenCodeConnector.setup(&req, bin, Some(&connectors));
+        let shipped = include_str!("../../../../connectors/opencode/agent-bridge.ts");
+        std::fs::write(&src, shipped).unwrap();
+        setup().unwrap();
+        let installed = std::fs::read_to_string(&dest).unwrap();
+        let line = installed.lines().find_map(|line| line.trim().strip_prefix("command: ")).unwrap();
+        let args: Vec<String> = serde_json::from_str(line.trim_end_matches(',')).unwrap();
+        let mut expected = vec![bin.display().to_string()];
+        expected.extend(crate::config_edit::mcp_start_args(Some("work"), req.backend_url.as_deref()));
+        assert_eq!(args, expected);
+        assert!(args.iter().any(|arg| arg == "work"));
+        assert!(args.iter().any(|arg| arg == "http://127.0.0.1:53129"));
+
+        for bad in [String::from("// no MCP command"), format!("{shipped}\n{MCP_COMMAND_SLOT}")] {
+            std::fs::write(&src, bad).unwrap();
+            assert!(setup().unwrap_err().to_string().contains("MCP command slot"));
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), installed);
+        }
+    }
 
     #[test]
     fn a_scoped_inbox_requires_a_matching_directory() {

@@ -16,6 +16,7 @@ use oab_sys::proc_tree::{local_hostname, ProcessOwner, ProcessSnapshot};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -89,6 +90,7 @@ struct BridgeRuntime {
     refresh: Mutex<()>,
     bindings: watch::Sender<Arc<Bindings>>,
     active: watch::Sender<Option<Arc<Connection>>>,
+    superseded: AtomicBool,
 }
 
 impl BridgeRuntime {
@@ -137,6 +139,7 @@ impl BridgeRuntime {
             refresh: Mutex::new(()),
             bindings: watch::Sender::new(Arc::new(Bindings::default())),
             active: watch::Sender::new(None),
+            superseded: AtomicBool::new(false),
         }))
     }
 
@@ -421,8 +424,9 @@ impl BridgeRuntime {
                     | "message_client_session"
                     | "wake_session"
                     | "session_info"
-            ) || (tool_name == "manage_session"
-                && args.get("target").and_then(Value::as_str).is_none());
+            ) || (tool_name == "channel_inbox" && sessions.len() > 1)
+                || (tool_name == "manage_session"
+                    && args.get("target").and_then(Value::as_str).is_none());
             return if !requires_caller {
                 Ok((None, None))
             } else if sessions.is_empty() {
@@ -446,10 +450,15 @@ impl BridgeRuntime {
         let mut active = self.active.subscribe();
         let wait = async {
             loop {
-                if !self.bindings.borrow().same_route(original, actor) {
+                // Observe the watch version first: a later terminal transition
+                // either sets the flag now or wakes changed() below.
+                let current = active.borrow_and_update().clone();
+                if self.superseded.load(Ordering::Acquire)
+                    || !self.bindings.borrow().same_route(original, actor)
+                {
                     return None;
                 }
-                if let Some(current) = active.borrow_and_update().clone() {
+                if let Some(current) = current {
                     if current.ids.contains(actor) && current.bindings.same_route(original, actor) {
                         return Some(current);
                     }
@@ -516,6 +525,8 @@ impl BridgeRuntime {
                 let Some(session) = self.session_for(&bindings, id).await else {
                     return if uncertain {
                         submission_unknown()
+                    } else if self.superseded.load(Ordering::Acquire) {
+                        mcp_caller_error("This bridge was superseded by a newer session owner. No action was taken.")
                     } else {
                         mcp_caller_error(
                             "Hub connection unavailable or session changed. No action was taken.",
@@ -816,6 +827,7 @@ fn stdio_mcp_tool_definitions() -> Vec<Value> {
                     | "message_client_session"
                     | "wake_session"
                     | "session_info"
+                    | "channel_inbox"
                     | "manage_session"
             )
         ) {
@@ -826,4 +838,69 @@ fn stdio_mcp_tool_definitions() -> Vec<Value> {
         }
     }
     definitions
+}
+
+#[cfg(test)]
+mod stdio_fix_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn inbox_requires_exact_caller_only_for_multiple_bindings() {
+        let listener = tests::mock().await;
+        let rt = tests::runtime(&listener);
+        let multi = tests::routes();
+        for args in [json!({}), json!({"identity":"test-ns","conversationId":"thread"})] {
+            let result = rt
+                .forward_tool(&json!({"name":"channel_inbox","arguments":args}), multi.clone())
+                .await;
+            assert_eq!(result["isError"], true);
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("fromAgentId"));
+        }
+        let caller = |bindings: &Bindings, args| {
+            rt.resolve_caller_identity(bindings, "channel_inbox", &args).unwrap().0
+        };
+        assert_eq!(caller(&multi, json!({"agentId":"sid-B:甲"})).as_deref(), Some("b"));
+        assert_eq!(caller(&multi, json!({"fromAgentId":"a"})).as_deref(), Some("a"));
+        let mut single = (*multi).clone();
+        single.sessions.remove("b");
+        assert_eq!(caller(&single, json!({})).as_deref(), Some("a"));
+        assert!(caller(&Bindings::default(), json!({"identity":"test-ns"})).is_none());
+        let schema = stdio_mcp_tool_definitions().into_iter().find(|t| t["name"] == "channel_inbox").unwrap();
+        assert_eq!(schema["inputSchema"]["properties"]["fromAgentId"]["type"], "string");
+        assert!(listener.accept().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_socket_wakes_pending_and_future_bound_calls_without_a_retry() {
+        let listener = tests::mock().await;
+        let rt = tests::runtime(&listener);
+        let mut route = (*tests::routes()).clone();
+        route.sessions.remove("b");
+        rt.bindings.send_replace(Arc::new(route));
+        let params = json!({"name":"session_info","arguments":{}});
+        let mut pending = Box::pin(rt.call_tool(&params));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+
+        let (dispatcher, _jobs, _receipts) = delivery::Dispatcher::new();
+        let peer = async {
+            let request = tests::Request::take(&listener, "POST /agents/register").await;
+            let body = request.body.clone();
+            request.reply("201 Created", &body).await;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let claim: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            assert_eq!(claim["type"], "identify_sessions");
+            ws.send(WsMsg::Text(json!({"type":"superseded"}).to_string().into())).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(rt.socket_loop(&dispatcher), peer);
+        }).await.unwrap();
+        for result in [pending.now_or_never(), rt.call_tool(&params).now_or_never()] {
+            let result = result.expect("superseded calls must not wait for the connection timeout");
+            assert_eq!(result["isError"], true);
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("superseded"));
+        }
+        assert!(listener.accept().now_or_never().is_none());
+    }
 }

@@ -40,6 +40,26 @@ class Packages(unittest.TestCase):
         self.assertEqual(entry["source"]["source"], "local")
         self.check_codex(local(ROOT, entry["source"]["path"]), entry["name"])
 
+    def test_antigravity_bundled_commands_and_caller_contract(self):
+        root = ROOT / "connectors/antigravity"
+        self.check_mcp(root / "mcp_config.json")
+        self.assertEqual(read_json(root / "plugin.json")["name"], "oab")
+        bodies = {}
+        for name in ("send", "peers", "inbox", "setup"):
+            raw = (root / "commands" / f"{name}.md").read_text(encoding="utf-8")
+            frontmatter, bodies[name] = raw.split("---\n", 2)[1:]
+            self.assertIn("allowed-tools:", frontmatter)
+        skill = (root / "skills/agent-bridge/SKILL.md").read_text(encoding="utf-8")
+        for body in (skill, bodies["send"], bodies["inbox"]):
+            self.assertIn("fromAgentId", body)
+        for key in ("pendingMessageIds", "conversationId", "replyTo", "messageId"):
+            self.assertIn(key, bodies["inbox"])
+        for name in ("list_agents", "message_client_session", "channel_inbox", "reply"):
+            self.assertIn(name, skill)
+        for stale in ("replyWith", "peerType", "oab codex start", "pnpm build", "npm install -g"):
+            self.assertNotIn(stale, "\n".join([skill, *bodies.values()]))
+        self.assertIn("oab setup antigravity --desktop", bodies["setup"])
+
     def test_codex_direct_directory(self):
         self.check_codex(ROOT / "connectors/codex", "oab")
 

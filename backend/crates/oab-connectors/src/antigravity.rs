@@ -429,7 +429,7 @@ impl HarnessConnector for AntigravityConnector {
             .join("config")
             .join("plugins")
             .join("oab");
-        let installed = plugin_dir.join("hooks.json").exists();
+        let installed = plugin_dir.join("hooks.json").is_file();
         HarnessDescriptor {
             id: "antigravity".into(),
             display_name: "Antigravity (agy ≥ 1.3 / Desktop 2.0)".into(),
@@ -437,7 +437,7 @@ impl HarnessConnector for AntigravityConnector {
             plain_mcp_supported: false,
             plain_mcp_limitation: "Language Server 的 SendUserCascadeMessage 校验 x-codeium-csrf-token，且只有 Agent 执行终端命令才注入该 CSRF Token；普通 MCP 与 Hook 均拿不到。".into(),
             wake_mechanism: "插件注入 SessionStart + Stop Hook（支持 LS 重启后单次自动重连提示），由 Agent 执行 `oab antigravity attach` 写入共享凭据 `agy-ls-<lsPid>.json` 与多对话记录 `agy-session-<lsPid>-<cascadeId>.json`（同进程多对话共存互不顶号）。".into(),
-            setup_command: "oab setup antigravity".into(),
+            setup_command: "oab setup antigravity --desktop".into(),
             installed,
             status_detail: if installed {
                 format!("已安装桌面插件 {}", plugin_dir.display())

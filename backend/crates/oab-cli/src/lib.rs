@@ -150,6 +150,7 @@ enum Commands {
     },
     /// Remove specific targets or all dead agents from backend
     Prune {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         targets: Vec<String>,
         #[arg(long)]
         all: bool,
@@ -483,12 +484,12 @@ async fn cmd_list(backend_url: &str, identity: &str, json_out: bool) -> Result<(
             ""
         };
         println!(
-            "  {}  {:<18} [{}:{}] pid={:?}{lifecycle}{binding}",
+            "  {}  {:<18} [{}:{}] pid={}{lifecycle}{binding}",
             r.agent_id,
             r.name,
             r.entry_type.as_deref().unwrap_or("agent"),
             ws,
-            r.pid
+            r.pid.map_or_else(|| "-".to_owned(), |pid| pid.to_string())
         );
     }
     Ok(())
@@ -1108,6 +1109,26 @@ mod tests {
             assert!(parse_client_message_id(key).is_err());
         }
         assert!(Cli::try_parse_from(["oab", "send", "--broadcast", "body", "--client-message-id", "id"]).is_err());
+    }
+
+    #[test]
+    fn prune_requires_exactly_one_selector() {
+        use clap::error::ErrorKind;
+        for (args, kind) in [
+            (vec!["oab", "prune"], ErrorKind::MissingRequiredArgument),
+            (vec!["oab", "prune", "--yes"], ErrorKind::MissingRequiredArgument),
+            (vec!["oab", "prune", "fixture", "--all"], ErrorKind::ArgumentConflict),
+        ] {
+            assert_eq!(Cli::try_parse_from(args).err().unwrap().kind(), kind);
+        }
+        for args in [
+            vec!["oab", "prune", "--all"],
+            vec!["oab", "prune", "--all", "--yes"],
+            vec!["oab", "prune", "one", "two"],
+            vec!["oab", "prune", "-y", "one"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 
     #[test]

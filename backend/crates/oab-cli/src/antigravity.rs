@@ -242,8 +242,8 @@ pub fn build_session_start_output_with_cascade(
         // resolve deterministically via BridgeRuntime::resolve_caller_identity.
         notes.push(format!(
             "open-agent-bridge: this conversation's session id is `{cid}`. \
-             When multiple Antigravity conversations are open, pass `fromAgentId: \"{cid}\"` on `send`/`reply` \
-             (and `agentId: \"{cid}\"` on `channel_inbox`/`session_info`) so replies return to this conversation."
+             When multiple Antigravity conversations are open, pass this window's `fromAgentId: \"{cid}\"` \
+             on send, reply, channel_inbox and session_info. It identifies you, not the recipient."
         ));
     }
     if pending > 0 {
@@ -485,7 +485,7 @@ mod tests {
         let steps_cid = with_cid["injectSteps"].as_array().unwrap();
         assert_eq!(steps_cid.len(), 1);
         let msg = steps_cid[0]["systemMessage"]["systemMessage"].as_str().unwrap();
-        assert!(msg.contains("cas-123") && msg.contains("fromAgentId"), "{msg}");
+        assert!(msg.contains("fromAgentId: \"cas-123\"") && msg.contains("channel_inbox"), "{msg}");
     }
 
     #[test]

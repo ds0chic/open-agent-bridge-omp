@@ -36,8 +36,10 @@ The examples use the default port. For a [named profile](hub-upgrade.md), substi
 | `🔍 状态` | `GET /channel/messages/{cid}/{mid}/status` | `message_status(messageId, conversationId?)` |
 | `↻ 重发` | `POST /channel/messages/{cid}/{mid}/resend` | `resend_message(messageId, conversationId?)` |
 | Harness 接入矩阵诊断 | `GET /api/v1/harnesses` | `manage_connectors(action="list" \| "doctor")` |
-| `⚡ 一键安装接入配置` | `POST /api/v1/harnesses/{id}/setup` | `manage_connectors(action="setup", harness, projectPath?, desktop?)` |
+| 安装可配置的 harness（面板仅项目级） | `POST /api/v1/harnesses/{id}/setup`；项目级安装须提供非空 `projectPath` | `manage_connectors(action="setup", harness, projectPath)` |
 | 架构与精确寻址说明 | — | `agent_bridge_guide(topic?)` |
+
+用户级安装请用当前用户的 CLI，按各 harness 支持的范围设置；DSH 插件由 DSH CLI 安装。`http-mcp` 直接使用 Hub 的 `/mcp`，无需安装，不写本地配置。
 
 ## Logical routing
 

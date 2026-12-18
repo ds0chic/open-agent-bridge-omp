@@ -52,10 +52,13 @@ pub async fn cmd_wrap_codex(
     name_opt: Option<String>,
     extra_args: Vec<String>,
 ) -> Result<()> {
-    let codex_bin = if cfg!(windows) { "codex.cmd" } else { "codex" };
+    #[cfg(windows)]
+    let codex_bin = crate::launch::codex_for_wrap(project.as_deref())?;
+    #[cfg(not(windows))]
+    let codex_bin = PathBuf::from("codex");
     let base = crate::hub::backend_url(None)?;
     cmd_wrap_codex_using(
-        project, thread_id_opt, name_opt, extra_args, Path::new(codex_bin),
+        project, thread_id_opt, name_opt, extra_args, &codex_bin,
         None,
         |cmd| {
             cmd.env("OAB_BACKEND_URL", &base)

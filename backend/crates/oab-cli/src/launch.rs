@@ -168,6 +168,17 @@ fn find_executable(name: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
     )
 }
 
+#[cfg(windows)]
+pub(super) fn codex_for_wrap(project: Option<&Path>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let mut dirs = executable_dirs(&cwd);
+    if let Some(project) = project {
+        let project = project.canonicalize()?;
+        dirs.retain(|dir| !dir.as_os_str().eq_ignore_ascii_case(project.as_os_str()));
+    }
+    find_executable("codex", &dirs)
+}
+
 #[derive(Default)]
 struct ExistingIds {
     agents: HashSet<String>,
@@ -477,6 +488,19 @@ async fn monitor_launch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_resolver_accepts_exe_and_cmd_in_the_selected_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = [dir.path().to_owned()];
+        let cmd = dir.path().join("codex.cmd");
+        let exe = dir.path().join("codex.exe");
+        std::fs::write(&cmd, b"").unwrap();
+        assert_eq!(find_executable("codex", &dirs).unwrap(), cmd);
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(find_executable("codex", &dirs).unwrap(), exe);
+    }
 
     fn entry(agent: &str, sid: &str, pid: u32) -> RegistryEntry {
         serde_json::from_value(json!({
