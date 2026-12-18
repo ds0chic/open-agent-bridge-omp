@@ -2,7 +2,7 @@
 
 [package]
 name = "oab-panel"
-version = "2.2.0-dev.1"
+version = "2.2.0"
 edition = "2021"
 license = "MIT"
 
