@@ -112,12 +112,12 @@ async fn stdio_mcp_initialize_and_tools_list_work() {
     );
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools, &stdio_mcp_tool_definitions());
-    let wake = tools
+    let inbox = tools
         .iter()
-        .find(|tool| tool["name"] == "wake_session")
+        .find(|tool| tool["name"] == "channel_inbox")
         .unwrap();
     assert_eq!(
-        wake["inputSchema"]["properties"]["fromAgentId"]["type"],
+        inbox["inputSchema"]["properties"]["fromAgentId"]["type"],
         "string"
     );
 }
@@ -286,7 +286,6 @@ async fn non_primary_caller_must_resolve_exactly() {
     for tool in [
         "send",
         "reply",
-        "ask",
         "message_client_session",
         "session_info",
         "wake_session",

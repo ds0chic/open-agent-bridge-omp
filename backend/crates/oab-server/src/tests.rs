@@ -221,7 +221,7 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .unwrap();
     let tools = tools_list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools, &oab_protocol::mcp::mcp_tool_definitions());
-    assert!(tools.iter().any(|tool| tool["name"] == "wake_session"));
+    assert_eq!(tools.len(), 10);
 
     // 2. Register two live peer sessions via WS identify
     let ws_url = base.replacen("http", "ws", 1) + "/ws";

@@ -1,0 +1,588 @@
+use super::*;
+use crate::routes_peer::{handle_peer_sessions, PeerIdentityQuery};
+use crate::tailscale::AuthorizedPeer;
+use axum::extract::{Query, State};
+use oab_protocol::api::PeerDeliverRequest;
+use oab_protocol::compat::{ChannelDeliveryState, ChannelMessage, ChannelMessageKind};
+use oab_store::now_ms;
+
+const SLEEP_AGE: i64 = 181 * 60 * 1000;
+
+async fn next(ws: &mut Ws, kind: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                WsMsg::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["type"] == kind {
+                        return frame;
+                    }
+                }
+                WsMsg::Ping(_) | WsMsg::Pong(_) => {}
+                other => panic!("unexpected ws frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for ws frame {kind}"))
+}
+
+async fn register_client(
+    c: &reqwest::Client,
+    base: &str,
+    aid: &str,
+    client: &str,
+    sid: &str,
+    identity: &str,
+) -> Value {
+    c.post(format!("{base}/agents/register"))
+        .json(&json!({
+            "agentId": aid,
+            "name": aid,
+            "entryType": "client",
+            "identity": identity,
+            "projectPath": "C:/tmp/proj",
+            "projectName": "proj",
+            "card": { "name": aid, "url": "" },
+            "clientInfo": { "clientName": client, "clientVersion": "0", "pid": 4242 },
+            "session": { "id": sid, "client": client },
+            "sessionStatus": "bound"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn connect_stdio_ws(base: &str, agent_ids: &[&str], identity: &str) -> Ws {
+    let url = format!("{}/ws?identity={identity}", base.replacen("http", "ws", 1));
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let _snap = next(&mut ws, "snapshot").await;
+    ws.send(WsMsg::Text(
+        json!({ "type": "identify_sessions", "agentIds": agent_ids })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ack = next(&mut ws, "identified_sessions").await;
+    ws
+}
+
+#[tokio::test]
+async fn smart_dormancy_auto_reactivates_point_to_point_send_and_respects_broadcast_include_idle() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let aid = "client-claude-b2-sleep";
+    let sid = "sid-b2-sleep";
+    state
+        .store
+        .session_activity(ID, "claude", sid, now_ms() - SLEEP_AGE)
+        .unwrap();
+    register_client(&c, &base, aid, "claude", sid, ID).await;
+    let mut ws = connect_stdio_ws(&base, &[aid], ID).await;
+
+    // Default broadcast skips sleeping sessions.
+    let bc_skip = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({ "identity": ID, "message": "skip sleepers", "broadcast": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bc_skip.status().as_u16(), 409);
+
+    // Point-to-point send to a still-connected sleeping session auto-reactivates it and returns woke=true.
+    let resp = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({ "identity": ID, "target": aid, "message": "wake and deliver" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["woke"], true, "{body}");
+    assert_eq!(body["targetAgentId"], aid);
+    let frame = next(&mut ws, "channel.message").await;
+    assert_eq!(frame["data"]["content"], "wake and deliver");
+
+    // Put it back to sleep, then broadcast with includeIdle=true delivers to it.
+    state.store.mark_dormant(ID, "claude", sid, SLEEP_AGE).unwrap();
+    if let Some(entry) = state.registry.write().await.agents.get_mut(aid) {
+        entry.lifecycle = Some(oab_protocol::api::SessionLifecycle {
+            state: oab_protocol::api::LifecycleState::Sleeping,
+            last_activity_at: now_ms() - SLEEP_AGE,
+            wakeable: true,
+        });
+    }
+    let bc_inc = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "identity": ID,
+            "message": "include sleepers",
+            "broadcast": true,
+            "includeIdle": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bc_inc.status().as_u16(), 201);
+    let frame2 = next(&mut ws, "channel.message").await;
+    assert_eq!(frame2["data"]["content"], "include sleepers");
+}
+
+#[tokio::test]
+async fn touch_trusted_activity_and_record_routed_activity_skip_unknown() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let aid = "client-codex-b2-act";
+    let sid = "sid-b2-act";
+    let old = now_ms() - SLEEP_AGE;
+    state.store.session_activity(ID, "codex", sid, old).unwrap();
+    let _reg = register_client(&c, &base, aid, "codex", sid, ID).await;
+    let mut ws = connect_stdio_ws(&base, &[aid], ID).await;
+    let token = "tok-b2-act".to_string();
+    state.registry.write().await.bindings.insert(
+        aid.into(),
+        crate::state::registry::SessionBinding {
+            connection: 1,
+            identity: ID.into(),
+            session: sid.into(),
+            epoch: 1,
+            token: token.clone(),
+            direct_omp: false,
+        },
+    );
+
+    // Unknown delivery state must not bump activity.
+    let msg = ChannelMessage {
+        conversation_id: "conv-unk".into(),
+        message_id: "msg-unk".into(),
+        reply_to: None,
+        from_agent_id: "operator".into(),
+        from_agent_name: None,
+        to_agent_id: Some(aid.into()),
+        task_id: None,
+        kind: ChannelMessageKind::Chat,
+        content: "hi".into(),
+        meta: None,
+        created_at: now_ms(),
+        expires_at: None,
+        attempt_count: Some(1),
+        requires_ack: Some(true),
+        expects_response: Some(false),
+        identity: Some(ID.into()),
+    };
+    state
+        .record_routed_activity(&msg, &ChannelDeliveryState::Unknown)
+        .await;
+    assert_eq!(
+        state.registry.read().await.agents[aid]
+            .lifecycle
+            .unwrap()
+            .state,
+        oab_protocol::api::LifecycleState::Sleeping
+    );
+
+    // Authenticated MCP call triggers touch_trusted_activity and wakes the session.
+    let mcp_resp = c
+        .post(format!("{base}/mcp"))
+        .header("x-oab-agent-id", aid)
+        .header("x-oab-session-token", &token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "hub_status", "arguments": { "identity": ID } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status().as_u16(), 200);
+    assert_eq!(
+        state.registry.read().await.agents[aid]
+            .lifecycle
+            .unwrap()
+            .state,
+        oab_protocol::api::LifecycleState::Active
+    );
+
+    // Lightweight session.activity frame on WS updates last_activity_at.
+    let before = state.registry.read().await.agents[aid]
+        .lifecycle
+        .unwrap()
+        .last_activity_at;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    ws.send(WsMsg::Text(
+        json!({ "type": "session.activity", "agentId": aid })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after = state.registry.read().await.agents[aid]
+        .lifecycle
+        .unwrap()
+        .last_activity_at;
+    assert!(after >= before);
+}
+
+#[tokio::test]
+async fn ws_hub_hello_with_protocol_version_without_omp_routes_to_dsh() {
+    let (base, _state, _dir) = server().await;
+    let url = format!("{}/ws", base.replacen("http", "ws", 1));
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let _snap = next(&mut ws, "snapshot").await;
+
+    // DSH hello that includes protocolVersion but NOT client="omp" must route to DSH ("welcome").
+    ws.send(WsMsg::Text(
+        json!({
+            "type": "hello",
+            "protocolVersion": 1,
+            "identity": ID,
+            "sessions": ["dsh-b2-1"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let welcome = next(&mut ws, "welcome").await;
+    assert_eq!(welcome["type"], "welcome");
+}
+
+#[tokio::test]
+async fn peer_sessions_include_sleeping_and_peer_delivery_auto_reactivates() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let aid = "client-claude-peer-sleep";
+    let sid = "sid-peer-sleep";
+    state
+        .store
+        .session_activity(ID, "claude", sid, now_ms() - SLEEP_AGE)
+        .unwrap();
+    register_client(&c, &base, aid, "claude", sid, ID).await;
+    let mut ws = connect_stdio_ws(&base, &[aid], ID).await;
+
+    // Peer sessions handler must include sleeping sessions with healable=false.
+    let resp = handle_peer_sessions(
+        State(Arc::clone(&state)),
+        Query(PeerIdentityQuery {
+            identity: Some(ID.into()),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let peer_sessions: Value = serde_json::from_slice(&bytes).unwrap();
+    let list = peer_sessions.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["agentId"], aid);
+    assert_eq!(list[0]["healable"], false);
+    assert_eq!(list[0]["lifecycle"]["state"], "sleeping");
+
+    // Point-to-point peer delivery auto-reactivates the sleeping local session.
+    let authed = AuthorizedPeer {
+        peer_id: "node-remote".into(),
+        display_name: "Remote Node".into(),
+    };
+    let deliver_fut = state.receive_peer_delivery(
+        &authed,
+        PeerDeliverRequest {
+            message_id: "peer-msg-wake-1".into(),
+            conversation_id: "peer-conv-wake-1".into(),
+            identity: ID.into(),
+            origin_peer_id: "node-remote".into(),
+            from_agent_id: "node-remote::agent-r".into(),
+            from_agent_name: Some("remote".into()),
+            target: Some(aid.into()),
+            session_id: None,
+            content: "hello sleeper from peer".into(),
+            mode: None,
+            expects_response: false,
+            auto_heal: false,
+            is_reply: false,
+            reply_to: None,
+            attempt_count: 1,
+        },
+    );
+    let ack_fut = async {
+        let frame = next(&mut ws, "channel.message").await;
+        let mid = frame["data"]["messageId"].as_str().unwrap().to_string();
+        let cid = frame["data"]["conversationId"].as_str().unwrap().to_string();
+        ws.send(WsMsg::Text(
+            json!({
+                "type": "channel.ack",
+                "conversationId": cid,
+                "messageId": mid,
+                "actorId": aid,
+                "actorType": "client",
+                "state": "native_inserted",
+                "attemptCount": 1
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    };
+    let (res, ()) = tokio::join!(deliver_fut, ack_fut);
+    let resp = res.unwrap();
+    assert!(resp.accepted);
+    assert_eq!(
+        state.registry.read().await.agents[aid]
+            .lifecycle
+            .unwrap()
+            .state,
+        oab_protocol::api::LifecycleState::Active
+    );
+}
+
+#[tokio::test]
+async fn multi_turn_guardrails_pause_resume_and_rate_limit() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let a = "client-claude-mt-a";
+    let b = "client-codex-mt-b";
+    register_client(&c, &base, a, "claude", "sid-mt-a", ID).await;
+    register_client(&c, &base, b, "codex", "sid-mt-b", ID).await;
+    let _ws = connect_stdio_ws(&base, &[a, b], ID).await;
+
+    // 1. Single-turn send: reply with expectsResponse=true must be rejected (400).
+    let conv_single = "conv-single-1";
+    let s1 = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "identity": ID,
+            "target": b,
+            "fromAgentId": a,
+            "conversationId": conv_single,
+            "message": "q1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1.status().as_u16(), 201);
+    let s1_body: Value = s1.json().await.unwrap();
+    let q1_id = s1_body["message"]["messageId"].as_str().unwrap();
+
+    let bad_reply = c
+        .post(format!("{base}/api/v1/reply"))
+        .json(&json!({
+            "identity": ID,
+            "fromAgentId": b,
+            "conversationId": conv_single,
+            "replyTo": q1_id,
+            "expectsResponse": true,
+            "message": "should fail without multiTurn"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_reply.status().as_u16(), 400);
+
+    // 2. Multi-turn send with maxTurns=2: reply with expectsResponse=true succeeds, 3rd turn pauses.
+    let conv_mt = "conv-mt-1";
+    let s2 = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "identity": ID,
+            "target": b,
+            "fromAgentId": a,
+            "conversationId": conv_mt,
+            "multiTurn": true,
+            "maxTurns": 2,
+            "message": "mt turn 1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s2.status().as_u16(), 201);
+    let s2_body: Value = s2.json().await.unwrap();
+    let mt1_id = s2_body["message"]["messageId"].as_str().unwrap();
+
+    let r2 = c
+        .post(format!("{base}/api/v1/reply"))
+        .json(&json!({
+            "identity": ID,
+            "fromAgentId": b,
+            "conversationId": conv_mt,
+            "replyTo": mt1_id,
+            "expectsResponse": true,
+            "message": "mt turn 2"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 201);
+    let r2_body: Value = r2.json().await.unwrap();
+    assert_eq!(r2_body["message"]["expectsResponse"], true);
+    let mt2_id = r2_body["message"]["messageId"].as_str().unwrap();
+
+    // 3rd turn exceeds maxTurns=2 -> 409 Conflict and conversation marked paused.
+    let r3 = c
+        .post(format!("{base}/api/v1/reply"))
+        .json(&json!({
+            "identity": ID,
+            "fromAgentId": a,
+            "conversationId": conv_mt,
+            "replyTo": mt2_id,
+            "message": "mt turn 3 blocked"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status().as_u16(), 409);
+    assert!(state
+        .store
+        .get_conversation_control(conv_mt, ID)
+        .unwrap()
+        .unwrap()
+        .paused);
+
+    // Pause/resume endpoints are scoped to identity (404 on other identity).
+    let wrong_ns = c
+        .post(format!("{base}/api/v1/conversations/{conv_single}/pause?identity=other"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_ns.status().as_u16(), 404);
+
+    let pause_ok = c
+        .post(format!("{base}/api/v1/conversations/{conv_single}/pause?identity={ID}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_ok.status().as_u16(), 200);
+
+    let paused_send = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "identity": ID,
+            "target": b,
+            "fromAgentId": a,
+            "conversationId": conv_single,
+            "message": "blocked while paused"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused_send.status().as_u16(), 409);
+
+    let resume_ok = c
+        .post(format!("{base}/api/v1/conversations/{conv_single}/resume?identity={ID}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_ok.status().as_u16(), 200);
+
+    let resumed_send = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "identity": ID,
+            "target": b,
+            "fromAgentId": a,
+            "conversationId": conv_single,
+            "message": "allowed after resume"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resumed_send.status().as_u16(), 201);
+
+    // Sliding-window rate limit (default 12 messages per 60s).
+    let conv_rl = "conv-rl-1";
+    for i in 0..12 {
+        let resp = c
+            .post(format!("{base}/api/v1/send"))
+            .json(&json!({
+                "identity": ID,
+                "target": b,
+                "fromAgentId": a,
+                "conversationId": conv_rl,
+                "multiTurn": true,
+                "maxTurns": 50,
+                "message": format!("rl {i}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201, "turn {i}");
+    }
+    let rl_hit = c
+        .post(format!("{base}/api/v1/send"))
+        .json(&json!({
+            "identity": ID,
+            "target": b,
+            "fromAgentId": a,
+            "conversationId": conv_rl,
+            "multiTurn": true,
+            "message": "rl 12"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_hit.status().as_u16(), 429);
+}
+
+#[tokio::test]
+async fn mcp_tool_convergence_setup_refusal_and_scoped_missing_candidates() {
+    let (base, _state, _dir) = server().await;
+    let c = reqwest::Client::new();
+
+    // 1. tools/list has exactly 10 tools and channel_inbox/manage_session include fromAgentId.
+    let list: Value = c
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    for name in ["channel_inbox", "manage_session"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["fromAgentId"]["type"],
+            "string"
+        );
+    }
+
+    // 2. manage_connectors(action="setup") is refused via MCP, while action="list" still works.
+    let setup_err = mcp(
+        &c,
+        &base,
+        "manage_connectors",
+        json!({ "action": "setup", "harness": "claude" }),
+    )
+    .await;
+    assert_eq!(setup_err["isError"], true);
+    assert!(mcp_text(&setup_err).contains("oab setup claude"));
+
+    let list_ok = mcp(&c, &base, "manage_connectors", json!({ "action": "list" })).await;
+    assert_ne!(list_ok["isError"], true);
+
+    // 3. Missing target candidate list only includes live sessions in caller's exact identity.
+    register_client(&c, &base, "client-claude-ns1", "claude", "sid-ns1-12345678", "ns1").await;
+    register_client(&c, &base, "client-codex-ns2", "codex", "sid-ns2-87654321", "ns2").await;
+    let _ws1 = connect_stdio_ws(&base, &["client-claude-ns1"], "ns1").await;
+    let _ws2 = connect_stdio_ws(&base, &["client-codex-ns2"], "ns2").await;
+
+    let missing = mcp(
+        &c,
+        &base,
+        "send",
+        json!({ "identity": "ns1", "target": "nonexistent", "message": "hi" }),
+    )
+    .await;
+    assert_eq!(missing["isError"], true);
+    let err_txt = mcp_text(&missing);
+    assert!(err_txt.contains("client-claude-ns1"), "{err_txt}");
+    assert!(!err_txt.contains("client-codex-ns2"), "{err_txt}");
+}

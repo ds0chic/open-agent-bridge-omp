@@ -103,12 +103,10 @@ impl BridgeRuntime {
                 continue;
             }
             epoch += 1;
-            let result = tokio::select! {
-                biased;
-                _ = changes.changed() => None,
-                result = self.serve_socket(desired, epoch, dispatcher) => Some(result),
-            };
-            if matches!(result, Some(Ok(()))) {
+            let result = self
+                .serve_socket(desired, &mut epoch, &mut changes, dispatcher)
+                .await;
+            if matches!(result, Ok(())) {
                 // Sticky: this socket loop will not reconnect. Publish before
                 // clearing active so both pending and future callers see it.
                 self.superseded.store(true, Ordering::Release);
@@ -117,9 +115,8 @@ impl BridgeRuntime {
                 delay = 250;
             }
             match result {
-                None => continue,
-                Some(Ok(())) => return, // Explicitly superseded by a newer owner.
-                Some(Err(error)) => tracing::debug!("socket unavailable: {error}"),
+                Ok(()) => return, // Explicitly superseded by a newer owner.
+                Err(error) => tracing::debug!("socket unavailable: {error}"),
             }
             tokio::select! {
                 _ = changes.changed() => {},
@@ -133,7 +130,8 @@ impl BridgeRuntime {
     async fn serve_socket(
         &self,
         bindings: Arc<Bindings>,
-        epoch: u64,
+        epoch: &mut u64,
+        changes: &mut tokio::sync::watch::Receiver<Arc<Bindings>>,
         dispatcher: &delivery::Dispatcher,
     ) -> Result<()> {
         self.register(&bindings).await?;
@@ -159,7 +157,7 @@ impl BridgeRuntime {
             Arc::ptr_eq(&current, &bindings),
             "bindings changed before identification"
         );
-        let claim = self.identify(&bindings, epoch);
+        let claim = self.identify(&bindings, *epoch);
         let connection = tokio::time::timeout(Duration::from_secs(4), async {
             socket.send(WsMsg::Text(claim.to_string().into())).await?;
             loop {
@@ -173,7 +171,7 @@ impl BridgeRuntime {
                         let reply: Value = serde_json::from_str(&txt)?;
                         match reply["type"].as_str() {
                             Some("identified" | "identified_sessions") => {
-                                return Connection::identified(&reply, bindings, epoch).map(Some)
+                                return Connection::identified(&reply, bindings, *epoch).map(Some)
                             }
                             Some("superseded") => return Ok(None),
                             Some("error") => anyhow::bail!("WS identification refused"),
@@ -190,36 +188,98 @@ impl BridgeRuntime {
         let Some(connection) = connection else {
             return Ok(());
         };
-        let connection = Arc::new(connection);
+        let mut connection = Arc::new(connection);
         ensure!(
             Arc::ptr_eq(&self.bindings.borrow(), &connection.bindings),
             "bindings changed during connect"
         );
         self.active.send_replace(Some(connection.clone()));
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         loop {
-            let next = tokio::time::timeout(Duration::from_secs(40), socket.next()).await?;
-            match next.context("WS stream closed")?? {
-                // Tungstenite enqueues a matching Pong on read. Flush it now,
-                // independent of native work, backpressure and HTTP retries.
-                WsMsg::Ping(_) => {
-                    tokio::time::timeout(Duration::from_secs(2), socket.flush()).await??
-                }
-                WsMsg::Close(Some(close)) if u16::from(close.code) == 4001 => return Ok(()),
-                WsMsg::Close(_) => anyhow::bail!("WS closed"),
-                WsMsg::Text(txt) => {
-                    let frame: Value = serde_json::from_str(&txt)?;
-                    match frame["type"].as_str() {
-                        // A conversation event may also be visible to the
-                        // sender. Only directed delivery frames carry a pin.
-                        Some("channel.message") if frame.get("deliveryToken").is_some() => {
-                            dispatcher.receive(&connection, &self.opts.identity, frame)?;
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        anyhow::bail!("bindings channel closed");
+                    }
+                    let next = changes.borrow_and_update().clone();
+                    if next.primary.is_none() {
+                        let _ = socket.close(None).await;
+                        anyhow::bail!("bindings cleared");
+                    }
+                    self.register(&next).await?;
+                    *epoch += 1;
+                    let claim = self.identify(&next, *epoch);
+                    let updated = tokio::time::timeout(Duration::from_secs(4), async {
+                        socket.send(WsMsg::Text(claim.to_string().into())).await?;
+                        loop {
+                            let msg = socket
+                                .next()
+                                .await
+                                .context("closed during WS re-identification")??;
+                            match msg {
+                                WsMsg::Ping(_) => socket.flush().await?,
+                                WsMsg::Text(txt) => {
+                                    let reply: Value = serde_json::from_str(&txt)?;
+                                    match reply["type"].as_str() {
+                                        Some("identified" | "identified_sessions") => {
+                                            return Connection::identified(&reply, next.clone(), *epoch).map(Some)
+                                        }
+                                        Some("channel.message") if reply.get("deliveryToken").is_some() => {
+                                            dispatcher.receive(&connection, &self.opts.identity, reply)?;
+                                        }
+                                        Some("superseded") => return Ok(None),
+                                        Some("error") => anyhow::bail!("WS re-identification refused"),
+                                        _ => {}
+                                    }
+                                }
+                                WsMsg::Close(Some(close)) if u16::from(close.code) == 4001 => return Ok(None),
+                                WsMsg::Close(_) => anyhow::bail!("socket closed during re-identification"),
+                                _ => {}
+                            }
                         }
-                        Some("superseded") => return Ok(()),
-                        Some("error") => anyhow::bail!("Hub refused a frame"),
+                    })
+                    .await??;
+                    let Some(next_conn) = updated else {
+                        self.superseded.store(true, Ordering::Release);
+                        return Ok(());
+                    };
+                    connection = Arc::new(next_conn);
+                    self.active.send_replace(Some(connection.clone()));
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+                }
+                next = tokio::time::timeout_at(deadline, socket.next()) => {
+                    let frame = next?.context("WS stream closed")??;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+                    match frame {
+                        // Tungstenite enqueues a matching Pong on read. Flush it now,
+                        // independent of native work, backpressure and HTTP retries.
+                        WsMsg::Ping(_) => {
+                            tokio::time::timeout(Duration::from_secs(2), socket.flush()).await??
+                        }
+                        WsMsg::Close(Some(close)) if u16::from(close.code) == 4001 => {
+                            self.superseded.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        WsMsg::Close(_) => anyhow::bail!("WS closed"),
+                        WsMsg::Text(txt) => {
+                            let frame: Value = serde_json::from_str(&txt)?;
+                            match frame["type"].as_str() {
+                                // A conversation event may also be visible to the
+                                // sender. Only directed delivery frames carry a pin.
+                                Some("channel.message") if frame.get("deliveryToken").is_some() => {
+                                    dispatcher.receive(&connection, &self.opts.identity, frame)?;
+                                }
+                                Some("superseded") => {
+                                    self.superseded.store(true, Ordering::Release);
+                                    return Ok(());
+                                }
+                                Some("error") => anyhow::bail!("Hub refused a frame"),
+                                _ => {}
+                            }
+                        }
                         _ => {}
                     }
                 }
-                _ => {}
             }
         }
     }

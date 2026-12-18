@@ -9,7 +9,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use oab_connectors::selector::{format_candidate, resolve_target};
 use oab_protocol::api::{
-    ConnectorSetupRequest, DiscoveredSession, MetadataUpdateRequest, ReplyRequest,
+    DiscoveredSession, MetadataUpdateRequest, ReplyRequest,
     DshMode, SendRequest,
 };
 use oab_protocol::compat::{is_unknown_failure, ChannelDeliveryState};
@@ -208,10 +208,13 @@ async fn scoped_call(state:&Arc<AppState>,name:&str,mut args:Value,caller:&Calle
         Ok(k)=>k, Err(_)=>return err_text("Invalid or conflicting clientMessageId."),
     };
     let request=key.filter(|_|matches!(name,"send"|"message_client_session"|"reply"))
-        .map(|client_message_id| ClientRequest{identity,client_message_id,
+        .map(|client_message_id| ClientRequest{identity:identity.clone(),client_message_id,
             actor_id:actor.clone().unwrap_or_else(||"oab-http-mcp".into()),
             intent:json!({"tool":name,"arguments":args})});
     let bound=caller.auth.map(|(aid,_)|aid.as_str());
+    if let Some(aid) = bound {
+        state.touch_trusted_activity(aid, &identity).await;
+    }
     let display_name=if let Some(aid)=bound {
         state.registry.read().await.agents.get(aid).map(|entry|entry.registration.name.clone())
     } else {None};
@@ -515,6 +518,12 @@ async fn execute_tool(
                 expects_response: args.get("expectsResponse").and_then(|v| v.as_bool()),
                 mode,
                 auto_heal: args.get("autoHeal").and_then(|v| v.as_bool()),
+                multi_turn: args.get("multiTurn").and_then(|v| v.as_bool()),
+                max_turns: args
+                    .get("maxTurns")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u32::MAX as u64) as u32),
+                include_idle: args.get("includeIdle").and_then(|v| v.as_bool()),
             };
             match state.submit_send_with_policy(req,request,mode.is_some()).await {
                 Ok(result) => submission_result(state, result).await,
@@ -560,6 +569,9 @@ async fn execute_tool(
                 expects_response: args.get("expectsResponse").and_then(|v| v.as_bool()),
                 mode: None,
                 auto_heal: args.get("autoHeal").and_then(|v| v.as_bool()),
+                multi_turn: None,
+                max_turns: None,
+                include_idle: None,
             };
             match state.submit_send_once(req,request).await {
                 Ok(result) => submission_result(state, result).await,
@@ -588,6 +600,12 @@ async fn execute_tool(
                 reply_to: args.get("replyTo").and_then(|v| v.as_str()).map(str::to_string),
                 to: args.get("to").and_then(|v| v.as_str()).map(str::to_string),
                 identity: Some(identity.to_string()),
+                expects_response: args.get("expectsResponse").and_then(|v| v.as_bool()),
+                multi_turn: args.get("multiTurn").and_then(|v| v.as_bool()),
+                max_turns: args
+                    .get("maxTurns")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u32::MAX as u64) as u32),
             };
             match state.submit_reply_once(req,request).await {
                 Ok(result) => submission_result(state, result).await,
@@ -886,25 +904,13 @@ async fn execute_tool(
                     )
                 }
                 "setup" => {
-                    let Some(harness_id) = args.get("harness").and_then(|v| v.as_str()) else {
-                        return err_text("`harness` is required for action='setup'.");
-                    };
-                    let req = ConnectorSetupRequest {
-                        project_path: args
-                            .get("projectPath")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        identity: Some(identity.to_string()),
-                        desktop: args.get("desktop").and_then(|v| v.as_bool()),
-                        backend_url: args
-                            .get("backendUrl")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                    };
-                    match state.setup_harness(harness_id, &req).await {
-                        Ok(res) => ok_json_text(&res.detail, serde_json::to_value(&res).unwrap_or_default()),
-                        Err((_, msg)) => err_text(msg),
-                    }
+                    let harness_hint = args
+                        .get("harness")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<harness>");
+                    err_text(format!(
+                        "Connector setup is disabled via MCP. Run `oab setup {harness_hint}` or use the desktop panel UI."
+                    ))
                 }
                 other => err_text(format!("Unknown manage_connectors action: {other}")),
             }

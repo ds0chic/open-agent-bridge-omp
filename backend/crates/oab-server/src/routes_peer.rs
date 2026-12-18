@@ -113,8 +113,8 @@ async fn tailscale_peers_only(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PeerIdentityQuery {
-    identity: Option<String>,
+pub(crate) struct PeerIdentityQuery {
+    pub(crate) identity: Option<String>,
 }
 
 async fn handle_peer_hello(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -134,7 +134,7 @@ async fn handle_peer_hello(State(state): State<Arc<AppState>>) -> impl IntoRespo
     })
 }
 
-async fn handle_peer_sessions(
+pub(crate) async fn handle_peer_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PeerIdentityQuery>,
 ) -> Response {
@@ -148,7 +148,6 @@ async fn handle_peer_sessions(
                         s.bridge_state,
                         BridgeState::Online | BridgeState::SurrogateOnline
                     ) && s.agent_id.is_some()
-                        && !s.lifecycle.is_some_and(|l| l.state != oab_protocol::api::LifecycleState::Active)
                 })
                 .map(|mut s| {
                     s.healable = false;

@@ -119,7 +119,18 @@ async fn setup_over_http_mcp_writes_claude_config_with_sibling_cli() {
         .json()
         .await
         .unwrap();
-    assert_eq!(response["result"]["isError"], serde_json::Value::Null, "{response}");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("oab setup claude"), "{response}");
+    assert!(!project.join(".mcp.json").exists());
+
+    let rest = client
+        .post(format!("{base}/api/v1/harnesses/claude/setup"))
+        .json(&json!({ "projectPath": project.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest.status().as_u16(), 200);
     assert!(project.join(".mcp.json").exists());
 }
 

@@ -47,18 +47,18 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
+        assert_eq!(names.len(), 10);
         for required in [
             "hub_status",
+            "list_peers",
             "find_sessions",
-            "wake_session",
             "send",
             "reply",
-            "heal_session",
-            "manage_session",
             "channel_inbox",
-            "channel_clear",
-            "manage_connectors",
-            "list_peers",
+            "message_status",
+            "resend_message",
+            "manage_session",
+            "heal_session",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use oab_connectors::antigravity::{
     agy_need_attach_flag_path, agy_prompted_lock_path, read_agy_ls_credentials,
-    read_agy_session_record, upsert_agy_session, write_agy_ls_credentials, AgyLsCredentials,
-    AgySessionRecord,
+    read_agy_session_record, remove_agy_session, upsert_agy_session, write_agy_ls_credentials,
+    AgyLsCredentials, AgySessionRecord,
 };
 use oab_connectors::ConnectorRegistry;
 use oab_protocol::api::ConnectorSetupRequest;
@@ -10,7 +10,7 @@ use oab_protocol::compat::{ChannelConversationListEntry, RegistryEntry};
 use oab_sys::proc_tree::{find_connectors_dir, session_runtime_dir, ProcessSnapshot};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +19,12 @@ use std::time::Duration;
 struct HookPayload {
     conversation_id: Option<String>,
     workspace_paths: Option<Vec<String>>,
+    #[serde(default)]
+    parent_conversation_id: Option<String>,
+    #[serde(default)]
+    is_subagent: Option<bool>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 fn read_stdin_payload() -> HookPayload {
@@ -55,6 +61,59 @@ fn effective_cascade<'a>(
 ) -> Option<&'a str> {
     [recorded, payload.conversation_id.as_deref(), env]
         .into_iter().flatten().find(|s| oab_protocol::compat::valid_native_id(s))
+}
+
+fn antigravity_brain_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("ANTIGRAVITY_BRAIN_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(app_data) = std::env::var("ANTIGRAVITY_APP_DATA_DIR") {
+        let trimmed = app_data.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("brain"));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity").join("brain"))
+}
+
+fn is_explicit_top_level_conversation(payload: &HookPayload, cid: &str) -> bool {
+    if payload.parent_conversation_id.is_some()
+        || payload.is_subagent == Some(true)
+        || payload.source.as_deref() == Some("SYSTEM_SDK")
+    {
+        return false;
+    }
+    let Some(brain_dir) = antigravity_brain_dir() else {
+        return true;
+    };
+    let transcript = brain_dir
+        .join(cid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return true;
+    };
+    let mut reader = BufReader::new(file.take(8192));
+    let mut first_line = String::new();
+    if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
+        return true;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&first_line) else {
+        return true;
+    };
+    let source = v.get("source").and_then(Value::as_str);
+    let kind = v.get("type").and_then(Value::as_str);
+    if source == Some("SYSTEM_SDK") {
+        return false;
+    }
+    if source == Some("USER_EXPLICIT") || kind == Some("USER_INPUT") {
+        return true;
+    }
+    true
 }
 
 fn record_agy_conversation(
@@ -98,6 +157,11 @@ fn record_agy_conversation(
     let Some(cid) = cascade_id else {
         return (false, Some(pid), None);
     };
+
+    if !is_explicit_top_level_conversation(payload, &cid) {
+        let _ = remove_agy_session(pid, &cid, &runtime_dir);
+        return (false, Some(pid), None);
+    }
 
     let prev_rec = read_agy_session_record(pid, &cid, &runtime_dir);
     let project_path = project_override
@@ -523,5 +587,90 @@ mod tests {
         let reason = out["reason"].as_str().unwrap();
         assert!(reason.contains("reviewer"));
         assert!(reason.contains("antigravity attach"));
+    }
+
+    #[test]
+    fn top_level_filtering_rejects_system_sdk_and_keeps_user_explicit() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let brain = tempfile::tempdir().unwrap();
+        std::env::set_var("ANTIGRAVITY_BRAIN_DIR", brain.path());
+
+        let write_first_line = |cid: &str, line: &str| {
+            let logs = brain.path().join(cid).join(".system_generated").join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("transcript.jsonl"), format!("{line}\n")).unwrap();
+        };
+
+        // 1. SYSTEM_SDK on line 1 is rejected even with a normal-looking conversation ID.
+        write_first_line(
+            "normal-cid-1",
+            r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM_SDK","text":"subagent task"}"#,
+        );
+        assert!(!is_explicit_top_level_conversation(
+            &HookPayload::default(),
+            "normal-cid-1"
+        ));
+
+        // 2. USER_EXPLICIT on line 1 is accepted.
+        write_first_line(
+            "normal-cid-2",
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","text":"hello"}"#,
+        );
+        assert!(is_explicit_top_level_conversation(
+            &HookPayload::default(),
+            "normal-cid-2"
+        ));
+
+        // 3. Payload subagent markers are rejected even without a transcript.
+        assert!(!is_explicit_top_level_conversation(
+            &HookPayload {
+                parent_conversation_id: Some("parent-1".into()),
+                ..HookPayload::default()
+            },
+            "no-transcript-cid"
+        ));
+        assert!(!is_explicit_top_level_conversation(
+            &HookPayload {
+                is_subagent: Some(true),
+                ..HookPayload::default()
+            },
+            "no-transcript-cid"
+        ));
+        assert!(!is_explicit_top_level_conversation(
+            &HookPayload {
+                source: Some("SYSTEM_SDK".into()),
+                ..HookPayload::default()
+            },
+            "no-transcript-cid"
+        ));
+
+        // 4. Stop hook / remove_agy_session does not delete normal sessions; only verified subagent sidecars are removed.
+        let runtime = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let owner = oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap();
+        let normal_rec = AgySessionRecord {
+            owner: owner.clone(),
+            cascade_id: "normal-cid-2".into(),
+            project_path: None,
+            title: None,
+            last_seen_at: 100,
+        };
+        let subagent_rec = AgySessionRecord {
+            owner,
+            cascade_id: "normal-cid-1".into(),
+            project_path: None,
+            title: None,
+            last_seen_at: 100,
+        };
+        upsert_agy_session(pid, &normal_rec, runtime.path()).unwrap();
+        upsert_agy_session(pid, &subagent_rec, runtime.path()).unwrap();
+        assert!(read_agy_session_record(pid, "normal-cid-2", runtime.path()).is_some());
+        assert!(read_agy_session_record(pid, "normal-cid-1", runtime.path()).is_some());
+        remove_agy_session(pid, "normal-cid-1", runtime.path()).unwrap();
+        assert!(read_agy_session_record(pid, "normal-cid-1", runtime.path()).is_none());
+        assert!(read_agy_session_record(pid, "normal-cid-2", runtime.path()).is_some());
+
+        std::env::remove_var("ANTIGRAVITY_BRAIN_DIR");
     }
 }

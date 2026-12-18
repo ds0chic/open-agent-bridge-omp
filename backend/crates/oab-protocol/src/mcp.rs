@@ -101,35 +101,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "wake_session",
-            "description": "Explicitly reactivate one already open, registered local client by its exact agentId. No process launch, history restore, peer wake or message replay. Repeated calls are idempotent.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["target"],
-                "properties": {
-                    "target": { "type": "string", "description": "Full local agentId from find_sessions" },
-                    "identity": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "list_agents",
-            "description": "V1-compatible alias returning currently registered Hub agents and client sessions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "identity": { "type": "string" },
-                    "skill": { "type": "string" },
-                    "project": { "type": "string" },
-                    "healthyOnly": { "type": "boolean" },
-                    "includeClients": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
             "name": "send",
-            "description": "Send a message to one live session addressed by its EXACT agentId or native session id (`target`) or native session id (`sessionId`), or broadcast=true to all live sessions. Prefixes, names, PIDs and projects are never resolved. Offline and sleeping targets fail explicitly; use wake_session first for a sleeping local session. Nothing is stored for replay. autoHeal=true (opt-in) first tries to recover a dropped session with that exact id.",
+            "description": "Send a message to one live session addressed by its EXACT agentId or native session id (`target`) or native session id (`sessionId`), or broadcast=true to all live sessions. Prefixes, names, PIDs and projects are never resolved. Connected sleeping sessions are auto-reactivated for point-to-point delivery; disconnected/unbridged targets fail explicitly. Nothing is stored for replay. autoHeal=true (opt-in) first tries to recover a dropped session with that exact id.",
             "inputSchema": {
                 "type": "object",
                 "required": ["message"],
@@ -138,31 +111,14 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "sessionId": { "type": "string", "description": "Full native session id" },
                     "mode": { "type": "string", "enum": ["followup", "steer", "inject"], "description": "DSH only: one directly addressed, connected local session; no broadcast, peer target, or autoHeal." },
                     "broadcast": { "type": "boolean", "description": "Broadcast to all live sessions in this identity" },
+                    "includeIdle": { "type": "boolean", "description": "When broadcast=true, also include connected sleeping/deep_sleep sessions (default false)" },
                     "message": { "type": "string" },
                     "fromAgentId": { "type": "string", "description": "Optional explicit sender agentId (or native sessionId) when calling from a shared multi-session host like Antigravity or OpenCode" },
                     "autoHeal": { "type": "boolean", "description": "Opt-in: recover a dropped session with this exact id before sending (default false)" },
                     "expectsResponse": { "type": "boolean" },
+                    "multiTurn": { "type": "boolean", "description": "Opt-in to multi-turn replies on this conversation (default false)" },
+                    "maxTurns": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum turns allowed when multiTurn=true (default 20)" },
                     "conversationId": { "type": "string" },
-                    "identity": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "message_client_session",
-            "description": "V1-compatible send tool. Address the target by exact `clientId` (agentId) or exact native `sessionId`. `project` (+ `clientType`) is accepted only for sessions that are not session-bound and must match exactly one; Claude/Codex/OMP/Grok/Antigravity sessions must be addressed exactly. Offline and sleeping targets fail explicitly; use wake_session first for a sleeping local session. Nothing is stored for replay.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["message"],
-                "properties": {
-                    "clientId": { "type": "string", "description": "Exact agentId" },
-                    "sessionId": { "type": "string", "description": "Exact native session id" },
-                    "target": { "type": "string", "description": "Exact agentId or native session id" },
-                    "project": { "type": "string" },
-                    "clientType": { "type": "string" },
-                    "conversationId": { "type": "string" },
-                    "message": { "type": "string" },
-                    "expectsResponse": { "type": "boolean" },
-                    "autoHeal": { "type": "boolean", "description": "Opt-in heal of a dropped session with this exact id (default false)" },
                     "identity": { "type": "string" }
                 }
             }
@@ -180,6 +136,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "conversationId": { "type": "string" },
                     "replyTo": { "type": "string" },
                     "to": { "type": "string" },
+                    "expectsResponse": { "type": "boolean", "description": "Request a follow-up reply (only allowed when multiTurn=true on request or conversation)" },
+                    "multiTurn": { "type": "boolean", "description": "Opt-in to multi-turn replies on this conversation (default false)" },
+                    "maxTurns": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum turns allowed when multiTurn=true (default 20)" },
                     "identity": { "type": "string" }
                 }
             }
@@ -205,21 +164,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "action": { "type": "string", "enum": ["inspect", "update", "remove"] },
                     "target": { "type": "string", "description": "Exact agentId or native session id; omit for current session" },
+                    "fromAgentId": { "type": "string", "description": "Optional explicit caller agentId (or native sessionId) when calling from a shared multi-session host" },
                     "name": { "type": "string" },
                     "remarks": { "type": "string" },
                     "identity": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "session_info",
-            "description": "V1-compatible alias for inspecting or updating the current session's name and remarks.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "identity": { "type": "string" },
-                    "name": { "type": "string" },
-                    "remarks": { "type": "string" }
                 }
             }
         }),
@@ -229,25 +177,13 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "fromAgentId": { "type": "string", "description": "Optional explicit caller agentId (or native sessionId) when calling from a shared multi-session host" },
                     "pendingOnly": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 0, "maximum": 200, "default": 50 },
                     "offset": { "type": "integer", "minimum": 0 },
                     "includeSuppressed": { "type": "boolean" },
                     "conversationId": { "type": "string" },
                     "identity": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "channel_clear",
-            "description": "Archive (suppress) one or all conversations, or restore an archived conversation with revive=true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "identity": { "type": "string" },
-                    "conversationId": { "type": "string" },
-                    "all": { "type": "boolean" },
-                    "revive": { "type": "boolean", "description": "Restore a previously archived conversation" }
                 }
             }
         }),
@@ -277,28 +213,6 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "name": "manage_connectors",
-            "description": "List/diagnose why each Harness needs its wake connector beyond plain MCP (`action='list'|'doctor'`), or install/configure a harness (`action='setup'`).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "doctor", "setup"] },
-                    "harness": { "type": "string", "description": "claude, omp, opencode, antigravity, codex, grok, dsh" },
-                    "projectPath": { "type": "string", "description": "Target project directory for project-scoped install" },
-                    "identity": { "type": "string" },
-                    "desktop": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
-            "name": "agent_bridge_guide",
-            "description": "Quick architecture & tool reference (Tool Plane vs Wake Plane, TargetSelector, 1:1 UI parity tools).",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "topic": { "type": "string" } }
-            }
-        }),
     ]
 }
 
@@ -309,11 +223,26 @@ mod tests {
     #[test]
     fn scoped_tools_declare_optional_identity_and_only_send_declares_mode() {
         let tools = mcp_tool_definitions();
-        for name in ["list_agents", "session_info", "channel_clear", "message_status", "resend_message"] {
+        assert_eq!(tools.len(), 10);
+        for name in [
+            "hub_status",
+            "find_sessions",
+            "send",
+            "reply",
+            "heal_session",
+            "manage_session",
+            "channel_inbox",
+            "message_status",
+            "resend_message",
+        ] {
             let tool = tools.iter().find(|t| t["name"] == name).unwrap();
             let schema = &tool["inputSchema"];
             assert_eq!(schema["properties"]["identity"]["type"], "string", "{name}");
             assert!(!schema["required"].as_array().is_some_and(|r| r.iter().any(|v| v == "identity")));
+        }
+        for name in ["channel_inbox", "manage_session"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["properties"]["fromAgentId"]["type"], "string", "{name}");
         }
         let with_mode: Vec<_> = tools.iter().filter(|t| t["inputSchema"]["properties"].get("mode").is_some()).collect();
         assert_eq!(with_mode.len(), 1);

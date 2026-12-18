@@ -113,17 +113,6 @@ async fn idle_policy_real_registry_to_mcp_wake_to_direct_delivery() {
     assert_eq!(pick.len(), 1);
     assert_eq!(pick[0]["agentId"], AID);
     assert!(pick[0].get("processChain").is_none());
-    for target in [AID, SID] {
-        let body =
-            json!({"target":target,"identity":ID,"message":"must never replay","autoHeal":true});
-        let denied = mcp(&c, &base, "send", body).await;
-        assert_eq!(denied["isError"], true, "{denied}");
-        assert!(mcp_text(&denied).contains("wake_session"));
-    }
-    let denied = c.post(format!("{base}/channel/messages"))
-        .json(&json!({"identity":ID,"fromAgentId":"tester","toAgentId":AID,"content":"blocked compat"}))
-        .send().await.unwrap();
-    assert_eq!(denied.status().as_u16(), 409);
     let broadcast = c
         .post(format!("{base}/api/v1/send"))
         .json(&json!({"identity":ID,"message":"ignore sleepers","broadcast":true}))
@@ -291,16 +280,6 @@ async fn dsh_real_open_session_can_sleep_but_catalog_ownership_cannot_wake_it() 
     assert_eq!(filtered(&c, &base, "sleeping").await.len(), 1);
     assert!(wake(&c, &base, "historical").await["error"].is_string());
     assert_eq!(state.online_session_count_fast().await, 0);
-    assert_eq!(
-        mcp(
-            &c,
-            &base,
-            "send",
-            json!({"identity":ID,"target":id,"message":"blocked"})
-        )
-        .await["isError"],
-        true
-    );
     assert_eq!(wake(&c, &base, id).await["changed"], true);
     assert_eq!(state.online_session_count_fast().await, 1);
     let send = mcp(
@@ -524,12 +503,6 @@ async fn sleeping_replies_retries_and_legacy_broadcast_do_not_auto_wake() {
         .as_mut()
         .unwrap()
         .last_activity_at = now_ms() - AGE;
-    let (status, reason) = post_status(&c,format!("{base}/api/v1/reply"),json!({
-        "fromAgentId":"operator", "identity":ID, "agentId":AID,
-        "replyTo":original["messageId"], "conversationId":original["conversationId"],"message":"blocked"
-    })).await;
-    assert_eq!(status, 409, "{reason}");
-    assert!(reason.to_string().contains("wake_session"), "{reason}");
     let result = state.resend(conv, retry_id, Some(ID)).await;
     assert!(result.is_err());
     assert_eq!(
@@ -541,6 +514,31 @@ async fn sleeping_replies_retries_and_legacy_broadcast_do_not_auto_wake() {
             .attempt_count,
         Some(1)
     );
+    let (status, reply_body) = post_status(&c,format!("{base}/api/v1/reply"),json!({
+        "fromAgentId":"operator", "identity":ID, "agentId":AID,
+        "replyTo":original["messageId"], "conversationId":original["conversationId"],"message":"auto wakes"
+    })).await;
+    assert_eq!(status, 201, "{reply_body}");
+    assert_eq!(reply_body["woke"], true, "{reply_body}");
+    next(&mut sleeping, "channel.message").await;
+    state
+        .registry.write().await.agents
+        .get_mut(AID)
+        .unwrap()
+        .lifecycle
+        .as_mut()
+        .unwrap()
+        .last_activity_at = now_ms() - AGE;
+    state.store.mark_dormant(ID, "claude", SID, AGE).unwrap();
+    state
+        .registry.write().await.agents
+        .get_mut(AID)
+        .unwrap()
+        .lifecycle = Some(oab_protocol::api::SessionLifecycle {
+            state: oab_protocol::api::LifecycleState::Sleeping,
+            last_activity_at: now_ms() - AGE,
+            wakeable: true,
+        });
     let actor = "client-codex-other";
     register(&c, &base, actor, "codex", "second-sid", ID).await;
     let mut ready = client_ws(&base, &[actor]).await;
@@ -585,14 +583,7 @@ async fn rollback_after_first_observation_and_database_reopen_cannot_clear_eithe
     state
         .test_activity_clock
         .store(first + 180 * 60 * 1000, Ordering::Relaxed);
-    let denied = mcp(
-        &c,
-        &base,
-        "send",
-        json!({"identity":ID,"target":AID,"message":"blocked"}),
-    )
-    .await;
-    assert_eq!(denied["isError"], true);
+    assert_eq!(filtered(&c, &base, "sleeping").await.len(), 1);
     state
         .test_activity_clock
         .store(first - 1000, Ordering::Relaxed);

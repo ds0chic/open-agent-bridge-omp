@@ -1,9 +1,11 @@
+mod controls;
 mod dsh_inbox;
 mod migration;
 mod requests;
 mod receipts;
 mod message_status;
 
+pub use controls::ConversationControl;
 pub use message_status::{classify_message_status, compute_message_status, MessageReceipts};
 pub use migration::{schema_version, SCHEMA_VERSION};
 pub use requests::{ClientRequest, DeliveryBinding, RequestConflict};

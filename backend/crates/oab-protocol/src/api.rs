@@ -225,6 +225,12 @@ pub struct SendRequest {
     pub identity: Option<String>,
     pub expects_response: Option<bool>,
     pub auto_heal: Option<bool>,
+    #[serde(default)]
+    pub multi_turn: Option<bool>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub include_idle: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -238,6 +244,12 @@ pub struct ReplyRequest {
     pub reply_to: Option<String>,
     pub to: Option<String>,
     pub identity: Option<String>,
+    #[serde(default)]
+    pub expects_response: Option<bool>,
+    #[serde(default)]
+    pub multi_turn: Option<bool>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

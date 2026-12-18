@@ -419,7 +419,6 @@ impl BridgeRuntime {
             let requires_caller = matches!(
                 tool_name,
                 "send"
-                    | "ask"
                     | "reply"
                     | "message_client_session"
                     | "wake_session"
@@ -822,7 +821,6 @@ fn stdio_mcp_tool_definitions() -> Vec<Value> {
             tool["name"].as_str(),
             Some(
                 "send"
-                    | "ask"
                     | "reply"
                     | "message_client_session"
                     | "wake_session"
@@ -901,6 +899,98 @@ mod stdio_fix_tests {
             assert_eq!(result["isError"], true);
             assert!(result["content"][0]["text"].as_str().unwrap().contains("superseded"));
         }
+        assert!(listener.accept().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn binding_changes_update_ws_in_place_without_reconnecting() {
+        let listener = tests::mock().await;
+        let rt = tests::runtime(&listener);
+        let mut route1 = (*tests::routes()).clone();
+        route1.sessions.remove("b");
+        rt.bindings.send_replace(Arc::new(route1));
+
+        let (dispatcher, _jobs, _receipts) = delivery::Dispatcher::new();
+        let peer = async {
+            let req = tests::Request::take(&listener, "POST /agents/register").await;
+            let body = req.body.clone();
+            req.reply("201 Created", &body).await;
+
+            // Only one TCP accept / WS handshake for the entire lifetime.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let claim1: Value = serde_json::from_str(
+                &ws.next().await.unwrap().unwrap().into_text().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(claim1["type"], "identify_sessions");
+            let epoch1 = claim1["sessionEpoch"].as_u64().unwrap();
+            ws.send(WsMsg::Text(
+                json!({
+                    "type": "identified_sessions",
+                    "sessionEpoch": epoch1,
+                    "instanceId": "hub-1",
+                    "sessionToken": "tok-1",
+                    "agentIds": ["a"],
+                    "agentId": "a"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for active connection to publish, then add session "b".
+            let mut active = rt.active.subscribe();
+            while active.borrow().is_none() {
+                active.changed().await.unwrap();
+            }
+            rt.bindings.send_replace(tests::routes());
+
+            // Both sessions register via HTTP, then identify_sessions arrives on the SAME WS.
+            for _ in 0..2 {
+                let req = tests::Request::take(&listener, "POST /agents/register").await;
+                let body = req.body.clone();
+                req.reply("201 Created", &body).await;
+            }
+            let claim2: Value = serde_json::from_str(
+                &ws.next().await.unwrap().unwrap().into_text().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(claim2["type"], "identify_sessions");
+            let epoch2 = claim2["sessionEpoch"].as_u64().unwrap();
+            assert!(epoch2 > epoch1);
+            let mut ids: Vec<String> = serde_json::from_value(claim2["agentIds"].clone()).unwrap();
+            ids.sort();
+            assert_eq!(ids, vec!["a", "b"]);
+            ws.send(WsMsg::Text(
+                json!({
+                    "type": "identified_sessions",
+                    "sessionEpoch": epoch2,
+                    "instanceId": "hub-1",
+                    "sessionToken": "tok-2",
+                    "agentIds": ["a", "b"],
+                    "agentId": "a"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            while active.borrow().as_ref().is_none_or(|c| c.epoch != epoch2) {
+                active.changed().await.unwrap();
+            }
+            ws.send(WsMsg::Text(json!({"type": "superseded"}).to_string().into()))
+                .await
+                .unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(rt.socket_loop(&dispatcher), peer);
+        })
+        .await
+        .unwrap();
         assert!(listener.accept().now_or_never().is_none());
     }
 }

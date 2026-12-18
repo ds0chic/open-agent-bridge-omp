@@ -2,6 +2,7 @@
 //! Every test runs against an isolated in-process server with a temporary SQLite store and
 //! never calls discovery, heal or gc on the host machine.
 
+mod batch2;
 mod lifecycle;
 mod v4;
 
@@ -128,8 +129,11 @@ async fn rc1_message_client_session_delivers_by_exact_session_id() {
         .json()
         .await
         .unwrap();
-    let mcs = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_client_session").unwrap();
-    assert!(mcs["inputSchema"]["properties"]["sessionId"].is_object());
+    assert!(tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != "message_client_session"));
 }
 
 /// RC-1 (OPUS-05, audit D2): prefixes, short ids, names, harness aliases and project

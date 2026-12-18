@@ -38,6 +38,14 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/v1/conversations/{id}/revive",
             post(handle_revive_conv),
         )
+        .route(
+            "/api/v1/conversations/{id}/pause",
+            post(handle_pause_conv),
+        )
+        .route(
+            "/api/v1/conversations/{id}/resume",
+            post(handle_resume_conv),
+        )
         // V2 legacy aliases for smooth cutover
         .route("/v2/discover", get(handle_list_sessions))
         .route("/v2/send", post(handle_send))
@@ -508,6 +516,38 @@ async fn handle_revive_conv(
     {
         Ok(true) => Json(json!({ "revived": true })).into_response(),
         Ok(false) => not_found("Conversation not suppressed"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn handle_pause_conv(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<ConvQuery>,
+) -> Response {
+    let identity = q.identity.as_deref().unwrap_or("global").to_string();
+    match state
+        .db(move |db| db.set_conversation_paused(&id, &identity, true))
+        .await
+    {
+        Ok(true) => Json(json!({ "paused": true })).into_response(),
+        Ok(false) => not_found("Conversation not found"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn handle_resume_conv(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<ConvQuery>,
+) -> Response {
+    let identity = q.identity.as_deref().unwrap_or("global").to_string();
+    match state
+        .db(move |db| db.set_conversation_paused(&id, &identity, false))
+        .await
+    {
+        Ok(true) => Json(json!({ "resumed": true, "paused": false })).into_response(),
+        Ok(false) => not_found("Conversation not found"),
         Err(e) => internal(e),
     }
 }

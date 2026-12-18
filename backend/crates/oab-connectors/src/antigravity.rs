@@ -163,15 +163,45 @@ pub fn read_agy_session_record(
     Some(parsed)
 }
 
+fn agy_session_lock_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(format!("agy-session-{agy_pid}.lock"))
+}
+
+fn lock_agy_sessions(agy_pid: u32, runtime_dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(runtime_dir)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(agy_session_lock_path(agy_pid, runtime_dir))?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
 pub fn upsert_agy_session(
     agy_pid: u32,
     rec: &AgySessionRecord,
     runtime_dir: &Path,
 ) -> std::io::Result<()> {
+    let _lock = lock_agy_sessions(agy_pid, runtime_dir)?;
     let path = agy_session_record_path(agy_pid, &rec.cascade_id, runtime_dir);
     oab_sys::private_file::replace(&path, &serde_json::to_vec(rec)?)?;
     prune_excess_agy_sessions(agy_pid, &rec.cascade_id, runtime_dir);
     Ok(())
+}
+
+pub fn remove_agy_session(
+    agy_pid: u32,
+    cascade_id: &str,
+    runtime_dir: &Path,
+) -> std::io::Result<()> {
+    let _lock = lock_agy_sessions(agy_pid, runtime_dir)?;
+    let path = agy_session_record_path(agy_pid, cascade_id, runtime_dir);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn prune_excess_agy_sessions(agy_pid: u32, keep_cascade_id: &str, runtime_dir: &Path) {

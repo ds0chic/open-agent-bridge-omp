@@ -119,11 +119,23 @@ pub(crate) enum Submission {
 
 impl Submission {
     fn direct(message: &ChannelMessage, peer: Option<&str>, state: ChannelDeliveryState) -> Self {
+        Self::direct_with_woke(message, peer, state, false)
+    }
+
+    fn direct_with_woke(
+        message: &ChannelMessage,
+        peer: Option<&str>,
+        state: ChannelDeliveryState,
+        woke: bool,
+    ) -> Self {
         let mut body = json!({
             "ok": true, "targetAgentId": message.to_agent_id, "message": message
         });
         if let Some(peer) = peer {
             body["peerId"] = json!(peer);
+        }
+        if woke {
+            body["woke"] = json!(true);
         }
         Self::Direct { body, state }
     }
@@ -191,6 +203,7 @@ pub struct AppState {
     backend_base_url: std::sync::OnceLock<String>,
     pub isolated_dirs: Option<PathBuf>,
     pub tailscale: Arc<TailscaleManager>,
+    conv_rate_limiter: std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<i64>>>,
 }
 
 impl AppState {
@@ -264,6 +277,7 @@ impl AppState {
             backend_base_url: std::sync::OnceLock::new(),
             isolated_dirs,
             tailscale,
+            conv_rate_limiter: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1044,15 +1058,39 @@ impl AppState {
         id: Option<&str>,
         identity: &str,
     ) -> Result<Route, (StatusCode, String)> {
+        self.checked_route_for_delivery(id, identity)
+            .await
+            .map(|(route, _)| route)
+    }
+
+    pub(crate) async fn checked_route_for_delivery(
+        &self,
+        id: Option<&str>,
+        identity: &str,
+    ) -> Result<(Route, bool), (StatusCode, String)> {
         let route = self.registered_route(id).await;
+        let Some(target_id) = id else {
+            return Ok((route, false));
+        };
+        if let Some((peer, inner)) = parse_peer_target(target_id) {
+            let self_pid = self.tailscale.self_peer_id().await;
+            if peer == "local" || self_pid.as_deref() == Some(peer) {
+                return Box::pin(self.checked_route_for_delivery(Some(inner), identity)).await;
+            }
+            if let Err((_, msg)) = self.tailscale.resolve_ready_peer(peer, false).await {
+                return Err((StatusCode::CONFLICT, msg));
+            }
+            return Ok((route, false));
+        }
         if let Some(err) = self
-            .offline_target_error(id, identity)
+            .transport_error(target_id, identity)
             .await
             .map_err(internal_error)?
         {
             return Err((StatusCode::CONFLICT, err));
         }
-        Ok(route)
+        let woke = self.auto_reactivate_for_delivery(target_id, identity).await?;
+        Ok((route, woke))
     }
 
     /// Deliver a targeted channel message on the target's own WS connection only (RC-6),
@@ -1558,6 +1596,7 @@ impl AppState {
         &self,
         identity: &str,
         from_id: &str,
+        include_idle: bool,
     ) -> anyhow::Result<Vec<(DiscoveredSession, Route)>> {
         // Use the exact same registry snapshot as discovery, including legacy agents.
         let (sessions, live) = self.session_inventory(identity).await?;
@@ -1570,7 +1609,7 @@ impl AppState {
             .filter_map(|item| {
                 let id = item.agent_id.as_deref()?;
                 if id == from_id
-                    || item.lifecycle.is_some_and(|l| l.state != LifecycleState::Active)
+                    || (!include_idle && item.lifecycle.is_some_and(|l| l.state != LifecycleState::Active))
                     || !matches!(
                         item.bridge_state,
                         BridgeState::Online | BridgeState::SurrogateOnline
@@ -1582,6 +1621,167 @@ impl AppState {
                 Some((item, route))
             })
             .collect())
+    }
+
+    fn default_max_turns() -> u32 {
+        std::env::var("OAB_DEFAULT_MAX_TURNS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(20)
+            .clamp(1, 200)
+    }
+
+    fn conv_rate_limit_config() -> (usize, i64) {
+        let limit = std::env::var("OAB_CONV_RATE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(12)
+            .max(1);
+        let window_secs = std::env::var("OAB_CONV_RATE_WINDOW_SECS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(60)
+            .max(1);
+        (limit, window_secs)
+    }
+
+    fn check_conv_rate_limit(&self, identity: &str, conv_id: &str) -> Result<(), (StatusCode, String)> {
+        let (limit, window_secs) = Self::conv_rate_limit_config();
+        let now = now_ms();
+        let cutoff = now - window_secs * 1000;
+        let mut map = self.conv_rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, timestamps| {
+            while timestamps.front().is_some_and(|&ts| ts < cutoff) {
+                timestamps.pop_front();
+            }
+            !timestamps.is_empty()
+        });
+        let deque = map
+            .entry((identity.to_string(), conv_id.to_string()))
+            .or_default();
+        if deque.len() >= limit {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Conversation `{conv_id}` exceeded rate limit ({limit} messages per {window_secs}s)."),
+            ));
+        }
+        deque.push_back(now);
+        Ok(())
+    }
+
+    async fn enforce_conversation_guardrails(
+        &self,
+        conv_id: &str,
+        identity: &str,
+        req_multi_turn: Option<bool>,
+        req_max_turns: Option<u32>,
+    ) -> Result<bool, (StatusCode, String)> {
+        let cid = conv_id.to_string();
+        let ident = identity.to_string();
+        let ctrl = self
+            .db(move |db| db.get_conversation_control(&cid, &ident))
+            .await
+            .map_err(internal_error)?;
+        if ctrl.as_ref().is_some_and(|c| c.paused) {
+            return Err((
+                StatusCode::CONFLICT,
+                "Conversation is paused; resume it before sending.".into(),
+            ));
+        }
+        let is_multi_turn = req_multi_turn == Some(true) || ctrl.as_ref().is_some_and(|c| c.multi_turn);
+        if !is_multi_turn {
+            return Ok(false);
+        }
+        let effective_max = req_max_turns
+            .map(|m| m.clamp(1, 200))
+            .unwrap_or_else(|| {
+                ctrl.as_ref()
+                    .map(|c| c.max_turns)
+                    .unwrap_or_else(Self::default_max_turns)
+                    .clamp(1, 200)
+            });
+        if ctrl.as_ref().is_some_and(|c| c.turn_count >= effective_max) {
+            let cid = conv_id.to_string();
+            let ident = identity.to_string();
+            let _ = self.db(move |db| db.set_conversation_paused(&cid, &ident, true)).await;
+            return Err((
+                StatusCode::CONFLICT,
+                "Conversation reached maxTurns limit; paused.".into(),
+            ));
+        }
+        if ctrl.is_none() || req_multi_turn == Some(true) || req_max_turns.is_some() {
+            let cid = conv_id.to_string();
+            let ident = identity.to_string();
+            self.db(move |db| db.upsert_conversation_control(&cid, &ident, true, effective_max))
+                .await
+                .map_err(store_write_error)?;
+        }
+        self.check_conv_rate_limit(identity, conv_id)?;
+        Ok(true)
+    }
+
+    async fn record_conversation_turn(&self, conv_id: &str, identity: &str) {
+        let cid = conv_id.to_string();
+        let ident = identity.to_string();
+        if let Err(e) = self
+            .db(move |db| db.increment_conversation_turn(&cid, &ident))
+            .await
+        {
+            tracing::warn!("failed to increment conversation turn for {conv_id}: {e}");
+        }
+    }
+
+    async fn scoped_missing_target_candidates(&self, identity: &str) -> Vec<String> {
+        let agents = self.observed_agents().await;
+        let mut live_list: Vec<String> = Vec::new();
+        for entry in agents.values() {
+            let reg = &entry.registration;
+            if reg.identity.as_deref().unwrap_or("global") != identity || !entry.healthy {
+                continue;
+            }
+            if reg.entry_type.as_deref() == Some("client") {
+                if reg.session.as_ref().is_none_or(|s| s.id.is_empty())
+                    || reg.session_status.as_deref() == Some("unbound")
+                {
+                    continue;
+                }
+                if reg.url == "dsh://ws" {
+                    if self.live_dsh_owner(&reg.agent_id, identity).await.is_none() {
+                        continue;
+                    }
+                } else if reg.url == SURROGATE_URL {
+                    if !matches!(self.surrogate_liveness(&reg.agent_id).await, Some(Ok(()))) {
+                        continue;
+                    }
+                } else if now_ms() - entry.last_heartbeat > 60_000
+                    || !self.is_agent_ws_live(&reg.agent_id).await
+                {
+                    continue;
+                }
+            }
+            let sid_seed = reg
+                .session
+                .as_ref()
+                .map(|s| s.id.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&reg.agent_id);
+            let short_id = oab_protocol::compat::short_id_of(sid_seed);
+            let harness = reg
+                .session
+                .as_ref()
+                .map(|s| s.client.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| reg.client_info.as_ref().map(|c| c.client_name.as_str()))
+                .unwrap_or("unknown");
+            live_list.push(format!(
+                "- {} (#{}, name={}, harness={})",
+                reg.agent_id, short_id, reg.name, harness
+            ));
+            if live_list.len() >= 10 {
+                break;
+            }
+        }
+        live_list
     }
 
     pub async fn send_v2(
@@ -1615,8 +1815,9 @@ impl AppState {
                 .from_agent_id
                 .clone()
                 .unwrap_or_else(|| "oab-panel".into());
+            let include_idle = req.include_idle.unwrap_or(false);
             let targets = self
-                .broadcast_targets(identity, &from_id)
+                .broadcast_targets(identity, &from_id, include_idle)
                 .await
                 .map_err(internal_error)?;
             if targets.is_empty() {
@@ -1624,6 +1825,15 @@ impl AppState {
                     StatusCode::CONFLICT,
                     format!("No live sessions available in identity `{identity}` for broadcast."),
                 ));
+            }
+            if include_idle {
+                for (item, _) in &targets {
+                    if item.lifecycle.is_some_and(|l| l.state != LifecycleState::Active) {
+                        if let Some(aid) = item.agent_id.as_deref() {
+                            let _ = self.auto_reactivate_for_delivery(aid, identity).await?;
+                        }
+                    }
+                }
             }
             let mut messages = Vec::with_capacity(targets.len());
             for (item, route) in targets {
@@ -1686,7 +1896,7 @@ impl AppState {
                 .await;
         }
 
-        let (to_agent_id, target_native_sid, route) = self
+        let (to_agent_id, target_native_sid, route, woke) = self
             .resolve_send_target(
                 req.target.as_deref(),
                 req.session_id.as_deref(),
@@ -1708,9 +1918,12 @@ impl AppState {
         let conv_id = req
             .conversation_id
             .unwrap_or_else(|| deterministic_conv_id(&from_agent_id, &to_agent_id));
+        let multi_turn = self
+            .enforce_conversation_guardrails(&conv_id, identity, req.multi_turn, req.max_turns)
+            .await?;
 
         let msg = ChannelMessage {
-            conversation_id: conv_id,
+            conversation_id: conv_id.clone(),
             message_id: Uuid::new_v4().to_string(),
             reply_to: None,
             from_agent_id,
@@ -1731,8 +1944,11 @@ impl AppState {
         let (saved, created) = self.db(move |db|
             db.create_routed_message_once(msg,Some(route),request.as_ref())).await.map_err(store_write_error)?;
         if !created { return self.replayed(&saved).await; }
+        if multi_turn {
+            self.record_conversation_turn(&conv_id, identity).await;
+        }
         let state = self.dispatch_with_receipt(&saved,route).await.map_err(internal_error)?;
-        Ok(Submission::direct(&saved, None, state))
+        Ok(Submission::direct_with_woke(&saved, None, state, woke))
     }
 
     /// Resolve a single send target by EXACT agentId or native session id among the
@@ -1745,7 +1961,7 @@ impl AppState {
         session_id: Option<&str>,
         auto_heal: bool,
         identity: &str,
-    ) -> Result<(String, Option<String>, Route), (StatusCode, String)> {
+    ) -> Result<(String, Option<String>, Route, bool), (StatusCode, String)> {
         let (query, session_only) = match (target, session_id) {
             (Some(_), Some(_)) => {
                 return Err((
@@ -1790,26 +2006,35 @@ impl AppState {
         let offline = match matches.first() {
             Some(entry) => {
                 let aid = entry.registration.agent_id.clone();
-                match self.offline_target_error(Some(&aid), identity).await.map_err(internal_error)? {
+                match self.transport_error(&aid, identity).await.map_err(internal_error)? {
                     None => {
+                        let woke = self.auto_reactivate_for_delivery(&aid, identity).await?;
                         let sid = entry
                             .registration
                             .session
                             .as_ref()
                             .map(|s| s.id.clone())
                             .filter(|s| !s.is_empty());
-                        return Ok((aid, sid, self.route_for(entry)));
+                        return Ok((aid, sid, self.route_for(entry), woke));
                     }
-                    Some(err) if asleep(entry) || entry.registration.url == SURROGATE_URL => {
+                    Some(err) if entry.registration.url == SURROGATE_URL => {
                         return Err((StatusCode::CONFLICT, err));
                     }
                     Some(err) => err,
                 }
             }
             None => {
-                format!(
+                let mut msg = format!(
                     "No live session in identity `{identity}` has agentId or native session id exactly `{query}`; the message was not stored. Prefixes, names, PIDs and projects are not resolved."
-                )
+                );
+                let candidates = self.scoped_missing_target_candidates(identity).await;
+                if !candidates.is_empty() {
+                    msg.push_str(&format!(
+                        "\nLive sessions in identity `{identity}`:\n{}",
+                        candidates.join("\n")
+                    ));
+                }
+                msg
             }
         };
         if !auto_heal {
@@ -1842,10 +2067,11 @@ impl AppState {
                 ),
             ));
         };
-        if let Some(err) = self.offline_target_error(Some(&aid), identity).await.map_err(internal_error)? {
+        if let Some(err) = self.transport_error(&aid, identity).await.map_err(internal_error)? {
             return Err((StatusCode::CONFLICT, err));
         }
-        Ok((aid, resolved.native_session_id, Route::NativeOnly))
+        let woke = self.auto_reactivate_for_delivery(&aid, identity).await?;
+        Ok((aid, resolved.native_session_id, Route::NativeOnly, woke))
     }
 
     /// `project` (+ `clientType`) addressing, kept only for clients that are not
@@ -2093,6 +2319,17 @@ impl AppState {
         };
         let original =
             self.check_reply_binding(&orig_id, &final_conv, &sender_id, req.from_agent_id.is_some(), identity).await?;
+        let multi_turn = self
+            .enforce_conversation_guardrails(&final_conv, identity, req.multi_turn, req.max_turns)
+            .await?;
+        if req.expects_response == Some(true) && !multi_turn {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "`expectsResponse=true` on reply requires `multiTurn=true` on the request or conversation.".into(),
+            ));
+        }
+        let expects_response = req.expects_response == Some(true) && multi_turn;
+
         let orig_sender_id = &original.from_agent_id;
         let original_attempt = original.attempt_count;
         if let Some(explicit_to) = to_agent_id.as_deref() {
@@ -2111,13 +2348,23 @@ impl AppState {
             let self_pid = self.tailscale.self_peer_id().await;
             if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
                 return self
-                    .reply_to_remote_peer(peer_slug, remote_inner, &original, req, request)
+                    .reply_to_remote_peer(
+                        peer_slug,
+                        remote_inner,
+                        &original,
+                        req,
+                        request,
+                        expects_response,
+                        multi_turn,
+                    )
                     .await;
             }
             target_id = remote_inner.to_string();
         }
 
-        let route = self.checked_route(Some(&target_id), identity).await?;
+        let (route, woke) = self
+            .checked_route_for_delivery(Some(&target_id), identity)
+            .await?;
 
         let msg = ChannelMessage {
             conversation_id: final_conv.clone(),
@@ -2131,15 +2378,15 @@ impl AppState {
             content: req.message,
             meta: None,
             created_at: now_ms(),
-            expires_at: None,
+            expires_at: expects_response.then(|| now_ms() + 300_000),
             attempt_count: Some(1),
             requires_ack: Some(true),
-            expects_response: Some(false),
+            expects_response: Some(expects_response),
             identity: Some(identity.to_string()),
         };
         let answered_ack = ChannelAck {
             refusal: None,
-            conversation_id: final_conv,
+            conversation_id: final_conv.clone(),
             message_id: orig_id,
             state: ChannelDeliveryState::Answered,
             actor_id: sender_id,
@@ -2152,12 +2399,15 @@ impl AppState {
             db.create_routed_reply_once(msg, answered_ack, Some(route),request.as_ref())).await
             .map_err(store_write_error)?;
         if !ack_created { return self.replayed(&saved).await; }
+        if multi_turn {
+            self.record_conversation_turn(&final_conv, identity).await;
+        }
         let state = self
             .dispatch_with_receipt(&saved, route)
             .await
             .map_err(internal_error)?;
         self.publish_ack(&saved_ack).await.map_err(internal_error)?;
-        Ok(Submission::direct(&saved, None, state))
+        Ok(Submission::direct_with_woke(&saved, None, state, woke))
     }
 
     /// A reply answers a message that exists in this conversation and identity, was
@@ -2565,6 +2815,9 @@ impl AppState {
         let conv_id = req
             .conversation_id
             .unwrap_or_else(|| deterministic_conv_id(&qualified_from, &provisional_to));
+        let multi_turn = self
+            .enforce_conversation_guardrails(&conv_id, identity, req.multi_turn, req.max_turns)
+            .await?;
         let msg_id = submissions::peer_message_id(&self_pid, request.as_ref());
         let from_name = req.from_agent_name.or_else(|| Some("oab".into()));
 
@@ -2615,6 +2868,9 @@ impl AppState {
             .map_err(store_write_error)?;
         if !created {
             return self.replayed(&saved).await;
+        }
+        if multi_turn {
+            self.record_conversation_turn(&conv_id, identity).await;
         }
 
         match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
@@ -2687,6 +2943,8 @@ impl AppState {
         original: &ChannelMessage,
         req: ReplyRequest,
         request: Option<ClientRequest>,
+        expects_response: bool,
+        multi_turn: bool,
     ) -> Result<Submission, (StatusCode, String)> {
         let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
             (
@@ -2721,10 +2979,10 @@ impl AppState {
             content: req.message,
             meta: None,
             created_at: now_ms(),
-            expires_at: None,
+            expires_at: expects_response.then(|| now_ms() + 300_000),
             attempt_count: Some(1),
             requires_ack: Some(true),
-            expects_response: Some(false),
+            expects_response: Some(expects_response),
             identity: Some(message_identity(original).to_owned()),
         };
         if let Some(key) = &request {
@@ -2741,7 +2999,7 @@ impl AppState {
             session_id: None,
             content: msg.content.clone(),
             mode: None,
-            expects_response: false,
+            expects_response,
             auto_heal: false,
             is_reply: true,
             reply_to: msg.reply_to.clone(),
@@ -2765,6 +3023,10 @@ impl AppState {
             .map_err(store_write_error)?;
         if !created {
             return self.replayed(&saved).await;
+        }
+        if multi_turn {
+            self.record_conversation_turn(&original.conversation_id, message_identity(original))
+                .await;
         }
 
         // The peer committed the reply before its success response. A
@@ -3038,8 +3300,11 @@ impl AppState {
         }
 
         let mut ev_rx = self.event_tx.subscribe();
+        let multi_turn = self
+            .enforce_conversation_guardrails(&req.conversation_id, identity, None, None)
+            .await?;
         if !req.is_reply {
-            let (resolved_to, target_sid, route) = self
+            let (resolved_to, target_sid, route, _) = self
                 .resolve_send_target(
                     req.target.as_deref(),
                     req.session_id.as_deref(),
@@ -3048,7 +3313,7 @@ impl AppState {
                 )
                 .await?;
             let msg = ChannelMessage {
-                conversation_id: req.conversation_id,
+                conversation_id: req.conversation_id.clone(),
                 message_id: req.message_id,
                 reply_to: None,
                 from_agent_id: qualified_from.clone(),
@@ -3075,6 +3340,9 @@ impl AppState {
                 check_peer_message_sender(&saved, &qualified_from)?;
                 let latest = self.stored_ack_for_attempt(&saved).await.map_err(internal_error)?;
                 return Ok(peer_replay_response(saved, latest));
+            }
+            if multi_turn {
+                self.record_conversation_turn(&req.conversation_id, identity).await;
             }
             let (st, det) = self
                 .dispatch_peer_inbound_and_await_ack(&saved, route, &mut ev_rx)
@@ -3142,7 +3410,10 @@ impl AppState {
                 }
             }
             let local_recipient = orig_local_sender;
-            let route = self.checked_route(Some(&local_recipient), identity).await?;
+            let (route, _) = self
+                .checked_route_for_delivery(Some(&local_recipient), identity)
+                .await?;
+            let reply_expects_response = req.expects_response && multi_turn;
 
             let reply_msg = ChannelMessage {
                 conversation_id: req.conversation_id.clone(),
@@ -3158,15 +3429,15 @@ impl AppState {
                 content: req.content,
                 meta: None,
                 created_at: now_ms(),
-                expires_at: None,
+                expires_at: reply_expects_response.then(|| now_ms() + 300_000),
                 attempt_count: Some(req.attempt_count.max(1)),
                 requires_ack: Some(true),
-                expects_response: Some(false),
+                expects_response: Some(reply_expects_response),
                 identity: Some(identity.to_string()),
             };
             let answered_ack = ChannelAck {
                 refusal: None,
-                conversation_id: req.conversation_id,
+                conversation_id: req.conversation_id.clone(),
                 message_id: orig_id,
                 state: ChannelDeliveryState::Answered,
                 actor_id: qualified_from,
@@ -3179,6 +3450,9 @@ impl AppState {
                 .map_err(store_write_error)?;
             if ack_created {
                 self.publish_ack(&saved_ack).await.map_err(internal_error)?;
+                if multi_turn {
+                    self.record_conversation_turn(&req.conversation_id, identity).await;
+                }
             }
 
             if !ack_created {
@@ -3666,13 +3940,13 @@ async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
         state.registry.write().await.agent_ws.insert(id.into(), conn);
     }
     let targets = state
-        .broadcast_targets("global", "oab-panel")
+        .broadcast_targets("global", "oab-panel", false)
         .await
         .unwrap();
     assert_eq!(targets.len(), 2);
     for (item, route) in targets {
         let id = item.agent_id.unwrap();
-        let (_, _, direct) = state
+        let (_, _, direct, _) = state
             .resolve_send_target(Some(&id), None, false, "global")
             .await
             .unwrap();

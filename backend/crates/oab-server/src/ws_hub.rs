@@ -110,18 +110,48 @@ impl Connection {
     async fn handle(&mut self, state: &AppState, mut frame: Value) -> anyhow::Result<()> {
         let kind = frame["type"].as_str().unwrap_or("");
         match kind {
-            "hello" if frame.get("protocolVersion").is_some() || frame["client"] == "omp" => {
+            "hello" if frame["client"] == "omp" => {
                 anyhow::ensure!(self.mode == Mode::Observer, "hello already received");
                 self.omp(state, &frame).await
             }
-            "session.update" if self.mode == Mode::Omp => self.omp(state, &frame).await,
+            "session.update" if self.mode == Mode::Omp => {
+                self.omp(state, &frame).await?;
+                let ids: Vec<String> = self.scope.agent_ids.iter().cloned().collect();
+                for aid in ids {
+                    state.touch_trusted_activity(&aid, &self.scope.identity).await;
+                }
+                Ok(())
+            }
             "identify" | "identify_sessions"
                 if matches!(self.mode, Mode::Observer | Mode::Stdio) =>
             {
-                self.identify(state, &frame).await
+                let was_stdio = self.mode == Mode::Stdio;
+                self.identify(state, &frame).await?;
+                if was_stdio && kind == "identify_sessions" {
+                    let ids: Vec<String> = self.scope.agent_ids.iter().cloned().collect();
+                    for aid in ids {
+                        state.touch_trusted_activity(&aid, &self.scope.identity).await;
+                    }
+                }
+                Ok(())
             }
             "hello" | "catalog" if matches!(self.mode, Mode::Observer | Mode::Dsh) => {
                 self.dsh(state, &frame).await
+            }
+            "session.activity" if matches!(self.mode, Mode::Omp | Mode::Stdio | Mode::Dsh) => {
+                if let Some(aid) = frame.get("agentId").and_then(Value::as_str) {
+                    anyhow::ensure!(
+                        self.scope.agent_ids.contains(aid),
+                        "agentId is not bound to this connection"
+                    );
+                    state.touch_trusted_activity(aid, &self.scope.identity).await;
+                } else {
+                    let ids: Vec<String> = self.scope.agent_ids.iter().cloned().collect();
+                    for aid in ids {
+                        state.touch_trusted_activity(&aid, &self.scope.identity).await;
+                    }
+                }
+                Ok(())
             }
             "channel.ack" if matches!(self.mode, Mode::Omp | Mode::Stdio) => {
                 let actor = field(&frame, "actorId")?.to_owned();
@@ -138,9 +168,10 @@ impl Connection {
                 }
                 let ack = serde_json::from_value(frame)?;
                 let saved =
-                    crate::routes_compat::acknowledge(state, ack, Some((actor, binding)), None)
+                    crate::routes_compat::acknowledge(state, ack, Some((actor.clone(), binding)), None)
                         .await
                         .map_err(|(_, why)| anyhow::anyhow!(why))?;
+                state.touch_trusted_activity(&actor, &self.scope.identity).await;
                 self.enqueue(json!({"type":"channel.ack_ok","data":saved}))
             }
             "ack" if self.mode == Mode::Dsh => {
@@ -154,10 +185,16 @@ impl Connection {
                 if let Some(frame) = frame.as_object_mut() {
                     frame.remove("type");
                 }
+                let ack_actor = frame["actorId"].as_str().map(str::to_owned);
                 let ack = serde_json::from_value(frame)?;
                 crate::routes_compat::acknowledge(state, ack, None, Some(self.id))
                     .await
                     .map_err(|(_, why)| anyhow::anyhow!(why))?;
+                if let Some(actor) = ack_actor.as_deref() {
+                    if self.scope.agent_ids.contains(actor) {
+                        state.touch_trusted_activity(actor, &self.scope.identity).await;
+                    }
+                }
                 Ok(())
             }
             "ping" => self.enqueue(json!({"type":"pong"})),

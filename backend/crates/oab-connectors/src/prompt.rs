@@ -39,23 +39,40 @@ pub fn build_injection_prompt(message: &ChannelMessage, reply_tool: &str, relaye
         ]
         .join("\n")
     } else if expects_reply {
-        [
-            "▶ Reply to the sender now — they are waiting on this turn.",
-            "",
-            &format!("  {reply_tool}"),
-            "    message: \"<your answer here>\"",
-            "",
-            "  Or with explicit thread IDs (for multiple concurrent threads):",
-            &format!("    agentId:        \"{}\"", message.from_agent_id),
-            &format!("    conversationId: \"{}\"", message.conversation_id),
-            &format!("    replyTo:        \"{}\"", message.message_id),
-            "",
-            "If this is your only pending thread, `reply(message=\"...\")` is enough.",
-            "Do the work the message asks for first and put the result in `message`.",
-            "Use `reply`, not `send` / `message_client_session`. Earlier turns:",
-            "`channel_inbox(pendingOnly=false)`.",
-        ]
-        .join("\n")
+        let to = message.to_agent_id.as_deref().filter(|s| !s.is_empty());
+        let mut lines = vec![
+            "▶ Reply to the sender now — they are waiting on this turn.".to_string(),
+        ];
+        if let Some(to) = to {
+            lines.push(format!("Your session (fromAgentId): {to}"));
+        }
+        lines.extend([
+            String::new(),
+            format!("  {reply_tool}"),
+            "    message: \"<your answer here>\"".to_string(),
+            String::new(),
+            "  Or with explicit thread IDs (for multiple concurrent threads):".to_string(),
+            format!("    agentId:        \"{}\"", message.from_agent_id),
+            format!("    conversationId: \"{}\"", message.conversation_id),
+            format!("    replyTo:        \"{}\"", message.message_id),
+        ]);
+        if let Some(to) = to {
+            lines.push(format!("    fromAgentId:    \"{to}\""));
+        }
+        lines.push(String::new());
+        if let Some(to) = to {
+            lines.push(format!(
+                "On a single-session host `reply(message=\"...\")` is enough; on a shared multi-session host always pass `fromAgentId: \"{to}\"` (your own ID, not `agentId`)."
+            ));
+        } else {
+            lines.push("If this is your only pending thread, `reply(message=\"...\")` is enough.".to_string());
+        }
+        lines.extend([
+            "Do the work the message asks for first and put the result in `message`.".to_string(),
+            "Use `reply`, not `send` / `message_client_session`. Earlier turns:".to_string(),
+            "`channel_inbox(pendingOnly=false)`.".to_string(),
+        ]);
+        lines.join("\n")
     } else {
         [
             "Informational — do NOT call",
@@ -66,4 +83,39 @@ pub fn build_injection_prompt(message: &ChannelMessage, reply_tool: &str, relaye
     };
 
     format!("{header}\n\n{body}\n\n{instructions}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oab_protocol::compat::ChannelMessageKind;
+
+    #[test]
+    fn injection_prompt_includes_from_agent_id_when_to_agent_id_present() {
+        let msg = ChannelMessage {
+            conversation_id: "conv-1".into(),
+            message_id: "msg-1".into(),
+            reply_to: None,
+            from_agent_id: "sender-1".into(),
+            from_agent_name: Some("alice".into()),
+            to_agent_id: Some("recipient-99".into()),
+            task_id: None,
+            kind: ChannelMessageKind::Chat,
+            content: "hello".into(),
+            meta: None,
+            created_at: 1,
+            expires_at: None,
+            attempt_count: Some(1),
+            requires_ack: None,
+            expects_response: Some(true),
+            identity: Some("global".into()),
+        };
+        let prompt = build_injection_prompt(&msg, "reply", false);
+        assert!(prompt.contains("Your session (fromAgentId): recipient-99"), "{prompt}");
+        assert!(prompt.contains("fromAgentId:    \"recipient-99\""), "{prompt}");
+        assert!(
+            prompt.contains("always pass `fromAgentId: \"recipient-99\"` (your own ID, not `agentId`)"),
+            "{prompt}"
+        );
+    }
 }

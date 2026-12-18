@@ -150,8 +150,112 @@ impl AppState {
         sleeping.then(|| format!("Session {aid} is sleeping. Use wake_session(target=\"{aid}\") on this Hub first; no automatic wake or replay."))
     }
 
-    pub(super) async fn record_routed_activity(&self, msg: &ChannelMessage, outcome: &ChannelDeliveryState) {
-        if *outcome == ChannelDeliveryState::Failed { return; }
+    pub(crate) async fn touch_trusted_activity(&self, agent_id: &str, identity: &str) {
+        let mut jobs = Vec::new();
+        {
+            let mut index = self.registry.write().await;
+            let now = self.activity_now();
+            let Some(entry) = index.agents.get_mut(agent_id) else {
+                return;
+            };
+            if !entry.healthy {
+                return;
+            }
+            let Some((ns, client, sid)) = key(&entry.registration) else {
+                return;
+            };
+            if ns != identity {
+                return;
+            }
+            let (ns_owned, client_owned, sid_owned) =
+                (ns.to_owned(), client.to_owned(), sid.to_owned());
+            self.observe(entry, now, &mut jobs);
+            let was_asleep = asleep(entry);
+            if was_asleep {
+                match self.enqueue(move |db| db.reactivate_session(&ns_owned, &client_owned, &sid_owned, now)) {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => {
+                        tracing::warn!("failed to queue trusted activity reactivation: {e}");
+                        return;
+                    }
+                }
+                entry.lifecycle = Some(project(now, now, 0));
+                self.publish(identity, Some(vec![]), "session.lifecycle", Value::Null);
+            } else {
+                match self.enqueue(move |db| db.record_activity(&ns_owned, &client_owned, &sid_owned, now)) {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => {
+                        tracing::warn!("failed to queue trusted activity: {e}");
+                        return;
+                    }
+                }
+                if let Some(l) = entry.lifecycle.as_mut() {
+                    l.last_activity_at = l.last_activity_at.max(now);
+                }
+            }
+        }
+        Self::finish_clocks(jobs).await;
+    }
+
+    pub(super) async fn auto_reactivate_for_delivery(
+        &self,
+        aid: &str,
+        identity: &str,
+    ) -> Result<bool, (StatusCode, String)> {
+        let now = self.activity_now();
+        let mut jobs = Vec::new();
+        let activation = {
+            let mut index = self.registry.write().await;
+            let Some(entry) = index.agents.get_mut(aid) else {
+                return Ok(false);
+            };
+            let Some((ns, client, sid)) = key(&entry.registration) else {
+                return Ok(false);
+            };
+            if ns != identity {
+                return Ok(false);
+            }
+            let (ns_owned, client_owned, sid_owned) =
+                (ns.to_owned(), client.to_owned(), sid.to_owned());
+            self.observe(entry, now, &mut jobs);
+            if !asleep(entry) {
+                None
+            } else {
+                Some((
+                    ns_owned.clone(),
+                    client_owned.clone(),
+                    sid_owned.clone(),
+                    self.enqueue(move |db| {
+                        let (last, floor) = db.session_clock(&ns_owned, &client_owned, &sid_owned, now)?;
+                        if project(last, now, floor).state == LifecycleState::Active {
+                            return Ok((last, false));
+                        }
+                        db.reactivate_session(&ns_owned, &client_owned, &sid_owned, now)?;
+                        Ok((now, true))
+                    })
+                    .map_err(internal_error)?,
+                ))
+            }
+        };
+        Self::finish_clocks(jobs).await;
+        if let Some((ns_owned, client_owned, sid_owned, job)) = activation {
+            let (activated, consumed) = job.wait().await.map_err(internal_error)?;
+            let mut index = self.registry.write().await;
+            if let Some(entry) = index.agents.get_mut(aid) {
+                if key(&entry.registration) == Some((ns_owned.as_str(), client_owned.as_str(), sid_owned.as_str()))
+                    && asleep(entry)
+                {
+                    entry.lifecycle = Some(project(activated, now, 0));
+                    self.publish(identity, Some(vec![]), "session.lifecycle", Value::Null);
+                }
+            }
+            return Ok(consumed);
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn record_routed_activity(&self, msg: &ChannelMessage, outcome: &ChannelDeliveryState) {
+        if matches!(outcome, ChannelDeliveryState::Failed | ChannelDeliveryState::Unknown) { return; }
         let Some(to) = msg.to_agent_id.as_deref() else { return };
         let identity = message_identity(msg);
         let mut jobs = Vec::new();
