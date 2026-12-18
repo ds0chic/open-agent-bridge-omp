@@ -17,7 +17,7 @@
       "author": {
         "name": "kargueta"
       },
-      "source": "./plugins/open-agent-bridge",
+      "source": "./connectors/claude-code",
       "category": "agents",
       "homepage": "https://github.com/kevinArgueta96/open-agent-bridge"
     }

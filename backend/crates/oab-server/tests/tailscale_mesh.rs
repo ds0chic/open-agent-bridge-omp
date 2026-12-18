@@ -151,7 +151,7 @@ async fn attach_mock_ws_agent(
     harness: &str,
     native_sid: &str,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let ws_url = local_base.replacen("http", "ws", 1) + "/ws";
     let reg = AgentRegistration {
         agent_id: agent_id.into(),
@@ -205,7 +205,7 @@ async fn attach_mock_ws_agent(
     let base_owned = local_base.to_string();
     let aid_owned = agent_id.to_string();
     tokio::spawn(async move {
-        let ack_client = reqwest::Client::new();
+        let ack_client = reqwest::Client::builder().no_proxy().build().unwrap();
         while let Some(Ok(WsMsg::Text(txt))) = stream.next().await {
             let Ok(v) = serde_json::from_str::<Value>(&txt) else {
                 continue;
@@ -238,6 +238,46 @@ async fn attach_mock_ws_agent(
     // Wait briefly for `identified`
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     inbox_rx
+}
+
+#[tokio::test]
+async fn non_oab_http_detail_reports_the_responding_endpoint() {
+    let self_ip: IpAddr = "100.64.0.10".parse().unwrap();
+    let peer_ip: IpAddr = "100.64.0.11".parse().unwrap();
+    let mock_node = |name: &str, ip: IpAddr| RawPeerStatus {
+        id: name.into(),
+        dns_name: format!("{name}.example-net.ts.net."),
+        user_id: 1,
+        tailscale_ips: Some(vec![ip.to_string()]),
+        online: true,
+        ..Default::default()
+    };
+    let provider = Arc::new(NodeMockProvider {
+        self_ip,
+        tailnet: Arc::new(SharedTailnet {
+            nodes: RwLock::new(HashMap::from([
+                (self_ip, mock_node("local", self_ip)),
+                (peer_ip, mock_node("remote", peer_ip)),
+            ])),
+        }),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let manager = TailscaleManager::new_mock(
+        TailscaleConfig::default(),
+        provider,
+        Arc::new(RwLock::new(HashMap::from([(peer_ip, addr)]))),
+        self_ip,
+    );
+    let status = manager.refresh_now(true).await;
+    server.abort();
+    let peer = status.peers.iter().find(|p| !p.is_self).unwrap();
+    assert_eq!(peer.bridge_state, PeerBridgeState::TailscaleOnlineNoOab);
+    assert_eq!(peer.detail, Some(format!("http://{addr} returned non-OAB HTTP 403")));
 }
 
 #[tokio::test]
@@ -590,7 +630,7 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st_win["state"], "delivered");
+    assert_eq!(st_win["state"], "answered");
     assert_eq!(st_win["lastAckState"], "answered");
 
     assert_eq!(counts(), (2, 2));
@@ -639,7 +679,7 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
         .json()
         .await
         .unwrap();
-    assert_eq!(panel_st["state"], "delivered");
+    assert_eq!(panel_st["state"], "answered");
     assert_eq!(panel_st["lastAckState"], "answered");
 
     // 7. Self-IP masquerade on peer_router is blocked (403), idempotent replay is deduplicated,
@@ -800,3 +840,6 @@ async fn tailscale_mesh_discovery_security_and_bidirectional_messaging() {
         .unwrap();
     assert_eq!(reborn_msg["content"], "Reply after win agent reconnected!");
 }
+
+#[path = "tailscale_mesh/keyed_reply.rs"]
+mod keyed_reply;

@@ -4,6 +4,10 @@ Registration, lifecycle state, and launching a fresh CLI are separate actions.
 An unopened desktop conversation is not a discoverable agent. Reloading the
 OAB panel or a connector does not search or reopen stored conversations.
 
+- **OMP:** the extension registers the current native session directly over
+  WebSocket. The Hub does not infer it from a PID or a stored transcript.
+  A session ID alone is not proof of insertion: a tree or branch change can
+  preserve that ID. See [delivery receipts](api-contract.md).
 - **OpenCode 1.x/2.x:** the connector does not call session history list, nor can
   an incoming message admit an unknown session. A native prompt hook
   (2.x), chat-message hook (1.x), or ephemeral busy status identifies recent
@@ -15,7 +19,7 @@ OAB panel or a connector does not search or reopen stored conversations.
   bindings when the plugin disposes. A released OpenCode version that doesn't
   provide the required native hooks/fields must be validated; OAB cannot infer
   precise per-tab close events the host does not expose.
-- **DSH on the Rust Hub (V2):** the handshake is based only on the host's loaded
+- **DSH on the Rust Hub (`backend: v2`):** the handshake is based only on the host's loaded
   agents, without calling the history service. If a loaded session closes
   between catalog update and delivery, the plugin returns a pre-delivery failure
   rather than resuming it. Standalone DSH is a different backend; its explicitly

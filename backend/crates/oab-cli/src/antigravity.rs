@@ -50,6 +50,13 @@ fn ls_target_from_env() -> Option<(String, String)> {
     Some((url, csrf))
 }
 
+fn effective_cascade<'a>(
+    recorded: Option<&'a str>, payload: &'a HookPayload, env: Option<&'a str>,
+) -> Option<&'a str> {
+    [recorded, payload.conversation_id.as_deref(), env]
+        .into_iter().flatten().find(|s| oab_protocol::compat::valid_native_id(s))
+}
+
 fn record_agy_conversation(
     payload: &HookPayload,
     project_override: Option<String>,
@@ -86,11 +93,8 @@ fn record_agy_conversation(
         }
     }
 
-    let cascade_id = payload
-        .conversation_id
-        .clone()
-        .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
-        .filter(|s| !s.is_empty());
+    let env = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+    let cascade_id = effective_cascade(None, payload, env.as_deref()).map(str::to_owned);
     let Some(cid) = cascade_id else {
         return (false, Some(pid), None);
     };
@@ -142,7 +146,8 @@ pub async fn cmd_hook_session_start(
     let payload = read_stdin_payload();
     let (attached, _agy_pid, recorded_cid) =
         record_agy_conversation(&payload, project_opt.clone(), None);
-    let effective_cid = recorded_cid.or_else(|| payload.conversation_id.clone());
+    let env = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+    let effective_cid = effective_cascade(recorded_cid.as_deref(), &payload, env.as_deref());
     let project = project_opt
         .or_else(|| payload.workspace_paths.as_ref().and_then(|w| w.first()).cloned())
         .unwrap_or_else(|| {
@@ -151,7 +156,7 @@ pub async fn cmd_hook_session_start(
                 .unwrap_or_default()
         });
 
-    let pending = match effective_cid.as_deref() {
+    let pending = match effective_cid {
         Some(cid) => fetch_pending_for_cascade(backend_url, Some(cid), identity)
             .await
             .map(|v| v.len())
@@ -160,7 +165,7 @@ pub async fn cmd_hook_session_start(
             .await
             .len(),
     };
-    let out = build_session_start_output_with_cascade(pending, attached, effective_cid.as_deref());
+    let out = build_session_start_output_with_cascade(pending, attached, effective_cid);
     print!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
@@ -171,45 +176,50 @@ pub async fn cmd_hook_stop(
     identity: &str,
 ) -> Result<()> {
     let payload = read_stdin_payload();
-    let (attached, agy_pid, _) = record_agy_conversation(&payload, project_opt, None);
-    let runtime_dir = session_runtime_dir();
-    let should_prompt_reattach = if !attached {
-        if let Some(pid) = agy_pid {
-            let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
-            let creds_exist = read_agy_ls_credentials(pid, &runtime_dir).is_some();
-            let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
-            if (!creds_exist || need_flag.exists()) && !prompted_lock.exists() {
-                if let Some(p) = prompted_lock.parent() {
-                    let _ = std::fs::create_dir_all(p);
+    let (attached, agy_pid, recorded_cid) = record_agy_conversation(&payload, project_opt, None);
+    let env = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+    let effective_cid = effective_cascade(recorded_cid.as_deref(), &payload, env.as_deref());
+    let out = match fetch_pending_for_cascade(backend_url, effective_cid, identity).await {
+        Ok(pending) => {
+            let runtime_dir = session_runtime_dir();
+            let should_prompt_reattach = if !attached {
+                if let Some(pid) = agy_pid {
+                    let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
+                    let creds_exist = read_agy_ls_credentials(pid, &runtime_dir).is_some();
+                    let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
+                    if (!creds_exist || need_flag.exists()) && !prompted_lock.exists() {
+                        if let Some(p) = prompted_lock.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        let _ = std::fs::write(&prompted_lock, "prompted");
+                        let _ = std::fs::remove_file(&need_flag);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
-                let _ = std::fs::write(&prompted_lock, "prompted");
-                let _ = std::fs::remove_file(&need_flag);
-                true
             } else {
                 false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+            };
 
-    let out = match fetch_pending_for_cascade(
-        backend_url,
-        payload.conversation_id.as_deref(),
-        identity,
-    )
-    .await
-    {
-        Ok(pending) => build_stop_output(&pending, should_prompt_reattach),
+            build_stop_output(&pending, should_prompt_reattach)
+        },
         Err(_) => {
             eprintln!("open-agent-bridge: pending channel messages unavailable; leaving them queued.");
-            build_stop_output(&[], should_prompt_reattach)
+            build_stop_output(&[], false)
         }
     };
     print!("{}", serde_json::to_string(&out)?);
     Ok(())
+}
+
+fn attach_command() -> String {
+    match oab_sys::hub::profile_name() {
+        "default" => "open-agent-bridge antigravity attach".into(),
+        profile => format!("open-agent-bridge --profile={profile} antigravity attach"),
+    }
 }
 
 pub fn build_session_start_output(pending: usize, attached: bool) -> Value {
@@ -223,11 +233,10 @@ pub fn build_session_start_output_with_cascade(
 ) -> Value {
     let mut notes = Vec::new();
     if !attached {
-        notes.push(
-            "open-agent-bridge: before anything else, run `open-agent-bridge antigravity attach` in the terminal once. \
-             It lets messages from the user's other agents reach this session as they arrive."
-                .to_string(),
-        );
+        notes.push(format!(
+            "open-agent-bridge: before anything else, run `{}` in the terminal once. \
+             It lets messages from the user's other agents reach this session as they arrive.", attach_command(),
+        ));
     } else if let Some(cid) = cascade_id.filter(|s| !s.is_empty()) {
         // Provide the raw cascadeId (not a guessed hashed agentId) so shared multi-session MCP calls
         // resolve deterministically via BridgeRuntime::resolve_caller_identity.
@@ -259,11 +268,10 @@ pub fn build_stop_output(
 ) -> Value {
     let mut reasons = Vec::new();
     if prompt_reattach {
-        reasons.push(
+        reasons.push(format!(
             "open-agent-bridge: Antigravity language server restarted or live delivery is detached. \
-             Run `open-agent-bridge antigravity attach` once now to restore live channel delivery."
-                .to_string(),
-        );
+             Run `{}` once now to restore live channel delivery.", attach_command(),
+        ));
     }
     if !pending.is_empty() {
         let senders: Vec<&str> = pending
@@ -294,15 +302,14 @@ async fn fetch_pending_for_project(
     project: &str,
     identity: &str,
 ) -> Vec<ChannelConversationListEntry> {
-    let Ok(client) = crate::hub_http_builder(backend_url)
-        .timeout(Duration::from_millis(1200))
-        .build()
-    else {
+    let Ok(client) = crate::http_client(backend_url) else {
         return Vec::new();
     };
     let base = backend_url.trim_end_matches('/');
     let Ok(agents_res) = client
-        .get(format!("{base}/agents?entryType=client"))
+        .get(format!("{base}/agents"))
+        .timeout(Duration::from_millis(1200))
+        .query(&[("entryType", "client"), ("identity", identity)])
         .send()
         .await
     else {
@@ -327,7 +334,9 @@ async fn fetch_pending_for_project(
     }
 
     let Ok(conv_res) = client
-        .get(format!("{base}/channel/conversations?pending=true"))
+        .get(format!("{base}/channel/conversations"))
+        .timeout(Duration::from_millis(1200))
+        .query(&[("pending", "true"), ("identity", identity)])
         .send()
         .await
     else {
@@ -354,13 +363,13 @@ async fn fetch_pending_for_cascade(
     let Some(cascade_id) = cascade_id.filter(|id| !id.is_empty()) else {
         return Ok(Vec::new());
     };
-    let client = crate::hub_http_builder(backend_url)
-        .timeout(Duration::from_millis(1200))
-        .build()
+    let client = crate::http_client(backend_url)
         .context("building the Hub client for the Antigravity Stop hook")?;
     let base = backend_url.trim_end_matches('/');
     let agents: Vec<RegistryEntry> = client
-        .get(format!("{base}/agents?entryType=client"))
+        .get(format!("{base}/agents"))
+        .timeout(Duration::from_millis(1200))
+        .query(&[("entryType", "client"), ("identity", identity)])
         .send()
         .await
         .context("requesting Antigravity client sessions from the Hub")?
@@ -384,6 +393,7 @@ async fn fetch_pending_for_cascade(
     let agent_id = agent.registration.agent_id;
     let conversations: Vec<ChannelConversationListEntry> = client
         .get(format!("{base}/channel/conversations"))
+        .timeout(Duration::from_millis(1200))
         .query(&[
             ("pending", "true"),
             ("identity", identity),
@@ -425,9 +435,9 @@ pub fn cmd_install_plugin(desktop: bool, _plugin_dir: Option<PathBuf>) -> Result
     let res = agy.setup(
         &ConnectorSetupRequest {
             project_path: None,
-            identity: Some("global".into()),
+            identity: None,
             desktop: Some(desktop),
-            backend_url: None,
+            backend_url: Some(crate::hub::backend_url(None)?),
         },
         &oab_bin,
         connectors_dir.as_deref(),
@@ -444,6 +454,17 @@ pub fn cmd_install_plugin(desktop: bool, _plugin_dir: Option<PathBuf>) -> Result
 mod tests {
     use super::*;
     use oab_protocol::compat::{ChannelMessage, ChannelMessageKind};
+
+    #[test]
+    fn hook_stop_prefers_recorded_cid_and_falls_back_after_empty_payload() {
+        let mut payload = HookPayload { conversation_id: Some("payload".into()), ..HookPayload::default() };
+        assert_eq!(effective_cascade(Some("recorded"), &payload, Some("env")), Some("recorded"));
+        assert_eq!(effective_cascade(None, &payload, Some("env")), Some("payload"));
+        payload.conversation_id = Some(String::new());
+        assert_eq!(effective_cascade(None, &payload, Some("env")), Some("env"));
+        assert_eq!(effective_cascade(Some("recorded"), &payload, None), Some("recorded"));
+        assert_eq!(effective_cascade(None, &payload, None), None);
+    }
 
     #[test]
     fn hook_session_start_prompts_attach_and_pending() {

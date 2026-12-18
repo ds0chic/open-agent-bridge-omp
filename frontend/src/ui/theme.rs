@@ -465,12 +465,13 @@ pub fn ack_stepper(ui: &mut egui::Ui, model: &AckStepperModel, dark_mode: bool) 
                 AckStepStatus::Current => {
                     ui.label(egui::RichText::new(format!("● {label}")).small().color(p.accent))
                 }
+                AckStepStatus::Unknown => ui.label(ic_job(Icon::TriangleAlert, label, 11.5, p.warning)),
                 AckStepStatus::Failed => ui.label(ic_job(Icon::X, label, 11.5, p.danger)),
                 AckStepStatus::Pending => {
                     ui.label(egui::RichText::new(format!("· {label}")).small().color(p.ink_dim))
                 }
             };
-            if *status == AckStepStatus::Failed {
+            if matches!(status, AckStepStatus::Failed | AckStepStatus::Unknown) {
                 if let Some(det) = &model.failure_detail {
                     if !det.is_empty() {
                         resp.on_hover_text(det);
@@ -482,11 +483,12 @@ pub fn ack_stepper(ui: &mut egui::Ui, model: &AckStepperModel, dark_mode: bool) 
     if let Some(det) = &model.failure_detail {
         if !det.is_empty() {
             let short: String = det.chars().take(88).collect();
+            let uncertain = model.steps.iter().any(|s| s.1 == AckStepStatus::Unknown);
             ui.label(
                 egui::RichText::new(format!("原因: {short}"))
                     .small()
-                    .color(p.danger),
-            );
+                    .color(if uncertain { p.warning } else { p.danger }),
+            ).on_hover_text(det);
         }
     }
 }

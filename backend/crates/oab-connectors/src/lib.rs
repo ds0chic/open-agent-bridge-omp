@@ -1,5 +1,6 @@
 use oab_sys::proc_tree::ProcessOwner;
 pub mod antigravity;
+pub mod binding_events;
 pub mod claude;
 pub mod codex;
 pub mod config_edit;
@@ -29,6 +30,34 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 pub use oab_sys::pipe_io::PipeOutcomeKind;
+
+/// Loopback only. Keep the selected profile on the Hub pool, never on the
+/// Antigravity LS pool. Neither client follows redirects carrying credentials.
+pub fn local_http_client() -> Result<reqwest::Client> {
+    shared_local_client(true)
+}
+
+fn shared_local_client(hub: bool) -> Result<reqwest::Client> {
+    type Pool = std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>>;
+    static HUB: Pool = Pool::new();
+    static LANGUAGE_SERVER: Pool = Pool::new();
+    let mut headers = reqwest::header::HeaderMap::new();
+    if hub {
+        headers.insert("x-oab-profile", oab_sys::hub::profile_name().parse()?);
+    }
+    let pool = if hub { &HUB } else { &LANGUAGE_SERVER };
+    pool.get_or_init(|| {
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+    })
+    .as_ref()
+    .cloned()
+    .map_err(|err| anyhow::anyhow!("creating local HTTP client: {err}"))
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -67,7 +96,7 @@ pub enum DeliveryEndpoint {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSession {
     pub harness: String,
     pub session_id: String,
@@ -373,25 +402,26 @@ impl ConnectorRegistry {
     }
 
     pub async fn discover_all(&self, snap: &SystemSnapshot) -> Vec<DiscoveredSession> {
-        let mut results: Vec<DiscoveredSession> = Vec::new();
-        let mut covered_agent_ids: HashSet<String> = HashSet::new();
-
         let batches = futures_util::future::join_all(
             self.connectors.iter().map(|driver| driver.discover_local(snap)),
         )
         .await;
-        for items in batches {
-            for item in items {
-                if let Some(aid) = &item.agent_id {
-                    covered_agent_ids.insert(aid.clone());
-                }
-                results.push(item);
-            }
-        }
+        self.complete_sessions(&snap.identity, &snap.live_agents, Some(snap), batches.into_iter().flatten().collect())
+    }
 
-        for entry in &snap.live_agents {
+    /// Project only explicit registrations, without capturing the host or invoking a driver.
+    pub fn registered_sessions(&self, identity: &str, live: &[RegistryEntry]) -> Vec<DiscoveredSession> {
+        self.complete_sessions(identity, live, None, Vec::new())
+    }
+
+    fn complete_sessions(
+        &self, identity: &str, live: &[RegistryEntry], snap: Option<&SystemSnapshot>,
+        mut results: Vec<DiscoveredSession>,
+    ) -> Vec<DiscoveredSession> {
+        let covered_agent_ids: HashSet<String> = results.iter().filter_map(|s| s.agent_id.clone()).collect();
+        for entry in live {
             let reg = &entry.registration;
-            if reg.identity.as_deref().unwrap_or("global") != snap.identity {
+            if reg.identity.as_deref().unwrap_or("global") != identity {
                 continue;
             }
             if covered_agent_ids.contains(&reg.agent_id) {
@@ -438,7 +468,7 @@ impl ConnectorRegistry {
                 project_name: reg.project_name.clone(),
                 pid: reg.pid,
                 host_pid: reg.pid,
-                process_chain: snap.chain_for(reg.pid),
+                process_chain: snap.map(|s| s.chain_for(reg.pid)).unwrap_or_default(),
                 bridge_state: if is_surrogate {
                     BridgeState::SurrogateOnline
                 } else if entry.healthy && ws_connected {
@@ -565,7 +595,7 @@ pub fn surrogate_registration(args: SurrogateRegistrationArgs<'_>) -> AgentRegis
         agent_id: agent_id.to_string(),
         name: name.clone().unwrap_or_else(|| project_name.clone()),
         url: SURROGATE_URL.to_string(),
-        ws_url: "ws://127.0.0.1:4999/ws".to_string(),
+        ws_url: String::new(), // A surrogate has no independent WS endpoint.
         port: 0,
         project_path: project_path.to_string(),
         project_name,

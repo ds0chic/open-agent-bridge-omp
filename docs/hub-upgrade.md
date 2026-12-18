@@ -1,0 +1,64 @@
+# Hub V4: enrollment, switch and recovery
+
+Use `oab up` for first startup or recovery, `oab upgrade-hub` for a running, compatible **V4 → V4** switch, and `oab down` to drain and stop. Switching the Hub does not update the panel, stdio adapter, extensions or native clients. Expect a short interruption while clients reconnect.
+
+## Choose one profile
+
+`--profile` (or `OAB_PROFILE`) selects local state. `--identity` selects a messaging namespace **inside** that Hub. Profile names are case-insensitive, normalized to lowercase and limited to 1–32 ASCII letters, digits, `_` or `-`; Windows device names are reserved.
+
+- `default` normally uses `127.0.0.1:4999`. To leave an existing installation alone, choose a fresh profile and a different unused port. Named profiles do not scan ambient processes and pipes or enable the default Tailscale mesh.
+- Use `--port` or `OAB_PORT` for lifecycle commands. If a URL and port are both set, they must agree. Pass the matching numeric loopback URL and profile explicitly to clients. Don't point a new profile at another profile's database.
+- The state root is `AGENT_BRIDGE_STATE_DIR` or `~/.open-agent-bridge`. A new database is `<root>/profiles/<name>/registry-v2.sqlite`. The default profile discovers an existing `<root>/registry-v2.sqlite` **in place**. If both exist and differ, reconcile them offline; `--db` cannot override an existing binding. For a nonstandard location give the original absolute `--db` path on first enrollment.
+
+```powershell
+# Fresh profile only. Leave 4999 untouched.
+oab up --profile dev --port 5002 --no-migrate
+oab status --profile dev --backend-url http://127.0.0.1:5002
+oab-panel --profile dev --backend-url http://127.0.0.1:5002
+```
+
+For OMP, install in the intended scope, e.g. `oab setup omp --project . --profile dev --backend-url http://127.0.0.1:5002` from the chosen project. This edits the project's connector configuration; a profile alone does not isolate a host's configuration. Restart OMP once. A stdio client instead uses `oab mcp start --profile dev --backend-url http://127.0.0.1:5002`.
+
+## First V2/V3 → V4 enrollment (maintenance window)
+
+1. Pause automatic starters. Stop the legacy Hub using its own controls. Verify the exact owner exited, the endpoint is free and there are no other writers. Preserve its package and configuration separately. Legacy Hubs cannot perform the V4 drain handshake.
+2. From a trusted V4 package, run `oab up --profile default --port <original-port>` for the original default installation, substituting its actual port. **Only do this for the installation you intend to migrate.** Implicit startup uses `--no-migrate`: it can initialize a new database but will not convert an existing legacy database.
+3. The server reserves the endpoint and obtains the database writer lease before migration. SQLite Backup includes committed WAL pages in `<db>.v2.bak` or `<db>.v3.bak`. Migration rebuilds pending and deduplication indexes without discarding historical ACK conflicts or treating expiry markers as delivery. `PRAGMA user_version=4` commits in that transaction.
+4. Verify the selected profile, actual database, port, Hub version and recent messages before resuming clients. Reconfigure changed connectors separately. An old control directory is not an enrollment record.
+
+**Rollback depends on the committed schema, not the number of new messages.** Before commit, verify the old schema offline before restarting the old package. After commit, never run that package against the V4 file. To return to the old version, follow [offline restore](../backend/crates/oab-store/MIGRATION.md). Preserve the complete current database and side files separately. Restoration loses changes since the backup; never mix WAL files or replace a live database.
+
+## Compatible V4 replacement
+
+Keep both complete packages in different directories. Verify the candidate's provenance first. `--sha256` is the trusted SHA-256 of the **server executable**, not the ZIP; a locally calculated digest alone does not establish provenance.
+
+```powershell
+# $expectedSha256 comes from the verified package manifest.
+oab upgrade-hub --profile dev --port 5002 --binary C:\OAB\B\bin\oab-server.exe --sha256 $expectedSha256
+oab status --profile dev --backend-url http://127.0.0.1:5002
+# When finished, stop only this profile:
+oab down --profile dev --port 5002
+```
+
+- The CLI holds switch locks for this operation only, verifies the running generation and preflights both packages. The Hub holds the profile and database leases while it owns them. Lock files remain on disk; don't delete them.
+- `POST /admin/drain` and `POST /admin/shutdown` require a direct local request and the current admin bearer token. Use the CLI. No public shutdown alias is supported.
+- During drain, new work receives HTTP 503 (`hub_draining`, `Retry-After: 1`). The five-second idle budget covers admitted work and queued database writes, not the drain request itself, idle sockets, external model turns, backup or total switch time. A timeout or failed backup aborts the switch.
+- The CLI requires positive drain confirmation for the original generation, exit, released leases and a verified `<db>.v4.bak`. It starts the candidate without migration. Before activation it checks the provisional listener against the expected binary digest, version, process creation identity, instance, profile, database, schema and port. It checks readiness again against the published runtime. A PID or a responding `/health` endpoint alone is insufficient.
+
+## Interrupted switch
+
+- Missing drain confirmation: no replacement is launched. A canceled request can still complete. Check which generation actually owns the endpoint before retrying; never kill an unrelated PID or seize a port.
+- Candidate failed: automatic restart of the previous package requires free leases and the unchanged compatible V4 schema. It reuses the current database; it does not roll back data. If the CLI reports that the old Hub restarted, the upgrade still failed.
+- If offline, resolve any conflict and retry `oab up --profile dev --port 5002 --no-migrate`. It reuses the last bound executable and digest. If that package moved, pass `--binary` and `--sha256` together for a trusted compatible replacement. A missing database or unverified schema requires offline investigation, not a fresh empty database.
+
+`<root>/profiles/<name>/runtime.json` describes the last published owner and contains a **plaintext admin token**. It is not a lock or proof of liveness. Protect it, the database, backups and `logs/` (`hub.log`, `mcp-<client>.log`) as private data. Startup errors can include the last 30 log lines. Redact before sharing. This is a single-OS-user design, not isolation from other processes running as that user.
+
+## Evidence required
+
+[Windows CI](../.github/workflows/ci.yml) separates synthetic checks from [the real-process gate](../scripts/v4_windows.py). Require a matching manifest for both Hub binaries, CLI, extension, panel and OMP 19.6.0. These are acceptance requirements, not claims of a passing run:
+
+- Check two fixed OMP sessions against separate native transcripts and exact receipts. Hold one turn busy for over six seconds across A/B, then verify crash/reconnect and the original stdio connection. The <100 ms target covers only `session_start` to `hello_ok`, not process launch.
+- Exercise the deny-only proxy, verify no PowerShell startup by the extension and check Herdr install/reinstall under Windows PowerShell 5.1. Test other connectors separately; OMP results do not establish their compatibility.
+- CI panel `--self-check` tests HTTP, not a visible window. The separate ordinary-user `--headed` gate must retain the same visible window handle and readable profile and A/B titles.
+
+See [API and delivery semantics](api-contract.md) for safe retries.

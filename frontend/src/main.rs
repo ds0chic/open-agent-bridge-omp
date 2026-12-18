@@ -6,32 +6,41 @@ mod refresh;
 mod state;
 mod timeline;
 mod ui;
+mod worker;
 
 use anyhow::Result;
-use api_client::{spawn_ws_watcher, ApiClient, WsNotice};
+use api_client::{spawn_ws_watcher, WsNotice};
 use eframe::egui;
 use egui_commonmark::CommonMarkCache;
 use egui_ltreeview::TreeViewState;
 use egui_notify::Toasts;
-use refresh::{fetch_snapshot, next_action, run_self_check};
-use state::{ActiveModal, PanelState, PrimaryView, RefreshRequest, UiAction, UiUpdate};
+use refresh::run_self_check;
+use state::{ActiveModal, PanelState, PrimaryView, UiAction, UiUpdate};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use ui::workspace::ImeGuardState;
+use worker::{spawn_worker, WorkerEvent};
 
 struct CliArgs {
     backend_url: String,
     identity: String,
+    explicit_identity: bool,
     self_check: bool,
     dark_mode: bool,
     initial_view: PrimaryView,
     screenshot_out: Option<String>,
 }
 
-fn parse_args() -> CliArgs {
-    let mut backend_url = oab_protocol::default_backend_url();
-    let mut identity = "global".to_string();
+fn parse_args() -> Result<CliArgs> {
+    let mut backend_url = None;
+    let mut profile = std::env::var("OAB_PROFILE").unwrap_or_else(|_| "default".into());
+    let mut port = None;
+    let mut identity = std::env::var("AGENT_BRIDGE_IDENTITY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "global".into());
+    let mut explicit_identity = false;
     let mut self_check = false;
     let mut dark_mode = true;
     let mut initial_view = PrimaryView::Workspace;
@@ -41,14 +50,35 @@ fn parse_args() -> CliArgs {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--backend-url" | "--registry-url" => {
-                if let Some(val) = args.next() {
-                    backend_url = val;
-                }
+                backend_url = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("缺少 Hub 地址"))?,
+                );
+            }
+            "--profile" => {
+                profile = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("缺少 profile 名称"))?;
+            }
+            "--port" => {
+                port = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("缺少 Hub 端口"))?
+                        .parse::<u16>()?,
+                );
+            }
+            s if s.starts_with("--profile=") => profile = s[10..].to_owned(),
+            s if s.starts_with("--port=") => port = Some(s[7..].parse::<u16>()?),
+            s if s.starts_with("--backend-url=") => backend_url = Some(s[14..].to_owned()),
+            s if s.starts_with("--identity=") => {
+                identity = s[11..].to_owned();
+                explicit_identity = true;
             }
             "--identity" => {
-                if let Some(val) = args.next() {
-                    identity = val;
-                }
+                identity = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("缺少 identity"))?;
+                explicit_identity = true;
             }
             "--self-check" => {
                 self_check = true;
@@ -75,14 +105,27 @@ fn parse_args() -> CliArgs {
             _ => {}
         }
     }
-    CliArgs {
+    anyhow::ensure!(!identity.trim().is_empty(), "缺少 identity");
+    oab_sys::hub::select_profile(&profile)?;
+    if oab_sys::hub::profile_name() == "default" && backend_url.is_none() && port.is_none() {
+        backend_url = oab_protocol::configured_backend_url();
+        if backend_url.is_none() {
+            port = std::env::var("OAB_PORT")
+                .ok()
+                .map(|p| p.parse())
+                .transpose()?;
+        }
+    }
+    let backend_url = oab_sys::hub::resolve_backend(backend_url, port)?;
+    Ok(CliArgs {
         backend_url: api_client::normalize_backend_url(&backend_url),
         identity,
+        explicit_identity,
         self_check,
         dark_mode,
         initial_view,
         screenshot_out,
-    }
+    })
 }
 
 fn write_color_image_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
@@ -116,360 +159,6 @@ fn write_color_image_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<
     std::fs::write(path, out)
 }
 
-fn emit_update(
-    update_tx: &mpsc::UnboundedSender<UiUpdate>,
-    shared_ctx: &Arc<OnceLock<egui::Context>>,
-    upd: UiUpdate,
-) {
-    let _ = update_tx.send(upd);
-    if let Some(ctx) = shared_ctx.get() {
-        ctx.request_repaint();
-    }
-}
-
-fn spawn_worker(
-    rt: &tokio::runtime::Runtime,
-    initial_url: String,
-    identity: String,
-    mut action_rx: mpsc::UnboundedReceiver<UiAction>,
-    update_tx: mpsc::UnboundedSender<UiUpdate>,
-    ws_url_tx: watch::Sender<String>,
-    shared_ctx: Arc<OnceLock<egui::Context>>,
-) {
-    rt.spawn(async move {
-        let mut client = ApiClient::new(initial_url);
-
-        let start_peers = |client: &ApiClient, identity: &str, force| {
-            let client = client.clone();
-            let id = identity.to_owned();
-            let tx = update_tx.clone();
-            let ctx = Arc::clone(&shared_ctx);
-            tokio::spawn(async move {
-                let update = refresh::fetch_peers(&client, &id, force).await;
-                emit_update(&tx, &ctx, update);
-            })
-        };
-
-        let mut peer_task = start_peers(&client, &identity, false);
-        let first = fetch_snapshot(&client, RefreshRequest::initial(&identity)).await;
-        emit_update(&update_tx, &shared_ctx, first);
-        let mut deferred = None;
-        let mut peer_tick = tokio::time::interval(Duration::from_secs(20));
-        peer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        peer_tick.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = peer_tick.tick() => {
-                    if peer_task.is_finished() {
-                        peer_task = start_peers(&client, &identity, false);
-                    }
-                }
-                maybe_action = next_action(&mut action_rx, &mut deferred) => {
-                    let Some(action) = maybe_action else { break };
-                    match action {
-                        UiAction::SwitchBackend(url) => {
-                            peer_task.abort();
-                            client = client.with_base_url(url.clone());
-                            let _ = ws_url_tx.send(url);
-                            peer_task = start_peers(&client, &identity, false);
-                            let snapshot = fetch_snapshot(&client, RefreshRequest::initial(&identity)).await;
-                            let connected = matches!(snapshot, UiUpdate::Snapshot { .. });
-                            emit_update(&update_tx, &shared_ctx, snapshot);
-                            if connected {
-                                emit_update(&update_tx, &shared_ctx, UiUpdate::Info {
-                                    message: format!("已连接后端 {}", client.base_url()),
-                                    trigger_refresh: false,
-                                });
-                            }
-                        }
-                        UiAction::RefreshAll(request) => {
-                            let snapshot = fetch_snapshot(&client, request).await;
-                            emit_update(&update_tx, &shared_ctx, snapshot);
-                        }
-                        UiAction::RefreshPeers { identity: id, force } => {
-                            if force || peer_task.is_finished() {
-                                peer_task.abort();
-                                peer_task = start_peers(&client, &id, force);
-                            }
-                        }
-                        UiAction::BindAgentConversations { identity: id, agent_id } => {
-                            let update = match client.fetch_conversations_for_agent(&id, &agent_id).await {
-                                Ok(list) => UiUpdate::AgentConversationsLoaded {
-                                    backend: client.base_url().to_string(),
-                                    agent_id,
-                                    list,
-                                },
-                                Err(e) => UiUpdate::Error(format!("读取会话的对话列表失败: {e}")),
-                            };
-                            emit_update(&update_tx, &shared_ctx, update);
-                        }
-                        UiAction::HealAll { identity: id } => {
-                            match client.heal_sessions(None, true, false, &id).await {
-                                Ok(report) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::HealCompleted {
-                                        backend: client.base_url().to_string(),
-                                        report,
-                                    },
-                                ),
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("自愈失败: {e}")),
-                                ),
-                            }
-                        }
-                        UiAction::HealOne {
-                            target,
-                            identity: id,
-                        } => match client.heal_sessions(Some(&target), false, false, &id).await {
-                            Ok(report) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::HealCompleted {
-                                    backend: client.base_url().to_string(),
-                                    report,
-                                },
-                            ),
-                            Err(e) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Error(format!("恢复桥接失败: {e}")),
-                            ),
-                        },
-                        UiAction::WakeSession { target, identity, backend } => {
-                            if backend == client.base_url() {
-                                let outcome = client.wake_session(&target, &identity).await
-                                    .map_err(|err| err.to_string());
-                                emit_update(&update_tx, &shared_ctx, UiUpdate::WakeResult { backend, target, outcome });
-                            }
-                        }
-                        UiAction::RunGc { identity: id } => match client.run_gc(&id).await {
-                            Ok(gc) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Info {
-                                    message: format!(
-                                        "GC 清理完成: 移除 {} 个陈旧侧车，{} 个失效替身",
-                                        gc.removed_sidecars, gc.removed_agents
-                                    ),
-                                    trigger_refresh: true,
-                                },
-                            ),
-                            Err(e) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Error(format!("GC 失败: {e}")),
-                            ),
-                        },
-                        UiAction::UpdateMetadata(req) => match client.update_session_metadata(&req).await {
-                            Ok(_) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Info {
-                                    message: "会话名称与备注已保存".into(),
-                                    trigger_refresh: true,
-                                },
-                            ),
-                            Err(e) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Error(format!("保存名称/备注失败: {e}")),
-                            ),
-                        },
-                        UiAction::RemoveSession {
-                            target,
-                            identity: id,
-                        } => match client.remove_session(&target, &id).await {
-                            Ok(_) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Info {
-                                    message: format!("已从 Hub 注销会话 {target}"),
-                                    trigger_refresh: true,
-                                },
-                            ),
-                            Err(e) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Error(format!("移除失败: {e}")),
-                            ),
-                        },
-                        UiAction::Submit { request, revive_conv_id, draft_key } => {
-                            let update = delivery::submit(&client, &identity, request, revive_conv_id, draft_key).await;
-                            emit_update(&update_tx, &shared_ctx, update);
-                        }
-                        UiAction::SelectConversation {
-                            conv_id,
-                            include_suppressed,
-                        } => match client
-                            .fetch_conversation_detail(&conv_id, include_suppressed, &identity)
-                            .await
-                        {
-                            Ok(Some(detail)) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::ConversationDetail {
-                                    backend: client.base_url().to_string(),
-                                    detail,
-                                },
-                            ),
-                            Ok(None) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Error(format!("对话 {conv_id} 不存在或已不在当前命名空间")),
-                            ),
-                            Err(e) => emit_update(
-                                &update_tx,
-                                &shared_ctx,
-                                UiUpdate::Error(format!("读取对话失败: {e}")),
-                            ),
-                        },
-                        UiAction::SuppressConversation(cid) => {
-                            match client.suppress_conversation(&cid, &identity).await {
-                                Ok(_) => {
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::ConversationArchiveChanged {
-                                            backend: client.base_url().to_string(),
-                                            conv_id: Some(cid),
-                                            archived: true,
-                                        },
-                                    );
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::Info {
-                                            message: "已归档此对话历史".into(),
-                                            trigger_refresh: true,
-                                        },
-                                    );
-                                }
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("归档失败: {e}")),
-                                ),
-                            }
-                        }
-                        UiAction::ReviveConversation(cid) => {
-                            match client.revive_conversation(&cid, &identity).await {
-                                Ok(_) => {
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::ConversationArchiveChanged {
-                                            backend: client.base_url().to_string(),
-                                            conv_id: Some(cid),
-                                            archived: false,
-                                        },
-                                    );
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::Info {
-                                            message: "已恢复归档对话".into(),
-                                            trigger_refresh: true,
-                                        },
-                                    );
-                                }
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("恢复归档失败: {e}")),
-                                ),
-                            }
-                        }
-                        UiAction::ClearAllConversations { identity: id } => {
-                            match client.clear_all_conversations(&id).await {
-                                Ok(n) => {
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::ConversationArchiveChanged {
-                                            backend: client.base_url().to_string(),
-                                            conv_id: None,
-                                            archived: true,
-                                        },
-                                    );
-                                    emit_update(
-                                        &update_tx,
-                                        &shared_ctx,
-                                        UiUpdate::Info {
-                                            message: format!("已归档 {n} 条活跃对话历史"),
-                                            trigger_refresh: true,
-                                        },
-                                    );
-                                }
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("批量归档失败: {e}")),
-                                ),
-                            }
-                        }
-                        UiAction::InspectMessageStatus { conv_id, msg_id } => {
-                            match client.fetch_message_status(&conv_id, &msg_id, &identity).await {
-                                Ok(view) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::MessageStatus {
-                                        backend: client.base_url().to_string(),
-                                        conv_id,
-                                        view,
-                                    },
-                                ),
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("状态查询失败: {e}")),
-                                ),
-                            }
-                        }
-                        UiAction::ResendMessage { conv_id, msg_id } => {
-                            match client.resend_message(&conv_id, &msg_id, &identity).await {
-                                Ok(_) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Info {
-                                        message: format!("已触发安全重发 ({msg_id})"),
-                                        trigger_refresh: true,
-                                    },
-                                ),
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("重发被阻止: {e}")),
-                                ),
-                            }
-                        }
-                        UiAction::SetupHarness { harness_id, req } => {
-                            match client.setup_harness(&harness_id, &req).await {
-                                Ok(res) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Info {
-                                        message: res.detail,
-                                        trigger_refresh: true,
-                                    },
-                                ),
-                                Err(e) => emit_update(
-                                    &update_tx,
-                                    &shared_ctx,
-                                    UiUpdate::Error(format!("安装接入配置失败: {e}")),
-                                ),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-}
-
 fn load_first_available_font(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|p| std::fs::read(p).ok())
 }
@@ -481,7 +170,9 @@ fn load_user_emoji_font() -> Option<Vec<u8>> {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".local/share")))?;
+        .or_else(|| {
+            std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".local/share"))
+        })?;
     ["NotoEmoji-Regular.ttf", "NotoEmoji[wght].ttf"]
         .iter()
         .find_map(|name| std::fs::read(data_home.join("fonts").join(name)).ok())
@@ -570,12 +261,10 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
     if let Some(bytes) = emoji_bytes {
         fonts.font_data.insert(
             "sys_emoji".into(),
-            Arc::new(
-                egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
-                    scale: 0.92,
-                    ..Default::default()
-                }),
-            ),
+            Arc::new(egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+                scale: 0.92,
+                ..Default::default()
+            })),
         );
         for fam_key in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             if let Some(fam) = fonts.families.get_mut(&fam_key) {
@@ -594,10 +283,11 @@ struct OabPanelApp {
     toasts: Toasts,
     ime_state: ImeGuardState,
     applied_dark_mode: Option<bool>,
+    title_status: String,
     screenshot_out: Option<String>,
     screenshot_frames: u32,
     action_tx: mpsc::UnboundedSender<UiAction>,
-    update_rx: mpsc::UnboundedReceiver<UiUpdate>,
+    update_rx: mpsc::UnboundedReceiver<WorkerEvent>,
     ws_rx: mpsc::UnboundedReceiver<WsNotice>,
 }
 
@@ -607,16 +297,18 @@ impl OabPanelApp {
         cc: &eframe::CreationContext<'_>,
         backend_url: String,
         identity: String,
+        explicit_identity: bool,
         initial_dark_mode: bool,
         initial_view: PrimaryView,
         screenshot_out: Option<String>,
         action_tx: mpsc::UnboundedSender<UiAction>,
-        update_rx: mpsc::UnboundedReceiver<UiUpdate>,
+        update_rx: mpsc::UnboundedReceiver<WorkerEvent>,
         ws_rx: mpsc::UnboundedReceiver<WsNotice>,
     ) -> Self {
         configure_cjk_fonts(&cc.egui_ctx);
         let mut state = PanelState::new(backend_url);
         state.identity = identity;
+        state.explicit_identity = explicit_identity;
         state.dark_mode = initial_dark_mode;
         state.primary_view = initial_view;
         ui::theme::apply_theme(&cc.egui_ctx, state.dark_mode);
@@ -628,6 +320,7 @@ impl OabPanelApp {
             toasts: Toasts::default(),
             ime_state: ImeGuardState::default(),
             applied_dark_mode,
+            title_status: String::new(),
             screenshot_out,
             screenshot_frames: 0,
             action_tx,
@@ -672,7 +365,10 @@ impl OabPanelApp {
             && has_dismissible
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            let focused_composer = self.state.workspace_target.as_ref()
+            let focused_composer = self
+                .state
+                .workspace_target
+                .as_ref()
                 .map(|target| self.state.draft_key(target))
                 .map(|key| crate::state::PanelState::composer_id(&key))
                 .filter(|id| ctx.memory(|m| m.had_focus_last_frame(*id)));
@@ -698,27 +394,54 @@ impl OabPanelApp {
 impl eframe::App for OabPanelApp {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut need_refresh = false;
+        while let Ok((generation, upd)) = self.update_rx.try_recv() {
+            if generation == self.state.backend_generation {
+                need_refresh |= self.state.apply_update(upd);
+            }
+        }
         while let Ok(notice) = self.ws_rx.try_recv() {
             match notice {
-                WsNotice::Connected { backend, connected } => {
-                    if backend == self.state.backend_url {
-                        let was_connected = self.state.ws_connected;
-                        self.state.ws_connected = connected;
-                        if connected || was_connected {
-                            need_refresh = true;
-                        }
-                    }
+                WsNotice::Connected {
+                    generation,
+                    connected,
+                } if generation == self.state.backend_generation => {
+                    self.state.observe_ws(connected);
                 }
-                WsNotice::RefreshNeeded { backend } => {
-                    if backend == self.state.backend_url {
-                        need_refresh = true;
-                    }
+                WsNotice::Maintenance {
+                    generation,
+                    retry_after,
+                } if generation == self.state.backend_generation => {
+                    self.state
+                        .apply_update(UiUpdate::maintenance(&self.state.backend_url, retry_after));
                 }
+                WsNotice::RefreshNeeded { generation }
+                    if generation == self.state.backend_generation =>
+                {
+                    need_refresh = true;
+                }
+                _ => {} // Discard late socket notifications, including A → B → A.
             }
         }
 
-        while let Ok(upd) = self.update_rx.try_recv() {
-            need_refresh |= self.state.apply_update(upd);
+        let title_status = self.state.title_status();
+        if self.title_status != title_status {
+            self.title_status = title_status.into();
+            _ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "Open Agent Bridge · {} · {title_status}",
+                oab_sys::hub::profile_name()
+            )));
+        }
+
+        if self.state.in_maintenance() {
+            // Retry only the read. Never replay a submit, wake or setup.
+            need_refresh = match self.state.maintenance_delay(need_refresh) {
+                Some(delay) if delay.is_zero() => true,
+                Some(delay) => {
+                    _ctx.request_repaint_after(delay);
+                    false
+                }
+                None => false,
+            };
         }
 
         for act in self.state.pending_actions.drain(..) {
@@ -784,7 +507,7 @@ impl eframe::App for OabPanelApp {
 }
 
 fn main() -> Result<()> {
-    let args = parse_args();
+    let args = parse_args()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -795,7 +518,7 @@ fn main() -> Result<()> {
 
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let (update_tx, update_rx) = mpsc::unbounded_channel();
-    let (ws_url_tx, ws_url_rx) = watch::channel(args.backend_url.clone());
+    let (ws_url_tx, ws_url_rx) = watch::channel((0, args.backend_url.clone()));
     let (ws_notice_tx, ws_notice_rx) = mpsc::unbounded_channel();
     let shared_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
 
@@ -814,18 +537,19 @@ fn main() -> Result<()> {
             .with_decorations(false)
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([960.0, 620.0])
-            .with_title("Open Agent Bridge V2"),
+            .with_title("Open Agent Bridge"),
         ..Default::default()
     };
     let backend_url = args.backend_url;
     let identity = args.identity;
+    let explicit_identity = args.explicit_identity;
     let initial_dark_mode = args.dark_mode;
     let initial_view = args.initial_view;
     let screenshot_out = args.screenshot_out;
     let rt_handle = rt.handle().clone();
 
     eframe::run_native(
-        "Open Agent Bridge V2",
+        "Open Agent Bridge",
         native_opts,
         Box::new(move |cc| {
             let _ = shared_ctx.set(cc.egui_ctx.clone());
@@ -839,6 +563,7 @@ fn main() -> Result<()> {
                 cc,
                 backend_url,
                 identity,
+                explicit_identity,
                 initial_dark_mode,
                 initial_view,
                 screenshot_out,
@@ -904,10 +629,16 @@ mod font_tests {
             let mono_id = egui::FontId::monospace(14.0);
             let lucide_id = ui::theme::lucide_font(14.0);
             for ch in ['◐', '◌', '🥧'] {
-                let galley = f.layout_no_wrap(ch.to_string(), prop_id.clone(), egui::Color32::WHITE);
-                assert!(galley.rows.iter().flat_map(|row| &row.glyphs).any(|g| {
-                    g.chr == ch && !g.uv_rect.is_nothing()
-                }), "Glyph {ch} has no rasterized shape");
+                let galley =
+                    f.layout_no_wrap(ch.to_string(), prop_id.clone(), egui::Color32::WHITE);
+                assert!(
+                    galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.glyphs)
+                        .any(|g| { g.chr == ch && !g.uv_rect.is_nothing() }),
+                    "Glyph {ch} has no rasterized shape"
+                );
             }
             for ch in required_chars.chars() {
                 if !f.has_glyph(&prop_id, ch) {

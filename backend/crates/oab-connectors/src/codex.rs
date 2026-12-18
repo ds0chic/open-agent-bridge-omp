@@ -227,11 +227,16 @@ async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> D
                         if let Some(err) = v.get("error") {
                             return DeliveryOutcome {
                                 ok: false,
-                                kind: PipeOutcomeKind::PreNative,
-                                detail: format!("turn/start on {thread_id} rejected: {err}"),
+                                kind: PipeOutcomeKind::Unknown,
+                                detail: format!("turn/start on {thread_id} reported an error: {err}"),
                             };
                         }
-                        if !v.get("result").is_some_and(Value::is_object) {
+                        let turn = &v["result"]["turn"];
+                        if !turn["id"].as_str().is_some_and(oab_protocol::compat::valid_native_id)
+                            || !turn["error"].is_null()
+                            || matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
+                            || turn.get("threadId").is_some_and(|id|id.as_str()!=Some(thread_id))
+                        {
                             return DeliveryOutcome {
                                 ok: false,
                                 kind: PipeOutcomeKind::Unknown,
@@ -566,7 +571,7 @@ impl HarnessConnector for CodexConnector {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let identity = req.identity.as_deref().unwrap_or("global");
+        let identity = req.identity.as_deref();
         let cfg_path = project.join(".codex").join("config.toml");
         let bin = oab_bin.display().to_string();
         let args = crate::config_edit::mcp_start_args(identity, req.backend_url.as_deref());
@@ -723,5 +728,30 @@ mod ordered_rpc_tests {
         assert_eq!(deliver_via_codex_ws(&url, "exact-thread", "not sent").await.kind, PipeOutcomeKind::PreNative);
         assert_eq!(deliver_via_codex_ws(&url, "exact-thread", "synthetic").await.kind, PipeOutcomeKind::Accepted);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_turn_start_is_not_accepted_or_safe_to_resend() {
+        for reply in [json!({"error":{"code":-32000}}), json!({"result":{}}),
+            json!({"result":{"turnId":"1"}}), // turn/steer shape, not a turn/start receipt
+            json!({"result":{"turn":{"id":"t","status":"failed"}}}),
+            json!({"result":{"turn":{"id":"t","threadId":"other"}}})] {
+            let (listener, url) = endpoint().await;
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                fixture_reads(&mut ws, json!({"type":"idle"})).await;
+                let request = receive_json(&mut ws).await;
+                assert_eq!(request["method"], "turn/start");
+                let mut response = reply;
+                response["id"] = request["id"].clone();
+                send_json(&mut ws, response).await;
+                assert_no_thread_rpc(&mut ws).await;
+            });
+            let outcome = deliver_via_codex_ws(&url, "exact-thread", "synthetic").await;
+            assert!(!outcome.ok);
+            assert_eq!(outcome.kind, PipeOutcomeKind::Unknown);
+            server.await.unwrap();
+        }
     }
 }

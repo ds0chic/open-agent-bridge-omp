@@ -1,13 +1,13 @@
 agent-bridge Codex bootstrap
 
-Read `../PROJECT_MAP.md` first. It is the canonical quick-memory map for this repository.
+For the current Rust Hub, CLI, panel and connectors, start with the [architecture map](../docs/architecture.md) and [quick start](../README.md). The [V1 project map](../PROJECT_MAP.md) is historical.
 
 This `.codex/` directory serves two roles:
 
 - native Codex project configuration
 - repo-local bootstrap notes for Codex workflows
 
-Critical hotspots:
+Historical V1 hotspots (not paths in the current tree):
 
 - `src/registry/server.ts`: central registry, channel persistence and WS events
 - `src/agent/server.ts`: agent runtime, A2A/JSON-RPC, AG-UI SSE
@@ -16,7 +16,7 @@ Critical hotspots:
 - `src/client/codex-daemon-socket.ts`: native Codex delivery through the app-server daemon (codex ≥ 0.162)
 - `src/client/codex-tmux-bridge-service.ts`: legacy tmux sidecar for older Codex
 
-Current reality:
+V1 behavior (for current routing, see the [connector guide](../docs/harness-connectors.md)):
 
 - local-first system on `localhost`
 - registry agent state is in memory; channel conversations persist in SQLite under `~/.open-agent-bridge/`

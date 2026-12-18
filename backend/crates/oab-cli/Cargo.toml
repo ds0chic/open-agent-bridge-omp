@@ -23,6 +23,7 @@ futures-util.workspace = true
 oab-connectors = { path = "../oab-connectors" }
 oab-protocol = { path = "../oab-protocol" }
 oab-sys = { path = "../oab-sys" }
+oab-store = { path = "../oab-store" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

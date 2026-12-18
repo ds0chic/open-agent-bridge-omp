@@ -195,7 +195,8 @@ pub fn render_timeline(
                                         state.selected_reply_to = Some(m.message_id.clone());
                                     }
 
-                                    if stepper.is_resendable
+                                    if stepper.is_resendable && !state.in_maintenance()
+                                        && m.expires_at.is_none_or(|until| until >= chrono::Utc::now().timestamp_millis())
                                         && !m.to_agent_id.as_deref().is_some_and(|id| state.target_is_dormant(id))
                                         && ui
                                             .add(theme::ghost_pill(
@@ -239,11 +240,10 @@ pub fn render_timeline(
                                         ))
                                         .clicked()
                                     {
-                                        state.inspector_open = true;
-                                        let _ = action_tx.send(UiAction::InspectMessageStatus {
-                                            conv_id: detail.conversation_id.clone(),
-                                            msg_id: m.message_id.clone(),
-                                        });
+                                        let _ = action_tx.send(state.inspect_message(
+                                            detail.conversation_id.clone(),
+                                            m.message_id.clone(),
+                                        ));
                                     }
 
                                     if ui

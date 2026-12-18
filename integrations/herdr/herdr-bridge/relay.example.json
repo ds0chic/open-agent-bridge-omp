@@ -1,5 +1,7 @@
 {
   "vps": "user@your-vps",
   "key": "~/.ssh/id_herdr_vps",
-  "oab": "C:/path/to/open-agent-bridge-v2/dist/bin/oab-server.exe"
+  "profile": "default",
+  "oabPort": 4999,
+  "oab": "C:/path/to/open-agent-bridge/dist/bin/oab-server.exe"
 }

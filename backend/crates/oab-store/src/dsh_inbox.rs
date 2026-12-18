@@ -14,18 +14,26 @@ impl BridgeStore {
                    AND NOT EXISTS (SELECT 1 FROM dsh_inbox_reads r
                        WHERE r.identity=?1 AND r.agent_id=?2 AND r.message_id=h.message_id)
                    AND NOT EXISTS (SELECT 1 FROM channel_suppressed_conversations s WHERE s.conversation_id=h.conversation_id)
-                   AND (NOT ?3 OR coalesce((SELECT json_extract(a.payload_json,'$.state') FROM channel_acks a
-                        WHERE a.message_id=m.message_id AND coalesce(json_extract(a.payload_json,'$.attemptCount'),1)
-                            = coalesce(json_extract(m.payload_json,'$.attemptCount'),1)
-                        ORDER BY a.timestamp DESC,a.rowid DESC LIMIT 1),'') <> 'failed')
-                 ORDER BY h.created_at DESC,h.seq DESC LIMIT 500"
+                 ORDER BY h.created_at DESC,h.seq DESC"
             )?;
-            let mut rows = stmt.query(params![identity, agent, pending_only])?;
+            let mut rows = stmt.query(params![identity, agent])?;
             let mut messages = Vec::new();
+            let now = crate::now_ms();
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
-                messages.push(serde_json::from_str(&row.get::<_, String>(1)?)
-                    .with_context(|| format!("Invalid payload in row {id}"))?);
+                let msg: ChannelMessage = serde_json::from_str(&row.get::<_, String>(1)?)
+                    .with_context(|| format!("Invalid payload in row {id}"))?;
+                if pending_only {
+                    let facts = crate::message_status::receipt_rows(conn,&msg)?;
+                    let view = crate::compute_message_status(&facts,&msg,None,None);
+                    if matches!(view.state.as_str(),"failed"|"unknown")
+                        || (!matches!(view.state.as_str(),"displayed"|"native_inserted"|"answered")
+                            && msg.expires_at.is_some_and(|exp| exp < now)) {
+                        continue;
+                    }
+                }
+                messages.push(msg);
+                if messages.len()==500 { break; }
             }
             Ok(messages)
         })

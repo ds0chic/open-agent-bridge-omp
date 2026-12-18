@@ -173,7 +173,7 @@ fn render_harness_card(
                     theme::ic_primary_button(Icon::Zap, "一键安装接入", p)
                 };
                 if ui
-                    .add(btn)
+                    .add_enabled(!state.in_maintenance(), btn)
                     .on_hover_text(parity_tooltip(
                         &format!("POST /api/v1/harnesses/{}/setup", h.id),
                         &format!("manage_connectors(action=\"setup\", harness=\"{}\")", h.id),
@@ -189,7 +189,7 @@ fn render_harness_card(
                         harness_id: h.id.clone(),
                         req: ConnectorSetupRequest {
                             project_path: proj,
-                            identity: Some(state.identity.clone()),
+                            identity: state.explicit_identity.then(|| state.identity.clone()),
                             desktop: Some(state.setup_desktop),
                             backend_url: Some(state.backend_url.clone()),
                         },

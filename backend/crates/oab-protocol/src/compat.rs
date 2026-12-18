@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Direct session handshake. The public HTTP API remains protocolMajor 2.
+pub const SESSION_PROTOCOL: u32 = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSkill {
@@ -149,7 +152,14 @@ pub enum ChannelMessageKind {
 #[serde(rename_all = "snake_case")]
 pub enum ChannelDeliveryState {
     Queued,
+    #[serde(alias = "dispatched")]
     DeliveredToBridge,
+    /// Accepted by the receiving adapter. Neither insertion nor display.
+    Accepted,
+    /// An exact message was witnessed in the target session's active branch.
+    /// Not attestation of persistence, display, or provider consumption.
+    NativeInserted,
+    #[serde(alias = "displayed")]
     DisplayedToClient,
     Answered,
     Failed,
@@ -187,6 +197,17 @@ pub struct ChannelMessage {
     pub identity: Option<String>,
 }
 
+/// Minted only by the Hub, never copied from arbitrary ACK text. The
+/// numeric value is the exact attempt for which handoff was ruled out.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalProof {
+    NotQueued(u32),
+    LocalOmp(u32),
+    DirectAdapter(u32),
+    ManagedOmp(u32),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelAck {
@@ -200,6 +221,8 @@ pub struct ChannelAck {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RefusalProof>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,22 +317,71 @@ pub struct RegistryEvent {
     pub data: Value,
 }
 
+/// Entry IDs and native session IDs are opaque Unicode, not ASCII slugs.
+pub fn valid_native_id(value: &str) -> bool {
+    !value.is_empty() && value.chars().count() <= 256 && !value.chars().any(char::is_control)
+}
+
 pub const PRE_NATIVE_FAILURE: &str = "delivery_failed_pre_native:";
 pub const POST_ACCEPT_FAILURE: &str = "delivery_failed_after_accept:";
 pub const DELIVERY_UNKNOWN: &str = "delivery_unknown:";
 
-pub fn is_resendable_failure(detail: Option<&str>) -> bool {
-    detail.is_some_and(|d| d.starts_with(PRE_NATIVE_FAILURE))
+pub fn is_resendable_failure(ack: &ChannelAck) -> bool {
+    let Some(proof) = ack.refusal else { return false };
+    let attempt = match proof {
+        RefusalProof::NotQueued(n) | RefusalProof::DirectAdapter(n) | RefusalProof::LocalOmp(n) | RefusalProof::ManagedOmp(n) => n,
+    };
+    ack.state == ChannelDeliveryState::Failed && attempt > 0 && ack.attempt_count == Some(attempt)
+        && ack.detail.as_deref().and_then(|d| d.strip_prefix(PRE_NATIVE_FAILURE))
+            .is_some_and(|reason| !reason.trim().is_empty())
 }
 
-pub fn is_unknown_failure(detail: Option<&str>) -> bool {
-    detail.is_some_and(|d| d.starts_with(DELIVERY_UNKNOWN))
+pub fn is_unknown_failure(ack: &ChannelAck) -> bool {
+    // The legacy pre-native prefix included arbitrary callback exceptions.
+    // Free text (including an absent detail) can never authorize re-injection.
+    ack.state == ChannelDeliveryState::Failed && !is_resendable_failure(ack)
+        && !ack.detail.as_deref().is_some_and(|d| d.starts_with(POST_ACCEPT_FAILURE))
+}
+
+/// Chronological inputs. A positive receipt wins; otherwise any uncertainty
+/// blocks retry across all attempts. Only the latest current-attempt refusal
+/// may authorize a retry. Missing ACKs and bridge-only receipts cannot do so.
+pub fn decisive_ack<'a>(acks: impl IntoIterator<Item = &'a ChannelAck>, attempt: u32) -> Option<&'a ChannelAck> {
+    acks.into_iter().filter_map(|ack| {
+        let current = ack.attempt_count.unwrap_or(1) == attempt;
+        let priority = match ack.state {
+            ChannelDeliveryState::Answered => 8,
+            ChannelDeliveryState::DisplayedToClient => 7,
+            ChannelDeliveryState::NativeInserted => 6,
+            ChannelDeliveryState::Failed if is_unknown_failure(ack) => 5,
+            ChannelDeliveryState::Failed if !is_resendable_failure(ack) => 4,
+            ChannelDeliveryState::Accepted => 3,
+            ChannelDeliveryState::Failed if current => 2,
+            ChannelDeliveryState::DeliveredToBridge if current => 1,
+            ChannelDeliveryState::Queued if current => 0,
+            _ => return None,
+        };
+        Some((priority, ack))
+    }).max_by_key(|(priority, _)| *priority).map(|(_, ack)| ack)
 }
 
 pub fn short_id_of(seed: &str) -> String {
     let trimmed = seed.trim();
-    if trimmed.len() <= 8 {
-        return trimmed.to_string();
+    // Never split a UTF-8 code point in a native ID.
+    let start = trimmed.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+    trimmed[start..].to_owned()
+}
+
+#[cfg(test)]
+mod v4_tests {
+    use super::*;
+    #[test]
+    fn session_and_entry_ids_are_bounded_unicode() {
+        assert!(valid_native_id("project:会话-123"));
+        assert!(valid_native_id(&"猫".repeat(256)));
+        assert!(!valid_native_id(&"猫".repeat(257)));
+        assert!(!valid_native_id("abc\t"));
+        assert!(!valid_native_id(""));
+        assert_eq!(short_id_of("1234测试abcde"), "4测试abcde");
     }
-    trimmed[trimmed.len() - 8..].to_string()
 }

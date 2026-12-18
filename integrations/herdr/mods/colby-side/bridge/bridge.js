@@ -4,10 +4,10 @@ import { appHome, hc, notify, panes, playSound, readTextFile, setShared, spaces,
 import * as fs from "fs/promises";
 import { syncVersions } from "./versions.js";
 import { bindRole } from "./binding.js";
-import { TOPOLOGY_AGENT, applyTopology, buildSnapshot, claimOf, followSessions, mergeRules, notifies, parseTopology, pendingCards, planRoleFiles, roleCard, rolePaths, rolesDir, sha256, spaceOfTerminals, spawnArgs, terminalsOfSessions, time } from "./classify.js";
+import { TOPOLOGY_AGENT, hubEndpoint, statusPath, applyTopology, buildSnapshot, claimOf, followSessions, mergeRules, notifies, parseTopology, pendingCards, planRoleFiles, roleCard, rolePaths, rolesDir, sha256, spaceOfTerminals, spawnArgs, terminalsOfSessions, time } from "./classify.js";
 
-const BASE = "http://localhost:4999";
 const MAX_CONVERSATIONS = 80;
+const STATUS_BATCH = 4;
 
 // Module scope on purpose: it outlives a layout switch but not an app restart, so
 // switching pages never repeats a toast and problems older than this run never raise one.
@@ -15,15 +15,18 @@ const seen = new Set();
 let armed = false;
 let published = "";
 
-async function get(path) {
-  const response = await fetch(BASE + path);
+async function get({ base, profile }, path) {
+  const response = await fetch(base + path, { headers: { "X-OAB-Profile": profile } });
   if (!response.ok) throw new Error(`${path}: ${response.status}`);
   return response.json();
 }
 
 async function rules() {
-  try { return mergeRules(JSON.parse((await readTextFile(`${appHome()}/bridge-alerts.json`)) ?? "{}")); }
-  catch { return mergeRules({}); }
+  const text = await readTextFile(`${appHome()}/bridge-alerts.json`);
+  if (text == null) return mergeRules({});
+  const raw = JSON.parse(text.replace(/^\uFEFF/, ""));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid bridge-alerts.json");
+  return mergeRules(raw);
 }
 
 function publish(snapshot) {
@@ -113,7 +116,7 @@ async function start(role, topology, config) {
     if (!launcher) throw new Error(`没有 ${role.spawn.client} 的启动方式`);
     const space = role.spawn.space ?? spaces().find((s) => s.active)?.id ?? null;
     const claimed = { ...role, spawn: { ...role.spawn, nonce } };
-    const result = await hc(spawnArgs(claimed, launcher, roleCard(role, topology, rolePaths(topology, appHome()).get(role.name)), space));
+    const result = await hc(spawnArgs(claimed, launcher, roleCard(role, topology, rolePaths(topology, appHome()).get(role.name)), space, config.endpoint.profile));
     if (result.code !== 0) throw new Error(result.stderr || result.stdout || `hc 退出码 ${result.code}`);
     const address = JSON.parse(result.stdout).address;
     await editRole(role.name, (r) => ({ ...r, terminal: address }));
@@ -134,9 +137,9 @@ async function syncRoleFiles(topology) {
   if (!topology.roles.length) for (const folder of [dir, dir.replace(/\/roles$/, "")]) await fs.rmdir(folder).catch(() => {}); // no roles, no trace
 }
 
-async function sendCard(card) {
-  const response = await fetch(`${BASE}/channel/messages`, {
-    method: "POST", headers: { "content-type": "application/json" },
+async function sendCard({ base, profile }, card) {
+  const response = await fetch(`${base}/channel/messages`, {
+    method: "POST", headers: { "content-type": "application/json", "X-OAB-Profile": profile },
     body: JSON.stringify({ messageId: `role-card-${card.role}-${card.id}`, fromAgentId: TOPOLOGY_AGENT, fromAgentName: "协作拓扑", toAgentId: card.to, kind: "chat", content: card.text, createdAt: Date.now(), requiresAck: true, expectsResponse: false }),
   });
   if (!response.ok) throw new Error(String(response.status));
@@ -163,7 +166,7 @@ async function reconcile(topology, agents, config, sessionTerminals) {
   const current = parseTopology(await readTextFile(topologyFile()));
   for (const card of pendingCards(current, agents, rolePaths(current, appHome()))) {
     try {
-      await sendCard(card);
+      await sendCard(config.endpoint, card);
       await editRole(card.role, (r) => {
         if (r.session !== card.session || r.sendCard !== card.token) return r;
         const { sendCard: _sent, ...rest } = r;
@@ -174,19 +177,33 @@ async function reconcile(topology, agents, config, sessionTerminals) {
 }
 
 export async function poll() {
-  const config = await rules();
+  let config;
   try {
+    config = await rules();
+    config.endpoint = hubEndpoint(config);
+    const { port, profile } = config.endpoint;
+    if (profile !== "default") {
+      const health = await get(config.endpoint, "/health");
+      if (health.product !== "open-agent-bridge" || health.protocolMajor !== 2 || health.status !== "ok" || health.hub?.protocol !== 4 ||
+          health.hub.profile !== profile || health.hub.port !== port) throw new Error("Wrong OAB profile or port");
+    }
     const now = Date.now();
-    const agentsRaw = await get("/agents?entryType=client");
-    const conversations = await get("/channel/conversations");
+    const agentsRaw = await get(config.endpoint, "/agents?entryType=client");
+    const conversations = await get(config.endpoint, "/channel/conversations");
     const recent = conversations
       .filter((c) => c.lastMessage && now - time(c.lastMessage.createdAt) < config.windowHours * 3600000)
       .sort((a, b) => time(b.lastMessage.createdAt) - time(a.lastMessage.createdAt))
       .slice(0, MAX_CONVERSATIONS);
     const items = [];
-    for (const conv of recent) {
-      const status = await get(`/channel/messages/${conv.conversationId}/${conv.lastMessage.messageId}/status`);
-      items.push({ conv, status });
+    // Herdr fetch already caps each HTTP request. Drain each small batch before
+    // the next (or a failed poll), without changing snapshot order or completeness.
+    for (let i = 0; i < recent.length; i += STATUS_BATCH) {
+      const batch = await Promise.allSettled(recent.slice(i, i + STATUS_BATCH).map(async conv =>
+        ({ conv, status: await get(config.endpoint, statusPath(conv)) })));
+      for (const item of batch) {
+        if (item.status === "rejected") throw item.reason;
+        items.push(item.value);
+      }
     }
     const agents = agentsRaw.agents ?? agentsRaw;
     const topologyText = await readTextFile(topologyFile());
@@ -196,13 +213,13 @@ export async function poll() {
     const sessionTerminals = await recordedSessions(terminals, config);
     const snapshot = applyTopology(buildSnapshot(agents, items, now, config), topology, agents, config, terminals, spaceOfTerminals(spaces(), panes()), sessionTerminals);
     const alerts = alertsFor(snapshot, config);
-    publish({ ...snapshot, alerts: alerts.map(item => item.body) });
+    publish({ ...snapshot, port, profile, alerts: alerts.map(item => item.body) });
     alert(alerts, config);
     if (!topology.invalid) { // a half-written file must not delete every role file
       await syncRoleFiles(topology).catch(() => {}); // before reconcile, so a terminal it starts finds its file
       await reconcile(topology, agents, config, sessionTerminals).catch(() => {}); // a write conflict settles on the next poll
     }
   } catch {
-    publish({ down: true, windowHours: config.windowHours, nodes: [], edges: [], roles: [], idle: 0, problems: 0 });
+    publish({ down: true, port: config?.endpoint?.port, windowHours: config?.windowHours, nodes: [], edges: [], roles: [], idle: 0, problems: 0 });
   }
 }

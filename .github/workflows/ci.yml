@@ -1,10 +1,14 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [production, main]
   pull_request:
     branches: [production, main]
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -20,9 +24,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - run: cargo build --workspace --all-targets
-      - run: cargo test --workspace --no-fail-fast
-      - run: cargo clippy --workspace --all-targets
+      - run: cargo build --locked --workspace --all-targets
+      - run: cargo test --locked --workspace --no-fail-fast
+      - run: cargo clippy --locked --workspace --all-targets
 
   frontend:
     runs-on: windows-latest
@@ -37,9 +41,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: frontend
-      - run: cargo build --all-targets
-      - run: cargo test
-      - run: cargo clippy --all-targets
+      - run: cargo build --locked --all-targets
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets
 
   dsh:
     runs-on: ubuntu-latest
@@ -53,7 +57,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: pnpm
           cache-dependency-path: dsh/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile --ignore-scripts
@@ -67,3 +71,98 @@ jobs:
         with:
           node-version: "22"
       - run: node --experimental-vm-modules --test "integrations/herdr/mods/**/*.test.mjs"
+
+  windows-v4:
+    # This is the real-process, headless gate. It deliberately does not claim
+    # that an interactive panel retained its HWND. Use the same verified inputs
+    # with scripts/v4_windows.py --headed on the separate desktop gate.
+    needs: [backend, frontend, dsh, herdr-mods]
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            backend
+            frontend
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check plugin package contracts
+        run: python -I -S -B scripts/test_plugin_packages.py
+      - name: Native adapter contract and synthetic proof checks
+        run: |
+          node --test connectors/omp/agent-bridge.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -S -B scripts/test_v4_gate.py
+      - name: Build two different real Hubs from the same source and lock
+        run: |
+          cargo build --locked --manifest-path backend/Cargo.toml -p oab-cli -p oab-server --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item backend/target/debug/oab-server.exe backend/target/debug/server-A.exe
+          cargo rustc --locked --manifest-path backend/Cargo.toml -p oab-server --bin oab-server -- -C opt-level=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --manifest-path frontend/Cargo.toml --bin oab-panel
+      - name: Verify official OMP 19.6.0 asset, then exercise dual-session upgrade and crash
+        env:
+          OAB_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP ('oab-verified-' + [guid]::NewGuid().ToString('N')))
+          try {
+            $repo = 'can1357/oh-my-pi'
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/v19.6.0" -UserAgent 'OAB-V4-CI'
+            $asset = @($release.assets | Where-Object name -CEQ 'omp-windows-x64.exe')
+            if ($release.tag_name -cne 'v19.6.0' -or $release.draft -or $release.prerelease -or $asset.Count -ne 1) {
+              throw 'Wrong OMP release or asset'
+            }
+            $asset = $asset[0]
+            $url = "https://github.com/$repo/releases/download/v19.6.0/omp-windows-x64.exe"
+            if ($asset.browser_download_url -cne $url -or $asset.digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+              throw 'Official asset URL or SHA-256 unavailable; do not run an unverified host'
+            }
+            $omp = Join-Path $dir.FullName 'omp-windows-x64.exe'
+            Invoke-WebRequest -Uri $url -OutFile $omp
+            $pins = @{}
+            foreach ($item in (@{
+              oab = 'backend/target/debug/oab.exe'
+              A = 'backend/target/debug/server-A.exe'
+              B = 'backend/target/debug/oab-server.exe'
+              panel = 'frontend/target/debug/oab-panel.exe'
+              extension = 'connectors/omp/agent-bridge.ts'
+              omp = $omp
+            }).GetEnumerator()) {
+              $file = Get-FileHash -LiteralPath $item.Value -Algorithm SHA256
+              $pins[$item.Key] = @{path=$file.Path; sha256=$file.Hash.ToLowerInvariant()}
+              Write-Host "$($item.Key) sha256=$($file.Hash)"
+            }
+            if ("sha256:$($pins.omp.sha256)" -cne $asset.digest -or (Get-Item $omp).Length -ne $asset.size) {
+              throw 'OMP asset failed integrity check'
+            }
+            $manifest = Join-Path $dir.FullName 'inputs.json'
+            $pins | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM $manifest
+            python -I -S -B scripts/v4_windows.py --manifest $manifest
+            if ($LASTEXITCODE) { throw 'V4 continuity check failed' }
+          } finally {
+            Remove-Item -LiteralPath $dir.FullName -Force -Recurse
+          }
+      - name: Install and reinstall Herdr on Windows PowerShell 5.1
+        shell: powershell
+        env:
+          HTTP_PROXY: http://127.0.0.1:10808
+          HTTPS_PROXY: http://127.0.0.1:10808
+          NO_PROXY: ""
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'PowerShell 5.1 required' }
+          & .\integrations\herdr\test-install.ps1
+          python -B -m unittest discover -s integrations/herdr/herdr-bridge -p test_relay.py

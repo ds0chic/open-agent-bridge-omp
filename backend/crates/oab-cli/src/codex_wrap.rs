@@ -53,10 +53,15 @@ pub async fn cmd_wrap_codex(
     extra_args: Vec<String>,
 ) -> Result<()> {
     let codex_bin = if cfg!(windows) { "codex.cmd" } else { "codex" };
+    let base = crate::hub::backend_url(None)?;
     cmd_wrap_codex_using(
         project, thread_id_opt, name_opt, extra_args, Path::new(codex_bin),
         None,
-        |_| Ok(()),
+        |cmd| {
+            cmd.env("OAB_BACKEND_URL", &base)
+                .env("OAB_PROFILE", oab_sys::hub::profile_name());
+            Ok(())
+        },
         |mut child, _, _| async move {
             let status = child.wait()?;
             anyhow::ensure!(status.success(), "codex exited with {status}");
@@ -65,6 +70,7 @@ pub async fn cmd_wrap_codex(
     ).await
 }
 
+#[expect(clippy::too_many_arguments, reason = "Existing private wrapper mirrors explicit CLI inputs and its test hooks")]
 pub(crate) async fn cmd_wrap_codex_using<F, Fut>(
     project: Option<PathBuf>,
     thread_id_opt: Option<String>,
@@ -123,21 +129,21 @@ where
         initialize_codex_ws(&mut ws).await?;
         let mut params = json!({"cwd":project_path});
         if let Some(tid) = &thread_id_opt { params["threadId"] = json!(tid); }
-        if require_new_uuid {
+        params["config"] = {
             // Override only bridge routing fields for this thread. No inherited credentials,
             // extra environment values, or edits to account/project configuration.
             let mut config = serde_json::Map::new();
             config.insert("mcp_servers.open-agent-bridge.env.AGENT_BRIDGE_CODEX_WS_URL".into(), json!(ws_url));
-            let oab_state_dir = state_dir();
+            let oab_state_dir = oab_sys::proc_tree::base_state_dir();
             let oab_state_dir = if oab_state_dir.is_absolute() { oab_state_dir } else { std::env::current_dir()?.join(oab_state_dir) };
             config.insert("mcp_servers.open-agent-bridge.env.AGENT_BRIDGE_STATE_DIR".into(), json!(oab_state_dir));
             for (var, value) in app_cmd.get_envs() {
-                if let (Some(var @ ("OAB_BACKEND_URL" | "AGENT_BRIDGE_IDENTITY")), Some(value)) = (var.to_str(), value.and_then(|v| v.to_str())) {
+                if let (Some(var @ ("OAB_BACKEND_URL" | "OAB_PROFILE" | "AGENT_BRIDGE_IDENTITY")), Some(value)) = (var.to_str(), value.and_then(|v| v.to_str())) {
                     config.insert(format!("mcp_servers.open-agent-bridge.env.{var}"), json!(value));
                 }
             }
-            params["config"] = Value::Object(config);
-        }
+            Value::Object(config)
+        };
         let method = if thread_id_opt.is_some() { "thread/resume" } else { "thread/start" };
         let result = thread_rpc(&mut ws, 2, method, params).await?;
         let tid = result["thread"]["id"].as_str().filter(|s| !s.is_empty()).context("app-server returned no thread id")?;
@@ -154,9 +160,9 @@ where
                 "Codex returned a previously registered session ID; refusing to save metadata or open it"
             );
         }
-        if require_new_uuid && !headless {
+        if thread_id_opt.is_none() && !headless {
             // Codex does not attach a second client to a completely unpersisted thread.
-            // Save metadata only on the fresh UUID; no user/model turn or old thread edit.
+            // Save only a thread we just started; never rename a resumed thread.
             let result = thread_rpc(&mut ws, 3, "thread/name/set",
                 json!({"threadId":tid,"name":name_opt.as_deref().unwrap_or("OAB launch")})).await?;
             anyhow::ensure!(result.is_object(), "thread/name/set returned an invalid result");
@@ -185,10 +191,7 @@ where
     } else {
         let mut tui_cmd = Command::new(codex_bin);
         configure(&mut tui_cmd)?;
-        tui_cmd.args(["resume", &bound_tid]);
-        if require_new_uuid {
-            tui_cmd.args(["--remote", &ws_url]);
-        }
+        tui_cmd.args(["resume", &bound_tid, "--remote", &ws_url]);
         tui_cmd.args(extra_args)
             .current_dir(&project_path)
             .env("AGENT_BRIDGE_CODEX_WS_URL", &ws_url)

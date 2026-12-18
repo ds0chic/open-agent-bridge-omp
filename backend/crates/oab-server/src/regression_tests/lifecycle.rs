@@ -5,7 +5,7 @@ use oab_store::now_ms;
 
 const AGE: i64 = 181 * 60 * 1000;
 const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
-const AID: &str = "client-omp-life";
+const AID: &str = "client-claude-life";
 const SID: &str = "native-session-123456789";
 
 async fn client_ws(base: &str, ids: &[&str]) -> Ws {
@@ -69,15 +69,15 @@ async fn idle_policy_real_registry_to_mcp_wake_to_direct_delivery() {
     let (base, state, _dir) = server().await;
     let c = reqwest::Client::new();
     let last = now_ms() - AGE;
-    state.store.session_activity(ID, "omp", SID, last).unwrap();
-    register(&c, &base, AID, "omp", SID, ID).await;
+    state.store.session_activity(ID, "claude", SID, last).unwrap();
+    register(&c, &base, AID, "claude", SID, ID).await;
     assert!(
         filtered(&c, &base, "sleeping").await.is_empty(),
         "registration without a WS is offline"
     );
     assert!(wake(&c, &base, AID).await["error"].is_string());
     let mut ws = client_ws(&base, &[AID]).await;
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     c.post(format!("{base}/agents/{AID}/heartbeat"))
         .send()
         .await
@@ -134,8 +134,8 @@ async fn idle_policy_real_registry_to_mcp_wake_to_direct_delivery() {
     assert_eq!(stored_conversations(&state), 0);
     for target in [
         "client-omp",
-        "local::client-omp-life",
-        "peer::client-omp-life",
+        "local::client-claude-life",
+        "peer::client-claude-life",
         SID,
         "*",
     ] {
@@ -204,7 +204,7 @@ async fn idle_policy_real_registry_to_mcp_wake_to_direct_delivery() {
     assert_eq!(frame["data"]["content"], "only this request");
     assert_eq!(frame["data"]["meta"]["targetSessionId"], SID);
     assert_eq!(stored_conversations(&state), 1);
-    assert!(state.store.session_activity(ID, "omp", SID, 0).unwrap() > last);
+    assert!(state.store.session_activity(ID, "claude", SID, 0).unwrap() > last);
 }
 
 #[tokio::test]
@@ -213,7 +213,6 @@ async fn all_registered_adapters_share_one_exact_id_route_without_bulk_wake() {
     let c = reqwest::Client::new();
     let cases = [
         ("client-claude-1", "claude"),
-        ("client-omp-1", "omp"),
         ("client-codex-1", "codex"),
         ("client-opencode-1", "opencode"),
         ("client-grok-1", "grok"),
@@ -332,14 +331,15 @@ async fn dsh_real_open_session_can_sleep_but_catalog_ownership_cannot_wake_it() 
 async fn timer_notifies_once_and_offline_stale_unbound_are_not_sleepers() {
     let (base, state, _tmp) = server().await;
     let c = reqwest::Client::new();
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     register(&c, &base, "client-unbound", "opencode", "", ID).await;
     let _ws = client_ws(&base, &[AID, "client-unbound"]).await;
     assert!(wake(&c, &base, "client-unbound").await["error"].is_string());
     assert_eq!(filtered(&c, &base, "active").await.len(), 1);
     let mut ev = state.event_tx.subscribe();
     {
-        let mut entries = state.agents.write().await;
+        let mut index=state.registry.write().await;
+        let entries=&mut index.agents;
         entries
             .get_mut(AID)
             .unwrap()
@@ -354,9 +354,7 @@ async fn timer_notifies_once_and_offline_stale_unbound_are_not_sleepers() {
     crate::sweep_expired_once(&state).await.unwrap();
     assert!(ev.try_recv().is_err());
     state
-        .agents
-        .write()
-        .await
+        .registry.write().await.agents
         .get_mut(AID)
         .unwrap()
         .last_heartbeat = now_ms() - 61000;
@@ -386,16 +384,19 @@ async fn persisted_clock_does_not_create_offline_catalog_and_never_promotes_on_r
     let (base, state, _tmp) = server().await;
     let c = reqwest::Client::new();
     let last = now_ms() - WEEK;
-    state.store.session_activity(ID, "omp", SID, last).unwrap();
+    state.store.session_activity(ID, "claude", SID, last).unwrap();
     assert!(state.discover_sessions(ID).await.unwrap().is_empty());
-    let reopened = BridgeStore::open(state.store.db_path()).unwrap();
+    // The real writer lease now rejects a second open. Read this live
+    // clock via its owner; the storage suite exercises actual close/reopen.
+    assert!(BridgeStore::open(state.store.db_path()).is_err());
+    let reopened = state.store.clone();
     assert_eq!(
-        reopened.session_activity(ID, "omp", SID, now_ms()).unwrap(),
+        reopened.session_activity(ID, "claude", SID, now_ms()).unwrap(),
         last
     );
     assert!(
         reopened
-            .session_activity("other", "omp", SID, now_ms())
+            .session_activity("other", "claude", SID, now_ms())
             .unwrap()
             > last
     );
@@ -405,10 +406,10 @@ async fn persisted_clock_does_not_create_offline_catalog_and_never_promotes_on_r
             .unwrap()
             > last
     );
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     let mut ws = client_ws(&base, &[AID]).await;
     assert_eq!(filtered(&c, &base, "deep_sleep").await.len(), 1);
-    let owner = state.agent_ws.read().await[AID];
+    let owner = state.registry.read().await.agent_ws[AID];
     ws.send(WsMsg::Text(
         json!({"type":"identify_sessions","agentIds":[]})
             .to_string()
@@ -418,16 +419,16 @@ async fn persisted_clock_does_not_create_offline_catalog_and_never_promotes_on_r
     .unwrap();
     next(&mut ws, "identified_sessions").await;
     assert!(wake(&c, &base, AID).await["error"].is_string());
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     let _successor = client_ws(&base, &[AID]).await;
     state.release_agent_connection(AID, owner).await;
     assert_eq!(filtered(&c, &base, "deep_sleep").await.len(), 1);
     assert_eq!(wake(&c, &base, AID).await["changed"], true);
-    let activated = reopened.session_activity(ID, "omp", SID, 0).unwrap();
+    let activated = reopened.session_activity(ID, "claude", SID, 0).unwrap();
     assert!(activated > last);
     assert_eq!(wake(&c, &base, AID).await["changed"], false);
     assert_eq!(
-        reopened.session_activity(ID, "omp", SID, 0).unwrap(),
+        reopened.session_activity(ID, "claude", SID, 0).unwrap(),
         activated
     );
 }
@@ -472,7 +473,7 @@ async fn unregistered_dsh_connection_cannot_override_sleep_by_old_hello() {
 async fn sleeping_replies_retries_and_legacy_broadcast_do_not_auto_wake() {
     let (base, state, _dir) = server().await;
     let c = reqwest::Client::new();
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     let mut events = state.event_tx.subscribe();
     let mut sleeping = client_ws(&base, &[AID]).await;
     assert_eq!(
@@ -482,9 +483,7 @@ async fn sleeping_replies_retries_and_legacy_broadcast_do_not_auto_wake() {
     // Real traffic refreshes the idle clock while active.
     let prior = now_ms() - 60000;
     state
-        .agents
-        .write()
-        .await
+        .registry.write().await.agents
         .get_mut(AID)
         .unwrap()
         .lifecycle
@@ -502,7 +501,7 @@ async fn sleeping_replies_retries_and_legacy_broadcast_do_not_auto_wake() {
     assert_eq!(status, 201);
     next(&mut sleeping, "channel.message").await;
     assert!(
-        state.agents.read().await[AID]
+        state.registry.read().await.agents[AID]
             .lifecycle
             .unwrap()
             .last_activity_at
@@ -513,14 +512,12 @@ async fn sleeping_replies_retries_and_legacy_broadcast_do_not_auto_wake() {
     state.record_and_broadcast_ack(serde_json::from_value(json!({
         "conversationId":conv, "messageId":retry_id, "actorId":AID, "actorType":"bridge",
         "state":"failed","attemptCount":1,"timestamp":now_ms(), "detail":"delivery_failed_pre_native: synthetic"
-    })).unwrap()).unwrap();
+    })).unwrap()).await.unwrap();
     let (_, original) = post_status(&c, format!("{base}/channel/messages"), json!({
         "fromAgentId":AID, "identity":ID, "toAgentId":"operator","content":"question","expectsResponse":true
     })).await;
     state
-        .agents
-        .write()
-        .await
+        .registry.write().await.agents
         .get_mut(AID)
         .unwrap()
         .lifecycle
@@ -583,7 +580,7 @@ async fn rollback_after_first_observation_and_database_reopen_cannot_clear_eithe
     let c = reqwest::Client::new();
     let first = 1_800_000_000_000;
     state.test_activity_clock.store(first, Ordering::Relaxed);
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     let _ws = client_ws(&base, &[AID]).await;
     state
         .test_activity_clock
@@ -600,7 +597,7 @@ async fn rollback_after_first_observation_and_database_reopen_cannot_clear_eithe
         .test_activity_clock
         .store(first - 1000, Ordering::Relaxed);
     assert_eq!(filtered(&c, &base, "sleeping").await.len(), 1);
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     assert_eq!(filtered(&c, &base, "sleeping").await.len(), 1);
     state
         .test_activity_clock
@@ -611,8 +608,10 @@ async fn rollback_after_first_observation_and_database_reopen_cannot_clear_eithe
         .store(first - 1000, Ordering::Relaxed);
     assert_eq!(filtered(&c, &base, "deep_sleep").await.len(), 1);
     assert_eq!(stored_conversations(&state), 0);
-    let reg = state.agents.read().await[AID].registration.clone();
-    let reopened = Arc::new(BridgeStore::open(state.store.db_path()).unwrap());
+    let reg = state.registry.read().await.agents[AID].registration.clone();
+    // Rebuild from an independent SQLite backup under a new writer lease.
+    let backup = state.store.backup().unwrap();
+    let reopened = Arc::new(BridgeStore::open(&backup).unwrap());
     let (tx, _rx) = mpsc::unbounded_channel();
     let restored = AppState::new_isolated(reopened, tx, dir.path().to_path_buf());
     restored
@@ -620,12 +619,12 @@ async fn rollback_after_first_observation_and_database_reopen_cannot_clear_eithe
         .store(first - 1000, Ordering::Relaxed);
     restored.register_agent(reg).await.unwrap();
     assert_eq!(
-        restored.agents.read().await[AID].lifecycle.unwrap().state,
+        restored.registry.read().await.agents[AID].lifecycle.unwrap().state,
         oab_protocol::api::LifecycleState::DeepSleep
     );
     assert_eq!(wake(&c, &base, AID).await["changed"], true);
     assert_eq!(
-        restored.store.session_clock(ID, "omp", SID, 0).unwrap(),
+        state.store.session_clock(ID, "claude", SID, 0).unwrap(),
         (first - 1000, 0)
     );
     assert_eq!(filtered(&c, &base, "active").await.len(), 1);
@@ -636,14 +635,14 @@ async fn broadcast_fanout_does_not_extend_any_clock_but_direct_send_does() {
     use std::sync::atomic::Ordering;
     let (base, state, _dir) = server().await;
     let c = reqwest::Client::new();
-    let ids = [AID, "client-omp-two", "client-omp-three"];
+    let ids = [AID, "client-claude-two", "client-claude-three"];
     let sids = [SID, "native-2", "native-3"];
     state.test_activity_clock.store(1000, Ordering::Relaxed);
     for (aid, sid) in ids.iter().zip(sids) {
-        register(&c, &base, aid, "omp", sid, ID).await;
+        register(&c, &base, aid, "claude", sid, ID).await;
     }
     let _ws = client_ws(&base, &ids).await;
-    let clocks = || sids.map(|sid| state.store.session_activity(ID, "omp", sid, 0).unwrap());
+    let clocks = || sids.map(|sid| state.store.session_activity(ID, "claude", sid, 0).unwrap());
     assert_eq!(clocks(), [1000; 3]);
     state.test_activity_clock.store(2000, Ordering::Relaxed);
     let response: Value = c
@@ -756,14 +755,14 @@ async fn sleeping_mount_requires_exact_session_not_just_a_shared_process() {
 }
 
 #[tokio::test]
-async fn wake_rechecks_omp_and_unknown_mount_is_not_a_wakeable_route() {
+async fn wake_rechecks_opencode_and_unknown_mount_is_not_a_wakeable_route() {
     let (base, state, _dir) = server().await;
     let c = reqwest::Client::new();
-    mount_sleeping(&state, AID, "omp", SID).await;
+    mount_sleeping(&state, AID, "opencode", SID).await;
     let rows = filtered(&c, &base, "sleeping").await;
     assert_eq!(rows[0]["lifecycle"]["wakeable"], false, "{rows:?}");
     assert!(wake(&c, &base, AID).await["error"].is_string());
-    set_inbox(&state, SID, &[]);
+    set_inbox(&state, SID, &[SID]);
     assert_eq!(
         filtered(&c, &base, "sleeping").await[0]["lifecycle"]["wakeable"],
         true
@@ -771,7 +770,7 @@ async fn wake_rechecks_omp_and_unknown_mount_is_not_a_wakeable_route() {
     set_inbox(&state, "different", &[]);
     assert!(wake(&c, &base, AID).await["error"].is_string());
     assert!(filtered(&c, &base, "sleeping").await.is_empty());
-    set_inbox(&state, SID, &[]);
+    set_inbox(&state, SID, &[SID]);
     assert_eq!(wake(&c, &base, AID).await["changed"], true);
     let other = "client-codex-mount";
     mount_sleeping(&state, other, "codex", "thread").await;
@@ -794,80 +793,46 @@ async fn wake_rechecks_omp_and_unknown_mount_is_not_a_wakeable_route() {
 
 #[tokio::test]
 async fn omp_session_switch_never_reuses_a_live_ws_agent_id_for_another_session() {
-    use oab_connectors::{
-        omp::{omp_sidecar_path, OmpConnector},
-        HarnessConnector,
-    };
-    use oab_sys::proc_tree::ProcessOwner;
-    let (base, state, _dir) = server().await;
-    let c = reqwest::Client::new();
-    let pid = std::process::id();
-    let path = omp_sidecar_path(pid, &state.runtime_dir_path());
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let write_binding = |sid: &str| {
-        let mut data = serde_json::to_value(ProcessOwner::capture(pid).unwrap()).unwrap();
-        data["version"] = json!(1);
-        data["client"] = json!("omp");
-        data["sessionId"] = json!(sid);
-        std::fs::write(&path, data.to_string()).unwrap();
-    };
-    write_binding(SID);
-    state
-        .store
-        .session_activity(ID, "omp", SID, now_ms() - AGE)
-        .unwrap();
-    register(&c, &base, AID, "omp", SID, ID).await;
-    let mut reg = state
-        .agents
-        .read()
-        .await
-        .get(AID)
-        .unwrap()
-        .registration
-        .clone();
-    reg.pid = Some(pid);
-    state.register_agent(reg).await.unwrap();
-    let _ws = client_ws(&base, &[AID]).await;
-    let live = state.list_agents_enriched(&Default::default()).await;
-    assert!(live[0].lifecycle.unwrap().wakeable);
-    let snap = state.capture_snapshot(live, ID);
-    write_binding("new-native-session");
-    // The discovery snapshot predates the switch. PID alone still cannot bind.
-    let current = OmpConnector.discover_local(&snap).await;
-    let row = current
-        .iter()
-        .find(|s| s.native_session_id.as_deref() == Some("new-native-session"))
-        .unwrap();
-    assert!(row.agent_id.is_none(), "{row:?}");
-    assert!(filtered(&c, &base, "sleeping").await.is_empty());
-    assert!(wake(&c, &base, AID).await["error"].is_string());
-    assert!(state
-        .offline_target_error(Some(AID), ID)
-        .await
-        .unwrap()
-        .is_some());
-    assert_eq!(stored_conversations(&state), 0);
+    let (base,state,_dir)=server().await;
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    state.store.session_activity(ID,"omp",SID,now_ms()-AGE).unwrap();
+    let (mut ws,first)=super::v4::omp(&base,SID,8).await;
+    let aid=first["agentId"].as_str().unwrap();
+    assert_eq!(filtered(&c,&base,"sleeping").await[0]["agentId"],aid);
+    assert_eq!(wake(&c,&base,aid).await["changed"],true);
+    let mut update=super::v4::hello("new-native-session",9);
+    update["type"]=json!("session.update");
+    ws.send(WsMsg::Text(update.to_string().into())).await.unwrap();
+    let second=next(&mut ws,"hello_ok").await;
+    assert_ne!(first["agentId"],second["agentId"]);
+    assert_ne!(first["sessionToken"],second["sessionToken"]);
+    assert!(wake(&c,&base,aid).await["error"].is_string());
+    assert!(!state.registry.read().await.agent_ws.contains_key(aid));
+    let live=filtered(&c,&base,"active").await;
+    assert_eq!(live.len(),1);
+    assert_eq!(live[0]["agentId"],second["agentId"]);
+    assert_eq!(stored_conversations(&state),0);
 }
 
 #[tokio::test]
 async fn a_new_client_label_cannot_duplicate_one_native_activity_key() {
     let (base, state, _dir) = server().await;
     let c = reqwest::Client::new();
-    let successor = "client-omp-renewed";
+    let successor = "client-claude-renewed";
     let sibling = "client-codex-same-sid";
     state
         .store
-        .session_activity(ID, "omp", SID, now_ms() - AGE)
+        .session_activity(ID, "claude", SID, now_ms() - AGE)
         .unwrap();
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     register(&c, &base, sibling, "codex", SID, ID).await;
     let _old = client_ws(&base, &[AID, sibling]).await;
-    let mut renewed = state.agents.read().await[AID].registration.clone();
+    let mut renewed = state.registry.read().await.agents[AID].registration.clone();
     renewed.agent_id = successor.into();
-    renewed.client_info.as_mut().unwrap().client_name = "omp-coding-agent".into();
+    renewed.client_info.as_mut().unwrap().client_name = "claude-code".into();
     state.register_agent(renewed).await.unwrap();
     let _new = client_ws(&base, &[successor]).await;
-    assert!(!state.agents.read().await.contains_key(AID));
+    assert!(!state.registry.read().await.agents.contains_key(AID));
     assert!(wake(&c, &base, AID).await["error"].is_string());
     let sleepers = filtered(&c, &base, "sleeping").await;
     assert_eq!(sleepers.len(), 1);
@@ -913,7 +878,7 @@ async fn active_mount_disappears_on_tab_close_and_rejects_send_before_storage() 
         .unwrap()
         .is_some());
     assert_eq!(stored_conversations(&state), 0);
-    register(&c, &base, AID, "omp", SID, ID).await;
+    register(&c, &base, AID, "claude", SID, ID).await;
     let _ws = client_ws(&base, &[AID]).await;
     let rows: Vec<Value> = c
         .get(format!("{base}/agents?identity={ID}&transport=ws"))
@@ -1019,7 +984,7 @@ async fn legacy_repair_codex_rechecks_the_loaded_thread_and_stops_on_unload() {
         .await;
     assert_eq!(denied.healed, 0);
     assert!(!denied.results[0].ok);
-    assert!(state.surrogates.read().await.is_empty());
+    assert!(state.registry.read().await.surrogates.is_empty());
     assert_eq!(forbidden.load(Ordering::SeqCst), 0);
     assert_eq!(stored_conversations(&state), 0);
     fixture.abort();
@@ -1059,7 +1024,7 @@ async fn legacy_repair_antigravity_requires_mcp_not_a_shared_host_pid() {
     assert!(denied.results[0]
         .detail
         .contains("Reconnect Antigravity MCP"));
-    assert!(state.surrogates.read().await.is_empty());
-    assert!(state.agents.read().await.is_empty());
+    assert!(state.registry.read().await.surrogates.is_empty());
+    assert!(state.registry.read().await.agents.is_empty());
     assert_eq!(stored_conversations(&state), 0);
 }

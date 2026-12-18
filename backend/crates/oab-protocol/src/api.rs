@@ -174,6 +174,10 @@ pub struct StatusCounts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerStatusResponse {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_sha256: Option<String>,
     pub status: String,
     pub version: String,
     pub uptime_ms: i64,

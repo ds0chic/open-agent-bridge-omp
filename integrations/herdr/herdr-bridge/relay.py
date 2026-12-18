@@ -1,6 +1,6 @@
 """Runs the remote relay while this core session lives, including planned restarts.
 
-Started by Herdr's status bar (colby-workspace-status/relay.js) with --detach.
+Started by Herdr's status bar (colby-side/bridge/relay.js) with --detach.
 Owns two children: bridge.py (127.0.0.1:47000) and the `ssh -R` tunnel to the VPS.
 Blocks on the serve process and children; only after serve exits does it query for
 a replacement for up to 30 seconds, keeping its children alive during handover.
@@ -10,10 +10,9 @@ Follows the PID from Windows' connect-only `hc server status --json`. If status 
 unavailable, one unambiguous `hc serve` or `herdr-core serve` process is accepted.
 Never follows frontend `connect`, `attach` or holder processes.
 
-It also keeps the open-agent-bridge registry (127.0.0.1:4999) up, so the MCP bridge
-no longer lives inside whichever client happened to start first. When something else
-already serves 4999 (a manual `registry start`, or a client's embedded one) it waits
-on that process and takes over when it ends; otherwise it runs its own and restarts it.
+On startup it checks the configured local Hub once. Only when no listener is
+present does it ask the installed CLI to bring the profile up under its switch
+lock. The shared Hub is not a relay child to restart, replace or terminate.
 """
 import ctypes
 import json
@@ -38,6 +37,7 @@ CORE_QUERY_TIMEOUT = 4
 CORE_HANDOVER_TIMEOUT = 30
 LOG = os.path.join(ROOT, "relay.log")
 STATUS_PORT = 47001
+BRIDGE_PORT = 47000
 NO_WINDOW = 0x08000000
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 # Machine settings live beside this file: relay.json {"vps": "user@host",
@@ -48,7 +48,29 @@ SSH = ["ssh.exe", "-v", "-i", os.path.expanduser(CONFIG.get("key", r"~\.ssh\id_h
        "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
        "-R", "127.0.0.1:47000:127.0.0.1:47000", CONFIG["vps"]]
-REGISTRY_PORT = 4999
+
+def registry_endpoint(config):
+    profile = config.get("profile", "default")
+    if not isinstance(profile, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", profile):
+        raise ValueError("invalid OAB profile")
+    profile = profile.lower()
+    if re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", profile):
+        raise ValueError("reserved OAB profile")
+    if "oabPort" in config and "port" in config and config["oabPort"] != config["port"]:
+        raise ValueError("conflicting OAB ports")
+    port = config.get("oabPort", config.get("port", 4999 if profile == "default" else None))
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid or missing OAB port")
+    return profile, port
+
+
+class LocalOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
+PROFILE, REGISTRY_PORT = registry_endpoint(CONFIG)
 OAB = os.path.normpath(CONFIG["oab"])
 BACKOFF = [2, 5, 10, 30, 60]
 FORWARD_TIMEOUT = 30
@@ -92,7 +114,8 @@ def in_job():
     k32 = ctypes.windll.kernel32
     k32.GetCurrentProcess.restype = ctypes.c_void_p
     result = ctypes.c_int(0)
-    k32.IsProcessInJob(ctypes.c_void_p(k32.GetCurrentProcess()), None, ctypes.byref(result))
+    if not k32.IsProcessInJob(ctypes.c_void_p(k32.GetCurrentProcess()), None, ctypes.byref(result)):
+        return True  # no proof a shared Hub would outlive the window
     return bool(result.value)
 
 
@@ -207,15 +230,14 @@ def core_pid(timeout=CORE_QUERY_TIMEOUT):
     return None
 
 
-def stop_strays():
-    """Ends a bridge or tunnel left by the old scheduled task, so ours can bind."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe' or Name='ssh.exe'\" | "
-          "Where-Object { $_.CommandLine -like '*bridge.py*' -or $_.CommandLine -like '*-R 127.0.0.1:47000*' } | "
-          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }")
-    out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
-                         capture_output=True, text=True, creationflags=NO_WINDOW).stdout.split()
-    if out:
-        log(f"stopped strays {' '.join(out)}")
+def bridge_port_free():
+    """An occupied transport port is never permission to kill its owner."""
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", BRIDGE_PORT))
+        return True
+    except OSError:
+        return False
 
 
 def stale_forward():
@@ -307,22 +329,6 @@ def tunnel_loop():
 tunnel = [None]
 
 
-def port_owner(port):
-    """pid listening on 127.0.0.1:port, or None."""
-    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
-                         creationflags=NO_WINDOW).stdout
-    serving = None
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) != 5 or parts[1] != f"127.0.0.1:{port}" or parts[4] == "0":
-            continue
-        # A listener has remote port 0; the state word is localized when there is no console.
-        if parts[2].endswith(":0"):
-            return int(parts[4])
-        serving = int(parts[4])  # netstat sometimes omits the listener row; its accepted connections still name it
-    return serving
-
-
 def wait_pid(pid):
     k32 = ctypes.windll.kernel32
     handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
@@ -353,42 +359,50 @@ def follow_core(pid):
             stopping.wait(min(0.5, max(0, deadline - time.monotonic())))
 
 
-registry = [None]
+def registry_health():
+    request = urllib.request.Request(f"http://127.0.0.1:{REGISTRY_PORT}/health",
+                                     headers={"X-OAB-Profile": PROFILE})
+    with LOCAL_HTTP.open(request, timeout=2) as response:
+        health = json.load(response)
+    if (not isinstance(health, dict) or health.get("product") != "open-agent-bridge"
+            or health.get("protocolMajor") != 2 or health.get("status") != "ok"):
+        raise ValueError("different backend or Hub not ready")
+    hub = health.get("hub")
+    if hub is None and PROFILE == "default":
+        return  # Legacy default backend: observe only; never attempt hot enrollment.
+    if (not isinstance(hub, dict) or hub.get("protocol") != 4 or hub.get("profile") != PROFILE
+            or hub.get("port") != REGISTRY_PORT):
+        raise ValueError("different OAB profile, protocol or port")
 
 
-def registry_loop():
-    """Keeps the open-agent-bridge registry up while herdr-core runs."""
-    if os.path.basename(OAB).lower() != "oab-server.exe" or not os.path.isfile(OAB):
-        log("registry keeper requires the installed V2 oab-server.exe")
-        return
-    while not stopping.is_set():
-        owner = port_owner(REGISTRY_PORT)
-        if owner and owner != (registry[0].pid if registry[0] else None):
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{REGISTRY_PORT}/health", timeout=2) as response:
-                    health = json.load(response)
-                if health.get("product") != "open-agent-bridge" or health.get("protocolMajor") != 2:
-                    raise ValueError("different backend product or protocol")
-            except (ValueError, OSError) as error:
-                log(f"port {REGISTRY_PORT} belongs to another or unhealthy service: {error}")
-                return
-            log(f"V2 registry served by pid={owner}; waiting for it to end")
-            wait_pid(owner)
-            log(f"registry pid={owner} ended")
-            time.sleep(1)  # let a client's restart race settle; the loop rechecks the port
-            continue
-        out = open(os.path.join(ROOT, "registry.log"), "ab")
-        registry[0] = subprocess.Popen([OAB, "--headless", "--port", str(REGISTRY_PORT)],
-                                       creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
-                                       stdout=out, stderr=out)
-        out.close()
-        log(f"registry started pid={registry[0].pid}")
-        started = time.time()
-        code = registry[0].wait()
-        if not stopping.is_set():
-            log(f"registry exited code={code}, restarting")
-            # Gone at once means the port is taken by something port_owner did not see: go slower.
-            time.sleep(2 if time.time() - started > 5 else 15)
+def ensure_registry():
+    """Read-only check first. Busy/maintenance, bad replies and timeouts do
+    not mean 'vacant'. Only an explicit connection refusal permits oab up."""
+    try:
+        try:
+            registry_health()
+            return
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, ConnectionRefusedError):
+                raise
+        if in_job():
+            raise ValueError("start the Hub with oab up outside Herdr's window job")
+        cli = os.path.join(os.path.dirname(OAB), "oab.exe")
+        if (os.path.basename(OAB).lower() != "oab-server.exe"
+                or not os.path.isfile(OAB) or not os.path.isfile(cli)):
+            raise ValueError("install matching oab.exe and oab-server.exe")
+        env = {k: v for k, v in os.environ.items() if k.upper() not in
+               {"OAB_BACKEND_URL", "AGENT_BRIDGE_REGISTRY_URL", "OAB_PORT", "OAB_DB"}}
+        with open(os.path.join(ROOT, "registry.log"), "ab") as out:
+            profile_args = [f"--profile={PROFILE}"] if PROFILE.startswith("-") else ["--profile", PROFILE]
+            result = subprocess.run([cli, "up", *profile_args, "--port", str(REGISTRY_PORT), "--no-migrate"],
+                                    creationflags=NO_WINDOW, stdin=subprocess.DEVNULL, env=env,
+                                    stdout=out, stderr=out, timeout=45)
+        if result.returncode:
+            raise ValueError(f"oab up exited {result.returncode}; check registry.log and profile logs")
+        registry_health()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        log(f"OAB {PROFILE} at {REGISTRY_PORT} not ready: {error}; check relay.json and oab status")
 
 
 def main():
@@ -422,11 +436,10 @@ def main():
     except OSError:
         pass
     pid = core_pid()
-    if "--escaped" not in sys.argv and in_job():
-        if pid and spawn_outside():
-            return
     if not pid:
         log("herdr-core serve not running, relay not started")
+        return
+    if "--escaped" not in sys.argv and in_job() and spawn_outside():
         return
     server = socket.socket()
     try:
@@ -436,12 +449,16 @@ def main():
     server.listen()
     trim_logs()
     log(f"relay starting, following herdr-core pid={pid}")
-    stop_strays()
+    if not bridge_port_free():
+        log(f"bridge port {BRIDGE_PORT} is busy; check the existing transport before restarting")
+        server.close()
+        return
     bridge = [None]
 
     def bridge_loop():  # restarts bridge.py when it exits
         while not stopping.is_set():
-            bridge[0] = subprocess.Popen([PYW, os.path.join(ROOT, "bridge.py")], creationflags=NO_WINDOW)
+            bridge[0] = subprocess.Popen([PYW, os.path.join(ROOT, "bridge.py")], creationflags=NO_WINDOW,
+                                         env={**os.environ, "HERDR_BRIDGE_PORT": str(BRIDGE_PORT)})
             code = bridge[0].wait()
             if not stopping.is_set():
                 log(f"bridge exited code={code}, restarting")
@@ -451,7 +468,7 @@ def main():
     threading.Thread(target=serve, args=(server,), daemon=True).start()
     tunnel_thread = threading.Thread(target=tunnel_loop)
     tunnel_thread.start()
-    threading.Thread(target=registry_loop, daemon=True).start()
+    threading.Thread(target=ensure_registry, daemon=True).start()
 
     def keepalive():  # repeats the state so an idle reader in Herdr never sits silent
         while not stopping.wait(10):
@@ -468,7 +485,7 @@ def main():
 
     stopping.set()
     wake.set()
-    for p in (tunnel[0], bridge[0], registry[0]):
+    for p in (tunnel[0], bridge[0]):
         if p and p.poll() is None:
             p.kill()
     tunnel_thread.join()

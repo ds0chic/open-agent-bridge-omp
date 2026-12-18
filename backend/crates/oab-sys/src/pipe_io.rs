@@ -9,10 +9,19 @@ use tokio::io::{AsyncBufRead, AsyncReadExt};
 
 pub const MAX_LINE: usize = 1024 * 1024;
 
-pub async fn bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R, line: &mut String, limit: usize) -> io::Result<usize> {
+pub async fn bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut String,
+    limit: usize,
+) -> io::Result<usize> {
     line.clear();
     let count = reader.take(limit as u64 + 1).read_line(line).await?;
-    if count > limit { return Err(io::Error::new(io::ErrorKind::InvalidData, "NDJSON line too long")); }
+    if count > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NDJSON line too long",
+        ));
+    }
     Ok(count)
 }
 
@@ -65,7 +74,7 @@ pub fn normalize_pipe_path(raw: &str) -> String {
 }
 
 #[cfg(windows)]
-async fn open_pipe_with_retry(
+pub(crate) async fn open_pipe_with_retry(
     path: &str,
     owner: &ProcessOwner,
     timeout: Duration,
@@ -74,14 +83,23 @@ async fn open_pipe_with_retry(
 
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    if !path.starts_with(r"\\.\pipe\") { return Err(io::ErrorKind::PermissionDenied.into()); }
+    if !path.starts_with(r"\\.\pipe\") {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match ClientOptions::new().open(path) {
             Ok(client) => {
                 let mut pid = 0;
-                if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 { return Err(io::Error::last_os_error()); }
-                if !owner.is_current(pid) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "inbox owner changed")); }
+                if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if !owner.is_current(pid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "inbox owner changed",
+                    ));
+                }
                 return Ok(client);
             }
             Err(e) if e.raw_os_error() == Some(231) => {
@@ -98,9 +116,15 @@ async fn open_pipe_with_retry(
 #[cfg(unix)]
 async fn open_owned_socket(path: &str, owner: &ProcessOwner) -> io::Result<tokio::net::UnixStream> {
     let stream = tokio::net::UnixStream::connect(path).await?;
-    let pid = stream.peer_cred()?.pid().and_then(|p| u32::try_from(p).ok());
+    let pid = stream
+        .peer_cred()?
+        .pid()
+        .and_then(|p| u32::try_from(p).ok());
     if !pid.is_some_and(|pid| owner.is_current(pid)) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "inbox owner changed"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "inbox owner changed",
+        ));
     }
     Ok(stream)
 }
@@ -111,18 +135,20 @@ pub async fn send_ndjson_fire_and_forget(
     frames: &[Value],
     timeout: Duration,
 ) -> PipeDeliveryOutcome {
+    let mut wrote = false;
     let fut = async {
         #[cfg(windows)]
-        let mut stream = match open_pipe_with_retry(&normalize_pipe_path(socket_path), owner, timeout).await {
-            Ok(s) => s,
-            Err(e) => {
-                return PipeDeliveryOutcome {
-                    ok: false,
-                    kind: PipeOutcomeKind::PreNative,
-                    detail: format!("failed to open inbox pipe {socket_path}: {e}"),
-                };
-            }
-        };
+        let mut stream =
+            match open_pipe_with_retry(&normalize_pipe_path(socket_path), owner, timeout).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return PipeDeliveryOutcome {
+                        ok: false,
+                        kind: PipeOutcomeKind::PreNative,
+                        detail: format!("failed to open inbox pipe {socket_path}: {e}"),
+                    };
+                }
+            };
         #[cfg(not(windows))]
         let mut stream = match open_owned_socket(socket_path, owner).await {
             Ok(s) => s,
@@ -137,15 +163,22 @@ pub async fn send_ndjson_fire_and_forget(
 
         for frame in frames {
             let line = format!("{frame}\n");
+            wrote = true;
             if let Err(e) = stream.write_all(line.as_bytes()).await {
                 return PipeDeliveryOutcome {
                     ok: false,
-                    kind: PipeOutcomeKind::PreNative,
+                    kind: PipeOutcomeKind::Unknown,
                     detail: format!("failed to write frame to {socket_path}: {e}"),
                 };
             }
         }
-        let _ = stream.flush().await;
+        if let Err(error) = stream.flush().await {
+            return PipeDeliveryOutcome {
+                ok: false,
+                kind: PipeOutcomeKind::Unknown,
+                detail: format!("inbox flush error: {error}"),
+            };
+        }
         PipeDeliveryOutcome {
             ok: true,
             kind: PipeOutcomeKind::Accepted,
@@ -157,9 +190,46 @@ pub async fn send_ndjson_fire_and_forget(
         Ok(res) => res,
         Err(_) => PipeDeliveryOutcome {
             ok: false,
-            kind: PipeOutcomeKind::PreNative,
+            kind: if wrote {
+                PipeOutcomeKind::Unknown
+            } else {
+                PipeOutcomeKind::PreNative
+            },
             detail: format!("timed out opening/writing inbox socket {socket_path}"),
         },
+    }
+}
+
+/// An acknowledgement is safe only for the exact request that crossed the
+/// socket. A generic post-callback rejection is not permission to resend.
+fn classify_turn(reply: &Value, id: &str, session: &str) -> PipeDeliveryOutcome {
+    if reply["id"].as_str() == Some(id) && reply["sessionId"].as_str() == Some(session) {
+        if reply["type"] == "ack" && reply["ok"] == true && reply.get("phase").is_none() {
+            return PipeDeliveryOutcome {
+                ok: true,
+                kind: PipeOutcomeKind::Accepted,
+                detail: "turn acknowledged by the bound session".into(),
+            };
+        }
+        if reply["type"] == "rejected"
+            && reply["ok"] == false
+            && reply["phase"] == "pre_native"
+            && matches!(
+                reply["code"].as_str(),
+                Some("binding_not_current" | "inbox_busy")
+            )
+        {
+            return PipeDeliveryOutcome {
+                ok: false,
+                kind: PipeOutcomeKind::PreNative,
+                detail: reply["code"].as_str().unwrap_or_default().into(),
+            };
+        }
+    }
+    PipeDeliveryOutcome {
+        ok: false,
+        kind: PipeOutcomeKind::Unknown,
+        detail: "no conclusive receipt for the bound turn".into(),
     }
 }
 
@@ -170,19 +240,34 @@ pub async fn request_ndjson_ack(
     expected_id: Option<&str>,
     timeout: Duration,
 ) -> PipeDeliveryOutcome {
+    let requested_session = frame["sessionId"].as_str().unwrap_or_default();
+    if let Some(id) = expected_id {
+        if id.is_empty()
+            || frame["id"].as_str() != Some(id)
+            || requested_session.is_empty()
+            || frame["type"] != "user"
+        {
+            return PipeDeliveryOutcome {
+                ok: false,
+                kind: PipeOutcomeKind::PreNative,
+                detail: "invalid request binding".into(),
+            };
+        }
+    }
     let mut wrote = false;
     let fut = async {
         #[cfg(windows)]
-        let stream = match open_pipe_with_retry(&normalize_pipe_path(socket_path), owner, timeout).await {
-            Ok(s) => s,
-            Err(e) => {
-                return PipeDeliveryOutcome {
-                    ok: false,
-                    kind: PipeOutcomeKind::PreNative,
-                    detail: format!("inbox pipe error ({socket_path}): {e}"),
-                };
-            }
-        };
+        let stream =
+            match open_pipe_with_retry(&normalize_pipe_path(socket_path), owner, timeout).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return PipeDeliveryOutcome {
+                        ok: false,
+                        kind: PipeOutcomeKind::PreNative,
+                        detail: format!("inbox pipe error ({socket_path}): {e}"),
+                    };
+                }
+            };
         #[cfg(not(windows))]
         let stream = match open_owned_socket(socket_path, owner).await {
             Ok(s) => s,
@@ -201,7 +286,7 @@ pub async fn request_ndjson_ack(
         if let Err(e) = writer.write_all(payload.as_bytes()).await {
             return PipeDeliveryOutcome {
                 ok: false,
-                kind: PipeOutcomeKind::PreNative,
+                kind: PipeOutcomeKind::Unknown,
                 detail: format!("inbox write error: {e}"),
             };
         }
@@ -214,56 +299,23 @@ pub async fn request_ndjson_ack(
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(reply) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if let Some(eid) = expected_id {
-                if let Some(rid) = reply.get("id").and_then(|v| v.as_str()) {
-                    if rid != eid {
-                        continue;
-                    }
-                }
+            if !line.ends_with('\n') {
+                break;
             }
-            let kind_str = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match kind_str {
-                "ack" => {
-                    let ok = reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-                    if ok {
-                        return PipeDeliveryOutcome {
-                            ok: true,
-                            kind: PipeOutcomeKind::Accepted,
-                            detail: "turn accepted by the live session".to_string(),
-                        };
-                    }
-                    return PipeDeliveryOutcome {
-                        ok: false,
-                        kind: PipeOutcomeKind::PreNative,
-                        detail: reply
-                            .get("reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("host rejected the frame")
-                            .to_string(),
-                    };
-                }
-                "rejected" => {
-                    return PipeDeliveryOutcome {
-                        ok: false,
-                        kind: PipeOutcomeKind::PreNative,
-                        detail: reply
-                            .get("reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("host session rejected the frame")
-                            .to_string(),
-                    };
-                }
-                "pong" | "rebound" => {
-                    return PipeDeliveryOutcome {
-                        ok: true,
-                        kind: PipeOutcomeKind::Accepted,
-                        detail: trimmed.to_string(),
-                    };
-                }
-                _ => {}
+            let Ok(reply) = serde_json::from_str::<Value>(trimmed) else {
+                break;
+            };
+            if let Some(id) = expected_id {
+                return classify_turn(&reply, id, requested_session);
+            }
+            if (frame["type"] == "ping" && reply["type"] == "pong")
+                || (frame["type"] == "rebind" && reply["type"] == "rebound" && reply["ok"] == true)
+            {
+                return PipeDeliveryOutcome {
+                    ok: true,
+                    kind: PipeOutcomeKind::Accepted,
+                    detail: trimmed.to_owned(),
+                };
             }
         }
         PipeDeliveryOutcome {
@@ -287,7 +339,11 @@ pub async fn request_ndjson_ack(
     }
 }
 
-pub async fn ping_host_inbox(socket_path: &str, owner: &ProcessOwner, timeout: Duration) -> Option<HostPingReply> {
+pub async fn ping_host_inbox(
+    socket_path: &str,
+    owner: &ProcessOwner,
+    timeout: Duration,
+) -> Option<HostPingReply> {
     let frame = serde_json::json!({ "type": "ping" });
     let outcome = request_ndjson_ack(socket_path, owner, &frame, None, timeout).await;
     if !outcome.ok {
@@ -322,7 +378,10 @@ pub async fn ping_host_inbox(socket_path: &str, owner: &ProcessOwner, timeout: D
         .unwrap_or_default();
     Some(HostPingReply {
         session_id: v.get("sessionId").and_then(|x| x.as_str()).map(Into::into),
-        project_path: v.get("projectPath").and_then(|x| x.as_str()).map(Into::into),
+        project_path: v
+            .get("projectPath")
+            .and_then(|x| x.as_str())
+            .map(Into::into),
         name: v.get("name").and_then(|x| x.as_str()).map(Into::into),
         sessions,
     })
@@ -350,7 +409,7 @@ mod tests {
             let req: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req["type"], "user");
             writer
-                .write_all(b"{\"type\":\"ack\",\"id\":\"m-1\",\"ok\":true}\n")
+                .write_all(b"{\"type\":\"ack\",\"id\":\"m-1\",\"sessionId\":\"s-1\",\"ok\":true}\n")
                 .await
                 .unwrap();
             writer.flush().await.unwrap();
@@ -362,7 +421,14 @@ mod tests {
             "sessionId": "s-1",
             "message": { "role": "user", "content": "hi" }
         });
-        let outcome = request_ndjson_ack(&pipe_name, &ProcessOwner::capture(std::process::id()).unwrap(), &frame, Some("m-1"), Duration::from_secs(2)).await;
+        let outcome = request_ndjson_ack(
+            &pipe_name,
+            &ProcessOwner::capture(std::process::id()).unwrap(),
+            &frame,
+            Some("m-1"),
+            Duration::from_secs(2),
+        )
+        .await;
         assert!(outcome.ok);
         assert_eq!(outcome.kind, PipeOutcomeKind::Accepted);
         server_task.await.unwrap();
@@ -379,6 +445,48 @@ mod framing_tests {
             super::bounded_line(&mut input, &mut line, 4).await.unwrap();
             assert_eq!(line, expected);
         }
-        assert_eq!(super::bounded_line(&mut input, &mut line, 4).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            super::bounded_line(&mut input, &mut line, 4)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[cfg(test)]
+mod exact_turn_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn receipt_requires_exact_session_id_and_positive_result() {
+        let accepted = json!({"type":"ack","id":"m","sessionId":"s","ok":true});
+        assert_eq!(
+            classify_turn(&accepted, "m", "s").kind,
+            PipeOutcomeKind::Accepted
+        );
+        let refused = json!({"type":"rejected","id":"m","sessionId":"s","ok":false,
+                           "phase":"pre_native","code":"inbox_busy"});
+        assert_eq!(
+            classify_turn(&refused, "m", "s").kind,
+            PipeOutcomeKind::PreNative
+        );
+        for body in [
+            json!({"type":"ack","sessionId":"s","ok":true}),
+            json!({"type":"ack","id":"m","sessionId":"s"}),
+            json!({"type":"ack","id":"m","sessionId":"t","ok":true}),
+            json!({"type":"ack","id":"n","sessionId":"s","ok":true}),
+            json!({"type":"rebound","id":"m","sessionId":"s","ok":true}),
+            json!({"type":"rejected","id":"m","sessionId":"s","ok":false,"reason":"callback failed"}),
+            json!({"type":"rejected","id":"m","sessionId":"s","ok":false,"phase":"pre_native","code":"unknown"}),
+        ] {
+            assert_eq!(
+                classify_turn(&body, "m", "s").kind,
+                PipeOutcomeKind::Unknown,
+                "{body}"
+            );
+        }
     }
 }

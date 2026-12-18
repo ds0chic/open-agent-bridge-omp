@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub const HEADER_SESSION_TOKEN: &str = "x-oab-session-token";
+pub const HEADER_CLIENT_MESSAGE_ID: &str = "x-oab-client-message-id";
+pub const HEADER_AGENT_ID_ENCODED: &str = "x-oab-agent-id-encoded";
 pub const HEADER_AGENT_ID: &str = "x-oab-agent-id";
 pub const HEADER_AGENT_NAME: &str = "x-oab-agent-name";
 pub const HEADER_AGENT_NAME_ENCODED: &str = "x-oab-agent-name-encoded";
@@ -116,6 +119,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "identity": { "type": "string" },
                     "skill": { "type": "string" },
                     "project": { "type": "string" },
                     "healthyOnly": { "type": "boolean" },
@@ -132,6 +136,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string", "description": "Full agentId, full native session id, or `<peerId>::<agentId>` for a remote Tailscale peer session" },
                     "sessionId": { "type": "string", "description": "Full native session id" },
+                    "mode": { "type": "string", "enum": ["followup", "steer", "inject"], "description": "DSH only: one directly addressed, connected local session; no broadcast, peer target, or autoHeal." },
                     "broadcast": { "type": "boolean", "description": "Broadcast to all live sessions in this identity" },
                     "message": { "type": "string" },
                     "fromAgentId": { "type": "string", "description": "Optional explicit sender agentId (or native sessionId) when calling from a shared multi-session host like Antigravity or OpenCode" },
@@ -181,7 +186,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "heal_session",
-            "description": "Recover dropped peer bridges (OMP rebind, Hub surrogates, Antigravity auto-attach hook) and/or run stale sidecar GC (gc=true).",
+            "description": "Recover dropped peer bridges (Hub surrogates, Antigravity auto-attach hook) and/or run stale sidecar GC (gc=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -212,6 +217,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "identity": { "type": "string" },
                     "name": { "type": "string" },
                     "remarks": { "type": "string" }
                 }
@@ -238,6 +244,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "identity": { "type": "string" },
                     "conversationId": { "type": "string" },
                     "all": { "type": "boolean" },
                     "revive": { "type": "boolean", "description": "Restore a previously archived conversation" }
@@ -251,6 +258,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "required": ["messageId"],
                 "properties": {
+                    "identity": { "type": "string" },
                     "messageId": { "type": "string" },
                     "conversationId": { "type": "string" }
                 }
@@ -263,6 +271,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "required": ["messageId"],
                 "properties": {
+                    "identity": { "type": "string" },
                     "messageId": { "type": "string" },
                     "conversationId": { "type": "string" }
                 }
@@ -296,6 +305,21 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_tools_declare_optional_identity_and_only_send_declares_mode() {
+        let tools = mcp_tool_definitions();
+        for name in ["list_agents", "session_info", "channel_clear", "message_status", "resend_message"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["properties"]["identity"]["type"], "string", "{name}");
+            assert!(!schema["required"].as_array().is_some_and(|r| r.iter().any(|v| v == "identity")));
+        }
+        let with_mode: Vec<_> = tools.iter().filter(|t| t["inputSchema"]["properties"].get("mode").is_some()).collect();
+        assert_eq!(with_mode.len(), 1);
+        assert_eq!(with_mode[0]["name"], "send");
+        assert_eq!(with_mode[0]["inputSchema"]["properties"]["mode"]["enum"], json!(["followup", "steer", "inject"]));
+    }
 
     #[test]
     fn header_utf8_roundtrip_and_ascii_validation() {

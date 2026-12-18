@@ -1,7 +1,12 @@
+mod db;
+pub(crate) mod outbound;
+pub(crate) mod registry;
 mod lifecycle;
 mod native_presence;
 use native_presence::Presence;
 mod message_status;
+pub(crate) mod submissions;
+use oab_store::ClientRequest;
 use lifecycle::asleep;
 use oab_protocol::api::LifecycleState;
 
@@ -24,7 +29,7 @@ use oab_protocol::compat::{
     is_resendable_failure, AgentRegistration, ChannelAck, ChannelConversationListEntry,
     ChannelConversationSnapshot, ChannelDeliveryState, ChannelMessage, ChannelMessageKind,
     ClientSessionMetadata, RegistryEntry, RegistryEvent, SessionTransport,
-    DELIVERY_UNKNOWN, PRE_NATIVE_FAILURE,
+    RefusalProof, DELIVERY_UNKNOWN, PRE_NATIVE_FAILURE,
 };
 use oab_store::{now_ms, BridgeStore};
 use oab_sys::proc_tree::{find_connectors_dir, session_runtime_dir, ProcessSnapshot};
@@ -34,8 +39,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
+
+fn requires_dsh(msg: &ChannelMessage) -> bool {
+    msg.meta.as_ref().and_then(|m| m.get("dshOnly")).and_then(Value::as_bool) == Some(true)
+}
 
 fn delivery_meta(session_id: Option<String>, mode: Option<oab_protocol::api::DshMode>) -> Option<HashMap<String, Value>> {
     let mut meta = HashMap::new();
@@ -88,6 +97,7 @@ pub struct HubEvent {
 
 #[derive(Debug, Clone, Default)]
 pub struct DshConnState {
+    pub(crate) token: String,
     pub pid: Option<u32>,
     pub host: Option<String>,
     pub identity: String,
@@ -96,13 +106,9 @@ pub struct DshConnState {
     pub catalog: HashSet<String>,
 }
 
-/// A client resolved before a store write may disconnect during that write.
-/// Only a genuine inbox can accept a message without a live native receiver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
-    NativeOnly,
-    InboxAllowed,
-}
+// Persist exactly the route selected before the store write. A registration
+// appearing or disappearing later cannot reclassify that attempt.
+pub(crate) use oab_store::ReceiptRoute as Route;
 
 /// A successful write is not proof of native delivery. Preserve the original
 /// JSON by default and expose the immediate dispatch result only on request.
@@ -120,6 +126,23 @@ impl Submission {
             body["peerId"] = json!(peer);
         }
         Self::Direct { body, state }
+    }
+
+    /// The compatibility wire enum encodes uncertainty as a failed ACK.
+    /// Do not let a panel mistake a lost outcome for a retryable refusal.
+    pub(crate) async fn response_json(self, state: &AppState, include_receipt: bool) -> Value {
+        let mut body=self.into_json(include_receipt);
+        if include_receipt && body["deliveryState"]=="failed" {
+            let receipt=match serde_json::from_value(body["message"].clone()) {
+                Ok(msg)=>state.stored_ack_for_attempt(&msg).await.ok().flatten(),
+                Err(_)=>None,
+            };
+            body["deliveryState"]=match receipt {
+                Some(a) if !oab_protocol::compat::is_unknown_failure(&a)=>json!(a.state),
+                _=>json!("unknown"),
+            };
+        }
+        body
     }
 
     pub(crate) fn into_json(self, include_receipt: bool) -> Value {
@@ -145,14 +168,13 @@ impl Submission {
 }
 
 pub struct AppState {
+    pub(crate) drain: std::sync::OnceLock<Arc<crate::drain::Drain>>,
+    pub(crate) runtime: std::sync::OnceLock<oab_sys::hub::Runtime>,
+    fallback_instance: String,
     pub store: Arc<BridgeStore>,
+    db_queue: db::DatabaseQueue,
     pub connectors: Arc<ConnectorRegistry>,
-    pub agents: RwLock<HashMap<String, RegistryEntry>>,
-    pub ws_clients: RwLock<HashMap<usize, mpsc::Sender<String>>>,
-    pub agent_ws: RwLock<HashMap<String, usize>>,
-    pub dsh_conns: RwLock<HashMap<usize, DshConnState>>,
-    pub dsh_session_ws: RwLock<HashMap<String, usize>>,
-    pub surrogates: RwLock<HashMap<String, SurrogateTarget>>,
+    pub(crate) registry: registry::Registry,
     pub event_tx: broadcast::Sender<HubEvent>,
     pub next_ws_id: AtomicUsize,
     pub shutdown_tx: mpsc::UnboundedSender<()>,
@@ -161,7 +183,7 @@ pub struct AppState {
     pub(crate) test_activity_clock: std::sync::atomic::AtomicI64,
     #[cfg(test)]
     pub(crate) test_inbox: std::sync::Mutex<HashMap<String, oab_sys::pipe_io::HostPingReply>>,
-    pub backend_base_url: RwLock<String>,
+    backend_base_url: std::sync::OnceLock<String>,
     pub isolated_dirs: Option<PathBuf>,
     pub tailscale: Arc<TailscaleManager>,
 }
@@ -219,14 +241,13 @@ impl AppState {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(512);
         Arc::new(Self {
+            drain: std::sync::OnceLock::new(),
+            runtime: std::sync::OnceLock::new(),
+            fallback_instance: Uuid::new_v4().to_string(),
             store,
+            db_queue: db::DatabaseQueue::new(),
             connectors: Arc::new(ConnectorRegistry::new()),
-            agents: RwLock::new(HashMap::new()),
-            ws_clients: RwLock::new(HashMap::new()),
-            agent_ws: RwLock::new(HashMap::new()),
-            dsh_conns: RwLock::new(HashMap::new()),
-            dsh_session_ws: RwLock::new(HashMap::new()),
-            surrogates: RwLock::new(HashMap::new()),
+            registry: registry::Registry::default(),
             event_tx,
             next_ws_id: AtomicUsize::new(1),
             shutdown_tx,
@@ -235,18 +256,18 @@ impl AppState {
             test_activity_clock: std::sync::atomic::AtomicI64::new(0),
             #[cfg(test)]
             test_inbox: std::sync::Mutex::new(HashMap::new()),
-            backend_base_url: RwLock::new("http://127.0.0.1:4999".to_string()),
+            backend_base_url: std::sync::OnceLock::new(),
             isolated_dirs,
             tailscale,
         })
     }
 
     pub async fn set_backend_base_url(&self, base: String) {
-        *self.backend_base_url.write().await = base;
+        let _ = self.backend_base_url.set(base);
     }
 
     pub async fn backend_url(&self) -> String {
-        self.backend_base_url.read().await.clone()
+        self.backend_base_url.get().cloned().unwrap_or_else(|| "http://127.0.0.1:4999".into())
     }
 
     pub fn runtime_dir_path(&self) -> PathBuf {
@@ -256,7 +277,12 @@ impl AppState {
         }
     }
 
+    pub(crate) fn registered_only(&self) -> bool {
+        self.profile() != "default"
+    }
+
     pub fn capture_snapshot(&self, live: Vec<RegistryEntry>, identity: &str) -> SystemSnapshot {
+        debug_assert!(!self.registered_only(), "registered-only mode must not perform host discovery");
         match &self.isolated_dirs {
             // Isolated (test) hubs see only their own directories: no machine-wide
             // named pipes or processes, so discovery and heal never reach a real session.
@@ -291,42 +317,44 @@ impl AppState {
 
     /// A conversation as seen from `scope` (RC-5). `None` is the unscoped V1 compat read
     /// (V1 clients send no identity); a conversation of another identity is not found.
-    pub fn conversation_in(
+    pub async fn conversation_in(
         &self,
         conv_id: &str,
         scope: Option<&str>,
         include_suppressed: bool,
     ) -> anyhow::Result<Option<ChannelConversationSnapshot>> {
-        let snap = self.store.get_conversation_ex(conv_id, include_suppressed)?;
+        let id = conv_id.to_owned();
+        let snap = self.db(move |s| s.get_conversation_ex(&id, include_suppressed)).await?;
         Ok(snap.filter(|s| scope.is_none_or(|id| snapshot_identity(s) == id)))
     }
 
     /// Conversation list of `scope` (`None`: unscoped V1 compat read).
-    pub fn conversations_in(
+    pub async fn conversations_in(
         &self,
         scope: Option<&str>,
         pending_only: bool,
         include_suppressed: bool,
     ) -> anyhow::Result<Vec<ChannelConversationListEntry>> {
-        self.store.conversation_page(scope, None, pending_only, include_suppressed, u32::MAX, 0)
+        self.page(scope, None, pending_only, include_suppressed, u32::MAX, 0).await
     }
 
     /// Archive (`archived=true`) or revive a conversation of `scope`. Returns whether the
     /// archive state changed; a conversation of another identity is never touched.
-    pub fn set_conversation_archived(
+    pub async fn set_conversation_archived(
         &self,
         conv_id: &str,
         scope: Option<&str>,
         archived: bool,
     ) -> anyhow::Result<bool> {
-        let Some(snap) = self.conversation_in(conv_id, scope, true)? else {
+        let Some(snap) = self.conversation_in(conv_id, scope, true).await? else {
             return Ok(false);
         };
-        let changed = if archived {
-            self.store.suppress_conversation(conv_id)?
+        let id = conv_id.to_owned();
+        let changed = self.db(move |s| if archived {
+            s.suppress_conversation(&id)
         } else {
-            self.store.revive_conversation(conv_id)?
-        };
+            s.revive_conversation(&id)
+        }).await?;
         if changed {
             let event = if archived {
                 "channel.conversation.suppressed"
@@ -340,100 +368,109 @@ impl AppState {
 
     /// The namespace of a registered agent; agents that are not registered belong to none.
     pub async fn agent_identity(&self, agent_id: &str) -> Option<String> {
-        self.agents
-            .read()
-            .await
+        self.registry.read().await.agents
             .get(agent_id)
             .map(|e| e.registration.identity.clone().unwrap_or_else(|| "global".into()))
     }
 
-    /// Restore persisted name/remarks and record that this identity owns the session: a
-    /// bound session registered here is the only kind another identity can never heal
-    /// or message (RC-5, OPUS-12).
-    pub async fn enrich_registration(&self, mut reg: AgentRegistration) -> anyhow::Result<AgentRegistration> {
-        let bound = reg.session_status.as_deref() != Some("unbound");
-        if let Some(session) = &mut reg.session {
-            let identity = reg.identity.as_deref().unwrap_or("global");
-            if let Some(persisted) =
-                self.store
-                    .get_client_session_metadata(&session.client, identity, &session.id)?
-            {
-                if session.name.is_none() {
-                    session.name = persisted.name;
-                }
-                if session.remarks.is_none() {
-                    session.remarks = persisted.remarks;
+    /// Prepare storage before entering the short registry critical section.
+    /// A reconnect may supply defaults; only explicit metadata writes replace
+    /// an existing name or remarks.
+    pub(crate) async fn prepare_entry(&self, mut reg: AgentRegistration) -> anyhow::Result<RegistryEntry> {
+        let now = self.activity_now();
+        self.db(move |store| {
+            if let Some(session) = &mut reg.session {
+                let identity = reg.identity.as_deref().unwrap_or("global");
+                if reg.session_status.as_deref() != Some("unbound") && !session.id.is_empty() {
+                    let persisted = store.get_client_session_metadata(&session.client, identity, &session.id)?;
+                    if let Some(old) = persisted {
+                        if let Some(name) = old.name {
+                            reg.name.clone_from(&name);
+                            session.name = Some(name);
+                        }
+                        if old.remarks.is_some() { session.remarks = old.remarks; }
+                    } else {
+                        // Register ownership, not an override. Native titles
+                        // may still change on session.update. Explicit user
+                        // edits (and legacy stored metadata) take precedence.
+                        store.upsert_client_session_metadata(&session.client, identity, &session.id,None,None)?;
+                    }
                 }
             }
-            if bound && !session.id.is_empty() {
-                self.store.upsert_client_session_metadata(
-                    &session.client,
-                    identity,
-                    &session.id,
-                    session.name.as_deref(),
-                    session.remarks.as_deref(),
-                )?;
-            }
-        }
-        Ok(reg)
+            let lifecycle = Self::initial_lifecycle(store, &reg, now)?;
+            Ok(RegistryEntry { registration: reg, lifecycle, last_heartbeat: now_ms(), healthy: true, ws_connected: None })
+        }).await
     }
 
     pub async fn register_agent(&self, reg: AgentRegistration) -> anyhow::Result<RegistryEntry> {
-        let reg = self.enrich_registration(reg).await?;
-        let unmounted = self.unmount_surrogates_for(&reg).await;
-        let mut removed: Vec<String> = unmounted
-            .into_iter()
-            .filter(|id| id != &reg.agent_id)
-            .collect();
-        let mut guard = self.agents.write().await;
-        let lifecycle = self.initial_lifecycle(&reg)?;
-        for (existing_id, existing) in guard.iter() {
-            if existing_id == &reg.agent_id || removed.contains(existing_id) {
+        self.register_with_mount(reg, None).await
+    }
+
+    async fn register_with_mount(&self, reg: AgentRegistration, mount: Option<SurrogateTarget>)
+        -> anyhow::Result<RegistryEntry>
+    {
+        anyhow::ensure!(oab_protocol::compat::valid_native_id(&reg.agent_id)
+            && reg.identity.as_deref().is_none_or(oab_protocol::compat::valid_native_id)
+            && reg.session.as_ref().is_none_or(|s|s.id.is_empty() || oab_protocol::compat::valid_native_id(&s.id)),
+            "invalid agent, identity or native session id");
+        let mut entry = self.prepare_entry(reg).await?;
+        let reg = &entry.registration;
+        let identity = reg.identity.as_deref().unwrap_or("global");
+        let mut index = self.registry.write().await;
+        let mut removed = Vec::new();
+        for (id, old) in &index.agents {
+            let previous = &old.registration;
+            let same_identity = previous.identity.as_deref().unwrap_or("global") == identity;
+            if id == &reg.agent_id {
+                anyhow::ensure!(same_identity, "registration belongs to another identity");
+                anyhow::ensure!(previous.url != "dsh://ws", "session already belongs to DSH");
+                if let Some(binding) = index.bindings.get(id) {
+                    anyhow::ensure!(!binding.direct_omp && mount.is_none()
+                        && reg.session.as_ref().is_some_and(|s| s.id == binding.session)
+                        && reg.session.as_ref().map(|s| &s.client) == previous.session.as_ref().map(|s| &s.client),
+                        "active registration cannot be replaced via HTTP");
+                    // A pre-claim reconnect may repeat registration, but it
+                    // cannot alter the live owner's PID, state or routing.
+                    let mut current=old.clone();
+                    current.lifecycle=None;
+                    return Ok(current);
+                }
+                if index.agent_ws.contains_key(id) {
+                    anyhow::ensure!(mount.is_none() && previous.session.as_ref().map(|s| (&s.client, &s.id))
+                        == reg.session.as_ref().map(|s| (&s.client, &s.id)), "live route binding changed");
+                }
                 continue;
             }
-            let reg_is_client = reg.entry_type.as_deref() == Some("client");
-            let ex_is_client = existing.registration.entry_type.as_deref() == Some("client");
-            let same_client_label = existing.registration.client_info.as_ref().map(|c| &c.client_name)
-                == reg.client_info.as_ref().map(|c| &c.client_name);
-            let same_client = reg_is_client
-                && ex_is_client
-                && existing.registration.identity.as_deref().unwrap_or("global")
-                    == reg.identity.as_deref().unwrap_or("global")
+            if !same_identity { continue; }
+            let same_client = reg.entry_type.as_deref() == Some("client")
+                && previous.entry_type.as_deref() == Some("client")
                 && reg.session_status.as_deref() != Some("unbound")
-                && existing.registration.session_status.as_deref() != Some("unbound")
-                && match (&reg.session, &existing.registration.session) {
-                    // Native identity is the durable activity key. A different
-                    // MCP client label must not split it into two live routes.
-                    (Some(rs), Some(es)) => rs.client == es.client && rs.id == es.id
-                        && (same_client_label || (!rs.client.trim().is_empty() && !rs.id.trim().is_empty())),
-                    (None, None) => same_client_label && existing.registration.project_path == reg.project_path,
+                && previous.session_status.as_deref() != Some("unbound")
+                && match (&reg.session, &previous.session) {
+                    (Some(a), Some(b)) => !a.id.is_empty() && a.id == b.id && a.client == b.client,
+                    (None, None) => reg.client_info.as_ref().map(|c| &c.client_name)
+                        == previous.client_info.as_ref().map(|c| &c.client_name)
+                        && reg.project_path == previous.project_path,
                     _ => false,
                 };
-            let same_project_agent = reg.entry_type.as_deref().unwrap_or("agent") == "agent"
-                && existing.registration.entry_type.as_deref().unwrap_or("agent") == "agent"
-                && existing.registration.identity.as_deref().unwrap_or("global")
-                    == reg.identity.as_deref().unwrap_or("global")
-                && existing.registration.project_path == reg.project_path;
-            if same_client || same_project_agent {
-                removed.push(existing_id.clone());
+            let project = reg.entry_type.as_deref().unwrap_or("agent") == "agent"
+                && previous.entry_type.as_deref().unwrap_or("agent") == "agent"
+                && previous.project_path == reg.project_path;
+            if same_client || project {
+                anyhow::ensure!(!index.bindings.contains_key(id)
+                    && !(mount.is_some() && index.agent_ws.contains_key(id)), "live session already owned");
+                removed.push(id.clone());
             }
         }
-        for id in &removed {
-            guard.remove(id);
+        for id in &removed { index.remove(id); }
+        if let Some(mount) = mount {
+            index.surrogates.insert(reg.agent_id.clone(), mount);
+        } else {
+            index.surrogates.remove(&reg.agent_id);
         }
-        let mut entry = RegistryEntry {
-            lifecycle,
-            registration: reg.clone(),
-            last_heartbeat: now_ms(),
-            healthy: true,
-            ws_connected: None,
-        };
-        guard.insert(reg.agent_id.clone(), entry.clone());
-        // Registration alone is not proof of a working transport.
-        entry.lifecycle = None;
-        drop(guard);
-
-        let identity = reg.identity.as_deref().unwrap_or("global");
+        index.agents.insert(reg.agent_id.clone(), entry.clone());
+        drop(index);
+        entry.lifecycle = None; // Registration alone is not proof of transport.
         for id in removed {
             self.publish(identity, None, "agent.deregistered", json!({ "agentId": id }));
         }
@@ -442,85 +479,27 @@ impl AppState {
     }
 
     pub async fn deregister_agent_ids(&self, ids: &[String]) -> usize {
-        let mut removed = Vec::new();
-        {
-            let mut guard = self.agents.write().await;
-            for id in ids {
-                if let Some(e) = guard.remove(id) {
-                    removed.push((id.clone(), e.registration.identity.unwrap_or_else(|| "global".into())));
-                }
-            }
-        }
-        {
-            let mut surr = self.surrogates.write().await;
-            for id in ids {
-                surr.remove(id);
-            }
-        }
-        {
-            let mut aws = self.agent_ws.write().await;
-            for id in ids {
-                aws.remove(id);
-            }
-        }
-        {
-            let mut dsh_ws = self.dsh_session_ws.write().await;
-            for id in ids {
-                dsh_ws.remove(id);
-            }
-        }
-        for (id, identity) in &removed {
-            self.publish(identity, None, "agent.deregistered", json!({ "agentId": id }));
-        }
-        removed.len()
+        let mut registry = self.registry.write().await;
+        let removed = ids.iter().filter_map(|id| {
+            let entry = registry.remove(id)?;
+            Some((entry.registration.identity.unwrap_or_else(|| "global".into()), id.clone()))
+        }).collect::<Vec<_>>();
+        drop(registry);
+        let count = removed.len();
+        self.notify_offline(removed);
+        count
     }
 
-    /// A real client registering a native session takes over from any Hub surrogate
-    /// mounted for the same (harness, session id, identity). Returns the unmounted ids.
-    async fn unmount_surrogates_for(&self, reg: &AgentRegistration) -> Vec<String> {
-        if reg.url == SURROGATE_URL {
-            return Vec::new();
-        }
-        let Some(session) = reg.session.as_ref().filter(|s| !s.id.is_empty()) else {
-            return Vec::new();
-        };
-        let identity = reg.identity.as_deref().unwrap_or("global");
-        let mut surr = self.surrogates.write().await;
-        let ids: Vec<String> = surr
-            .iter()
-            .filter(|(_, t)| t.harness == session.client && t.session_id == session.id && t.identity == identity)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &ids {
-            surr.remove(id);
-        }
-        ids
-    }
-
-    /// Mount a Hub surrogate and register it under `agent_id`.
+    /// A late repair must never replace a live direct registration.
     pub async fn mount_surrogate(
-        &self,
-        agent_id: &str,
-        surr: SurrogateTarget,
-        project_path: &str,
-        name: Option<String>,
+        &self, agent_id: &str, surr: SurrogateTarget, project_path: &str, name: Option<String>,
     ) -> anyhow::Result<RegistryEntry> {
+        anyhow::ensure!(surr.harness != "omp", "OMP sessions reconnect directly");
         let reg = surrogate_registration(SurrogateRegistrationArgs {
-            agent_id,
-            harness: &surr.harness,
-            session_id: &surr.session_id,
-            project_path,
-            pid: surr.pid,
-            name,
-            transport: endpoint_to_transport(&surr.endpoint),
-            identity: &surr.identity,
+            agent_id, harness: &surr.harness, session_id: &surr.session_id, project_path,
+            pid: surr.pid, name, transport: endpoint_to_transport(&surr.endpoint), identity: &surr.identity,
         });
-        self.surrogates.write().await.insert(agent_id.to_string(), surr);
-        let entry = self.register_agent(reg).await;
-        if entry.is_err() {
-            self.surrogates.write().await.remove(agent_id);
-        }
-        entry
+        self.register_with_mount(reg, Some(surr)).await
     }
 
     fn check_surrogate(&self, surr: &SurrogateTarget) -> Result<(), String> {
@@ -534,7 +513,7 @@ impl AppState {
     /// still hosts the mounted native session. Surrogates send no heartbeats, so this
     /// replaces the heartbeat check for them.
     pub async fn surrogate_liveness(&self, agent_id: &str) -> Option<Result<(), String>> {
-        let surr = self.surrogates.read().await.get(agent_id).cloned()?;
+        let surr = self.registry.read().await.surrogates.get(agent_id).cloned()?;
         Some(match self.checked_mount(agent_id, &surr).await {
             Presence::Verified => Ok(()),
             Presence::Gone => Err("the mounted native session is no longer open".into()),
@@ -547,16 +526,22 @@ impl AppState {
     }
 
     pub async fn is_agent_ws_live_in(&self, agent_id: &str, identity: Option<&str>) -> bool {
-        if self.agent_ws.read().await.contains_key(agent_id) {
-            return true;
+        {
+            let reg = self.registry.read().await;
+            if reg.agent_ws.contains_key(agent_id) && identity.is_none_or(|ns| reg.agents.get(agent_id)
+                .is_some_and(|e| e.registration.identity.as_deref().unwrap_or("global") == ns)) {
+                return true;
+            }
+            if let Some(owner) = reg.dsh_session_ws.get(agent_id) {
+                if let Some(conn) = reg.dsh_conns.get(owner) {
+                    return reg.dsh_owner(agent_id, identity.unwrap_or(&conn.identity)).is_some();
+                }
+            }
+            if identity.is_some_and(|ns| reg.surrogates.get(agent_id).is_some_and(|m| m.identity != ns)) {
+                return false;
+            }
         }
-        if let Some(result) = self.surrogate_liveness(agent_id).await {
-            return result.is_ok();
-        }
-        let dsh_conns = self.dsh_conns.read().await;
-        dsh_conns.values().any(|c| {
-            identity.is_none_or(|id| c.identity == id) && c.sessions.contains(agent_id)
-        })
+        self.surrogate_liveness(agent_id).await.is_some_and(|result| result.is_ok())
     }
 
     pub async fn list_agents_enriched(&self, filter: &AgentQuery) -> Vec<RegistryEntry> {
@@ -604,7 +589,7 @@ impl AppState {
             }
             if ws_only && (reg.url == SURROGATE_URL || reg.url == "dsh://ws"
                 || reg.entry_type.as_deref() != Some("client")
-                || !self.agent_ws.read().await.contains_key(&reg.agent_id)) {
+                || !self.registry.read().await.agent_ws.contains_key(&reg.agent_id)) {
                 continue;
             }
             let (ws_conn, live) = if reg.url == SURROGATE_URL {
@@ -622,7 +607,7 @@ impl AppState {
                 let ws_conn = if reg.url == "dsh://ws" {
                     self.live_dsh_owner(&reg.agent_id, reg_ident).await.is_some()
                 } else {
-                    self.agent_ws.read().await.contains_key(&reg.agent_id)
+                    self.registry.read().await.agent_ws.contains_key(&reg.agent_id)
                 };
                 let live = if reg.entry_type.as_deref() == Some("client") {
                     entry.healthy && ws_conn
@@ -631,7 +616,7 @@ impl AppState {
                 } else {
                     entry.healthy
                 };
-                (ws_conn, live && !self.omp_switched(reg))
+                (ws_conn, live)
             };
             entry.ws_connected = Some(ws_conn);
             entry.healthy = live;
@@ -667,13 +652,13 @@ impl AppState {
     }
 
     async fn transport_error(&self, target_id: &str, identity: &str) -> anyhow::Result<Option<String>> {
-        if self.store.known_dsh_session(target_id)? {
+        if self.known_dsh(target_id).await? {
             if self.live_dsh_owner(target_id, identity).await.is_some() {
                 return Ok(None);
             }
             return Ok(Some(format!("DSH session {target_id} is offline in this namespace; the message was not stored.")));
         }
-        let target = self.agents.read().await.get(target_id).cloned();
+        let target = self.registry.read().await.agents.get(target_id).cloned();
         let Some(target) = target else {
             return Ok(if target_id.starts_with("client-") {
                 Some(format!(
@@ -690,9 +675,6 @@ impl AppState {
         }
         if target.registration.entry_type.as_deref() != Some("client") {
             return Ok(None);
-        }
-        if self.omp_switched(&target.registration) {
-            return Ok(Some(format!("Client session {target_id} is no longer open on that OMP host.")));
         }
         if target.registration.url == SURROGATE_URL {
             let check = self.surrogate_liveness(target_id).await
@@ -725,15 +707,7 @@ impl AppState {
     // A catalog entry or a previous hello is not enough. Use the current
     // session-to-WS owner, not the first connection to mention a native id.
     async fn live_dsh_owner(&self, id: &str, identity: &str) -> Option<usize> {
-        let dsh = self.dsh_conns.read().await;
-        let owner = *self.dsh_session_ws.read().await.get(id)?;
-        let conn = dsh.get(&owner)?;
-        if conn.identity != identity || !conn.sessions.contains(id) {
-            return None;
-        }
-        let agents = self.agents.read().await;
-        let reg = &agents.get(id)?.registration;
-        (reg.url == "dsh://ws" && reg.identity.as_deref().unwrap_or("global") == identity).then_some(owner)
+        self.registry.read().await.dsh_owner(id, identity)
     }
 
     pub async fn message_target_liveness(&self, msg: &ChannelMessage) -> (bool, Option<String>) {
@@ -757,7 +731,10 @@ impl AppState {
             let reason = self.sleep_error(to_agent_id, msg_ident).await;
             return (reason.is_none(), reason);
         }
-        let target = self.agents.read().await.get(to_agent_id).cloned();
+        if requires_dsh(msg) {
+            return (false, Some("Original DSH session is no longer connected.".into()));
+        }
+        let target = self.registry.read().await.agents.get(to_agent_id).cloned();
         let Some(target) = target else {
             return (false, Some(format!("Original target {to_agent_id} is offline.")));
         };
@@ -766,9 +743,6 @@ impl AppState {
         }
         if target.registration.entry_type.as_deref() != Some("client") {
             return (true, None);
-        }
-        if self.omp_switched(&target.registration) {
-            return (false, Some(format!("Original target {to_agent_id} is no longer open on that OMP host.")));
         }
         if target.registration.url == SURROGATE_URL {
             if !matches!(self.surrogate_liveness(to_agent_id).await, Some(Ok(()))) {
@@ -845,11 +819,12 @@ impl AppState {
         let Some(to) = msg.to_agent_id.as_deref() else { return Ok(false) };
         let Some(reason) = self.sleep_error(to, message_identity(msg)).await else { return Ok(false) };
         self.record_and_broadcast_ack(ChannelAck {
+            refusal: msg.attempt_count.map(RefusalProof::NotQueued),
             conversation_id: msg.conversation_id.clone(), message_id: msg.message_id.clone(),
             state: ChannelDeliveryState::Failed, actor_id: to.into(), actor_type: "bridge".into(),
             timestamp: now_ms(), detail: Some(format!("{PRE_NATIVE_FAILURE} {reason}")),
             attempt_count: msg.attempt_count,
-        })?;
+        }).await?;
         Ok(true)
     }
 
@@ -857,15 +832,21 @@ impl AppState {
         self: &Arc<Self>, msg: &ChannelMessage, route: Route,
     ) -> anyhow::Result<ChannelDeliveryState> {
         if let Some(to_id) = msg.to_agent_id.as_deref() {
-            let surr = self.surrogates.read().await.get(to_id).cloned();
+            let dsh_only = requires_dsh(msg);
+            let surr = if dsh_only { None } else { self.registry.read().await.surrogates.get(to_id).cloned() };
             if let Some(surr) = surr {
                 if !self.prepare_surrogate_delivery(&surr, msg, to_id).await? {
                     return Ok(ChannelDeliveryState::Failed);
                 }
+                let permit = match self.drain.get() {
+                    Some(drain) => Some(drain.continuation().ok_or_else(|| anyhow::anyhow!("Hub is closing"))?),
+                    None => None,
+                };
                 let state = Arc::clone(self);
                 let msg_clone = msg.clone();
                 let to_owned = to_id.to_string();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = state.finish_surrogate_delivery(&surr, &msg_clone, &to_owned).await {
                         tracing::error!(message_id = %msg_clone.message_id, "surrogate post-native ACK failed: {e:#}");
                     }
@@ -876,7 +857,6 @@ impl AppState {
             let identity = message_identity(msg);
             let dsh_ws_id = self.live_dsh_owner(to_id, identity).await;
             if let Some(ws_id) = dsh_ws_id {
-                let tx = self.ws_clients.read().await.get(&ws_id).cloned();
                 let frame = json!({
                     "type": "deliver",
                     "sessionId": to_id,
@@ -894,28 +874,30 @@ impl AppState {
                         "meta": msg.meta,
                     }
                 });
-                let routed = tx.is_some_and(|tx| tx.try_send(frame.to_string()).is_ok());
-                let state = if routed {
-                    ChannelDeliveryState::DeliveredToBridge
-                } else {
-                    ChannelDeliveryState::Failed
+                let encoded = frame.to_string();
+                let write = {
+                    let reg = self.registry.read().await;
+                    reg.dsh_owner(to_id, identity)
+                        .filter(|id| *id == ws_id)
+                        .and_then(|id| reg.ws_clients.get(&id))
+                        .and_then(|tx| self.queue_delivery(tx, encoded, msg, outbound::Path::Dsh))
                 };
-                self.record_and_broadcast_ack(ChannelAck {
-                    conversation_id: msg.conversation_id.clone(), message_id: msg.message_id.clone(),
-                    state: state.clone(),
-                    actor_id: "hub".into(), actor_type: "bridge".into(), timestamp: now_ms(),
-                    detail: Some(if routed { "routed to DSH WebSocket".into() } else { format!("{PRE_NATIVE_FAILURE} DSH connection unavailable or full") }),
-                    attempt_count: msg.attempt_count,
-                })?;
-                return Ok(state);
+                if let Some(write) = write {
+                    return write.await?;
+                }
+                return self.refuse_before_queue(msg, "hub", "DSH connection unavailable or full").await;
+            }
+            if dsh_only {
+                return self.refuse_before_queue(msg, to_id, "DSH target no longer connected").await;
             }
             return self.push_to_agent(msg, to_id, route).await;
         }
         // Legacy V1 untargeted events have no per-session target. Exclude
         // a mixed WS as a whole rather than leak a broadcast into a sleeper.
         let identity = message_identity(msg);
-        let ws = self.agent_ws.read().await;
         let agents = self.observed_agents().await;
+        let reg = self.registry.read().await;
+        let ws = &reg.agent_ws;
         let blocked: HashSet<usize> = ws.iter()
             .filter(|(id, _)| agents.get(*id).is_some_and(asleep))
             .map(|(_, conn)| *conn).collect();
@@ -924,6 +906,21 @@ impl AppState {
             .map(|(id, _)| id.clone()).collect());
         self.publish(identity, audience, "channel.message", json!(msg));
         Ok(ChannelDeliveryState::Queued)
+    }
+
+    async fn refuse_before_queue(&self, msg: &ChannelMessage, to_id: &str, why: &str) -> anyhow::Result<ChannelDeliveryState> {
+        self.record_and_broadcast_ack(ChannelAck {
+            refusal: msg.attempt_count.map(RefusalProof::NotQueued),
+            conversation_id: msg.conversation_id.clone(),
+            message_id: msg.message_id.clone(),
+            state: ChannelDeliveryState::Failed,
+            actor_id: to_id.to_owned(),
+            actor_type: "bridge".into(),
+            timestamp: now_ms(),
+            detail: Some(format!("{PRE_NATIVE_FAILURE} {why}")),
+            attempt_count: msg.attempt_count,
+        }).await?;
+        Ok(ChannelDeliveryState::Failed)
     }
 
     /// Recheck the exact mount immediately before its delivery receipt. A
@@ -946,6 +943,7 @@ impl AppState {
         };
         if let Some(why) = refusal {
             self.record_and_broadcast_ack(ChannelAck {
+                refusal: msg.attempt_count.map(RefusalProof::NotQueued),
                 conversation_id: msg.conversation_id.clone(),
                 message_id: msg.message_id.clone(),
                 state: ChannelDeliveryState::Failed,
@@ -954,10 +952,11 @@ impl AppState {
                 timestamp: now_ms(),
                 detail: Some(format!("{PRE_NATIVE_FAILURE} {why}")),
                 attempt_count: msg.attempt_count,
-            })?;
+            }).await?;
             return Ok(false);
         }
         self.record_and_broadcast_ack(ChannelAck {
+            refusal: None,
             conversation_id: msg.conversation_id.clone(),
             message_id: msg.message_id.clone(),
             state: ChannelDeliveryState::DeliveredToBridge,
@@ -966,7 +965,7 @@ impl AppState {
             timestamp: now_ms(),
             detail: Some("Message received by Hub surrogate".into()),
             attempt_count: msg.attempt_count,
-        })?;
+        }).await?;
         Ok(true)
     }
 
@@ -982,11 +981,12 @@ impl AppState {
         if outcome.ok && matches!(surr.endpoint, DeliveryEndpoint::ClaudePipe { .. }) {
             return Ok(());
         }
-        let ack = if outcome.ok {
+        let ack = if outcome.ok && outcome.kind == PipeOutcomeKind::Accepted {
             ChannelAck {
+                refusal: None,
                 conversation_id: msg.conversation_id.clone(),
                 message_id: msg.message_id.clone(),
-                state: ChannelDeliveryState::DisplayedToClient,
+                state: ChannelDeliveryState::Accepted,
                 actor_id: to_id.to_owned(),
                 actor_type: "client".into(),
                 timestamp: now_ms(),
@@ -994,11 +994,10 @@ impl AppState {
                 attempt_count: msg.attempt_count,
             }
         } else {
-            let prefix = match outcome.kind {
-                PipeOutcomeKind::Unknown => DELIVERY_UNKNOWN,
-                _ => PRE_NATIVE_FAILURE,
-            };
+            let refused = !outcome.ok && outcome.kind == PipeOutcomeKind::PreNative;
+            let prefix = if refused { PRE_NATIVE_FAILURE } else { DELIVERY_UNKNOWN };
             ChannelAck {
+                refusal: if refused { msg.attempt_count.map(RefusalProof::DirectAdapter) } else { None },
                 conversation_id: msg.conversation_id.clone(),
                 message_id: msg.message_id.clone(),
                 state: ChannelDeliveryState::Failed,
@@ -1009,11 +1008,11 @@ impl AppState {
                 attempt_count: msg.attempt_count,
             }
         };
-        self.record_and_broadcast_ack(ack)
+        self.record_and_broadcast_ack(ack).await
     }
 
     /// Exact-harness clients are reachable only through their live WS connection.
-    fn route_for(&self, entry: &RegistryEntry) -> Route {
+    pub(crate) fn route_for(&self, entry: &RegistryEntry) -> Route {
         if entry.registration.entry_type.as_deref() == Some("client")
             && entry
                 .registration
@@ -1028,8 +1027,8 @@ impl AppState {
     }
 
     async fn registered_route(&self, id: Option<&str>) -> Route {
-        let agents = self.agents.read().await;
-        id.and_then(|id| agents.get(id))
+        let reg = self.registry.read().await;
+        id.and_then(|id| reg.agents.get(id))
             .map(|entry| self.route_for(entry))
             .unwrap_or(Route::InboxAllowed)
     }
@@ -1054,7 +1053,7 @@ impl AppState {
     /// Deliver a targeted channel message on the target's own WS connection only (RC-6),
     /// never through the shared event bus that every connection reads.
     async fn push_to_agent(
-        &self,
+        self: &Arc<Self>,
         msg: &ChannelMessage,
         to_id: &str,
         route: Route,
@@ -1062,49 +1061,84 @@ impl AppState {
         let identity = msg.identity.as_deref().unwrap_or("global");
         // Anonymous watchers of the namespace learn that something changed, not what.
         self.publish(identity, Some(Vec::new()), "channel.message", Value::Null);
-        let conn = self.agent_ws.read().await.get(to_id).copied();
-        let tx = match conn {
-            Some(id) => self.ws_clients.read().await.get(&id).cloned(),
-            None => None,
+        // Capture a single concrete generation. A reconnect between SQLite
+        // commit and queue admission may not inherit the old handoff.
+        let (conn, binding) = {
+            let reg = self.registry.read().await;
+            (reg.agent_ws.get(to_id).copied(), reg.binding(to_id).cloned())
         };
-        let frame = json!(RegistryEvent {
+        let mut frame = json!(RegistryEvent {
             event_type: "channel.message".into(),
             timestamp: chrono::Utc::now().to_rfc3339(),
             data: json!(msg),
-        })
-        .to_string();
-        if tx.is_some_and(|tx| tx.try_send(frame).is_ok()) {
-            return Ok(ChannelDeliveryState::Queued);
+        });
+        if let Some(b) = &binding {
+            if b.identity != identity || b.session.is_empty()
+                || msg.meta.as_ref().and_then(|m|m.get("targetSessionId")).and_then(Value::as_str)
+                    .is_some_and(|target| target != b.session) {
+                return self.refuse_before_queue(msg, to_id, "target session changed before dispatch").await;
+            }
+            let proof = oab_store::DeliveryBinding {
+                session_id: b.session.clone(), session_epoch: b.epoch,
+                delivery_token: Uuid::new_v4().to_string(),
+            };
+            let (stored, pin) = (msg.clone(), proof.clone());
+            anyhow::ensure!(self.db(move |db| db.pin_delivery(&stored,&pin)).await?,
+                "Attempt already bound or stale; check the original status");
+            if b.direct_omp {
+                let attempt = msg.attempt_count.unwrap_or(1);
+                frame = json!({"type":"channel.message", "conversationId":msg.conversation_id,
+                    "messageId":msg.message_id, "attempt":attempt,
+                    "deliveryKey":format!("{}:{attempt}",msg.message_id),
+                    "content":build_injection_prompt(msg, "reply (open-agent-bridge MCP tool)",false),
+                    "expectsResponse":msg.expects_response.unwrap_or(true), "actorId":to_id });
+            }
+            frame["targetSessionId"] = json!(proof.session_id);
+            frame["sessionEpoch"] = json!(proof.session_epoch);
+            frame["deliveryToken"] = json!(proof.delivery_token);
         }
-        if route == Route::NativeOnly || self.store.known_dsh_session(to_id)? {
-            // The session disconnected between the liveness check and this push.
-            self.record_and_broadcast_ack(ChannelAck {
-                conversation_id: msg.conversation_id.clone(),
-                message_id: msg.message_id.clone(),
-                state: ChannelDeliveryState::Failed,
-                actor_id: to_id.to_string(),
-                actor_type: "bridge".into(),
-                timestamp: now_ms(),
-                detail: Some(format!(
-                    "{PRE_NATIVE_FAILURE} session {to_id} disconnected or its queue was full before delivery"
-                )),
-                attempt_count: msg.attempt_count,
-            })?;
-            return Ok(ChannelDeliveryState::Failed);
+        let encoded = frame.to_string();
+        let path = if binding.is_some() {
+            outbound::Path::Bound
+        } else if route == Route::NativeOnly {
+            outbound::Path::LegacyNative
+        } else {
+            outbound::Path::LegacyInbox
+        };
+        let write = {
+            let reg = self.registry.read().await;
+            let exact = reg.agents.get(to_id).is_some_and(|entry| {
+                let agent = &entry.registration;
+                agent.identity.as_deref().unwrap_or("global") == identity
+                    && agent.session_status.as_deref() != Some("unbound")
+                    && entry.healthy && !asleep(entry)
+                    && self.route_for(entry) == route
+                    && msg.meta.as_ref().and_then(|m| m.get("targetSessionId"))
+                        .and_then(Value::as_str)
+                        .is_none_or(|sid| agent.session.as_ref().is_some_and(|s| s.id == sid))
+            });
+            conn.filter(|id| exact && reg.agent_ws.get(to_id) == Some(id)
+                && reg.bindings.get(to_id) == binding.as_ref())
+                .and_then(|id| reg.ws_clients.get(&id))
+                .and_then(|tx| self.queue_delivery(tx, encoded, msg, path))
+        };
+        if let Some(write) = write {
+            return write.await?;
         }
-        // Any other target reads the stored message from its inbox (V1 contract).
+        if route == Route::NativeOnly || binding.is_some() || self.known_dsh(to_id).await? {
+            return self.refuse_before_queue(msg, to_id, "session disconnected or queue was full before delivery").await;
+        }
         Ok(ChannelDeliveryState::Queued)
     }
 
-    pub fn record_and_broadcast_ack(&self, ack: ChannelAck) -> anyhow::Result<()> {
-        let (saved, created) = self.store.add_ack(ack)?;
-        if created { self.publish_ack(&saved)?; }
+    pub async fn record_and_broadcast_ack(&self, ack: ChannelAck) -> anyhow::Result<()> {
+        let (saved, created) = self.db(move |db| db.add_ack(ack)).await?;
+        if created { self.publish_ack(&saved).await?; }
         Ok(())
     }
 
-    /// An ack is visible only to the two parties of its message.
-    pub fn publish_ack(&self, ack: &ChannelAck) -> anyhow::Result<()> {
-        if let Some(m) = self.store.get_message(&ack.message_id)? {
+    pub async fn publish_ack(&self, ack: &ChannelAck) -> anyhow::Result<()> {
+        if let Some(m) = self.message(&ack.message_id).await? {
             let mut parties = vec![m.from_agent_id.clone()];
             parties.extend(m.to_agent_id.clone());
             self.publish(m.identity.as_deref().unwrap_or("global"), Some(parties), "channel.ack", json!(ack));
@@ -1117,29 +1151,28 @@ impl AppState {
     /// only another identity ever registered is not returned. A session nobody registered
     /// is listed read-only (unbridged, not healable, so not addressable by `send`).
     pub async fn discover_sessions(&self, identity: &str) -> anyhow::Result<Vec<DiscoveredSession>> {
-        let snap = self.discovery_snapshot(identity).await;
-        self.sessions_from_snapshot(&snap).await
+        Ok(self.session_inventory(identity).await?.0)
     }
 
-    async fn discovery_snapshot(&self, identity: &str) -> SystemSnapshot {
+    // Keep registrations and sessions from a single observation for broadcast routing.
+    async fn session_inventory(
+        &self, identity: &str,
+    ) -> anyhow::Result<(Vec<DiscoveredSession>, Vec<RegistryEntry>)> {
         let live = self
             .list_agents_enriched(&AgentQuery {
                 identity: Some(identity.to_string()),
                 ..Default::default()
-            })
-            .await;
-        self.capture_snapshot(live, identity)
-    }
-
-    async fn sessions_from_snapshot(
-        &self,
-        snap: &SystemSnapshot,
-    ) -> anyhow::Result<Vec<DiscoveredSession>> {
-        let identity = snap.identity.as_str();
+            }).await;
+        let (sessions, live) = if self.registered_only() {
+            (self.connectors.registered_sessions(identity, &live), live)
+        } else {
+            let snap = self.capture_snapshot(live, identity);
+            (self.connectors.discover_all(&snap).await, snap.live_agents)
+        };
         let mut out = Vec::new();
-        let registered: HashMap<_, _> = snap.live_agents.iter()
+        let registered: HashMap<_, _> = live.iter()
             .map(|e| (e.registration.agent_id.as_str(), e)).collect();
-        for mut s in self.connectors.discover_all(snap).await {
+        for mut s in sessions {
             if let Some(id) = s.agent_id.as_deref() {
                 if let Some(entry) = registered.get(id) {
                     if entry.registration.session_status.as_deref() == Some("unbound") {
@@ -1160,7 +1193,7 @@ impl AppState {
                 continue;
             }
             let owners = match &s.native_session_id {
-                Some(sid) => self.store.session_identities(sid)?,
+                Some(sid) => { let sid = sid.clone(); self.db(move |s| s.session_identities(&sid)).await? },
                 None => Vec::new(),
             };
             if owners.iter().any(|o| o == identity) {
@@ -1177,11 +1210,16 @@ impl AppState {
             ));
             out.push(s);
         }
-        Ok(out)
+        Ok((out, live))
     }
 
     pub async fn http_mcp_endpoint(&self) -> String {
         format!("{}/mcp", self.backend_url().await.trim_end_matches('/'))
+    }
+
+    /// The existing health label, shared by status views without changing admission.
+    pub(crate) fn hub_health_status(&self) -> &'static str {
+        self.drain.get().map_or("ok", |gate| gate.status())
     }
 
     pub async fn server_status(&self, identity: &str) -> anyhow::Result<ServerStatusResponse> {
@@ -1209,8 +1247,9 @@ impl AppState {
                 BridgeState::Unbridged => counts.unbridged += 1,
             }
         }
-        (counts.pending_replies, counts.suppressed_conversations) = self.store.inbox_counts(identity)?;
-        counts.ws_connections = self.ws_clients.read().await.len();
+        let db_identity = identity.to_owned();
+        (counts.pending_replies, counts.suppressed_conversations) = self.db(move |s| s.inbox_counts(&db_identity)).await?;
+        counts.ws_connections = self.registry.read().await.ws_clients.len();
 
         let mesh = self.tailscale.cached_snapshot().await;
         let (tailscale_listen_addr, ready_peers) = if mesh.enabled {
@@ -1224,8 +1263,12 @@ impl AppState {
             (None, None)
         };
 
+        let mut capabilities = vec!["client_message_id".into(), "session_v4".into()];
+        if !self.registered_only() { capabilities.extend(["heal".into(), "gc".into()]); }
         let status = ServerStatusResponse {
-            status: "ok".into(),
+            capabilities,
+            hub_sha256: self.runtime.get().map(|r|r.sha256.clone()),
+            status: self.hub_health_status().into(),
             version: env!("CARGO_PKG_VERSION").into(),
             uptime_ms: (now_ms() - self.started_at_ms).max(0),
             identity: identity.to_string(),
@@ -1341,6 +1384,10 @@ impl AppState {
 
     pub async fn list_harnesses(&self, _identity: &str) -> Vec<HarnessDescriptor> {
         let base = self.backend_url().await;
+        if self.registered_only() {
+            // Driver descriptors inspect installed plugins and per-user configuration.
+            return vec![oab_connectors::http_mcp_descriptor(&base)];
+        }
         let mut list = self.connectors.descriptors(&base);
         // Enrich Antigravity / Claude installation detection dynamically when possible
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -1424,7 +1471,7 @@ impl AppState {
         let (client, session_id) = if let (Some(c), Some(sid)) = (&req.client, &req.session_id) {
             (c.clone(), sid.clone())
         } else if let Some(target) = req.target.as_deref() {
-            let reg_match = self.agents.read().await.get(target).and_then(|e| {
+            let reg_match = self.registry.read().await.agents.get(target).and_then(|e| {
                 let reg = &e.registration;
                 (reg.identity.as_deref().unwrap_or("global") == identity
                     && reg.session_status.as_deref() != Some("unbound"))
@@ -1461,21 +1508,15 @@ impl AppState {
             ));
         };
 
-        let meta = self
-            .store
-            .upsert_client_session_metadata(
-                &client,
-                identity,
-                &session_id,
-                req.name.as_deref(),
-                req.remarks.as_deref(),
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (c, ns, sid, name, remarks) = (client.clone(), identity.to_owned(), session_id.clone(), req.name.clone(), req.remarks.clone());
+        let meta = self.db(move |s| s.upsert_client_session_metadata(
+            &c, &ns, &sid, name.as_deref(), remarks.as_deref()
+        )).await.map_err(internal_error)?;
 
         let mut updated_entries = Vec::new();
         {
-            let mut guard = self.agents.write().await;
-            for entry in guard.values_mut() {
+            let mut reg = self.registry.write().await;
+            for entry in reg.agents.values_mut() {
                 let reg = &mut entry.registration;
                 if reg.identity.as_deref().unwrap_or("global") != identity {
                     continue;
@@ -1507,15 +1548,11 @@ impl AppState {
         identity: &str,
     ) -> Result<Vec<String>, (StatusCode, String)> {
         let agent_owner = self
-            .agents
-            .read()
-            .await
+            .registry.read().await.agents
             .get(target)
             .map(|e| e.registration.identity.clone().unwrap_or_else(|| "global".into()));
         let surr_owner = self
-            .surrogates
-            .read()
-            .await
+            .registry.read().await.surrogates
             .get(target)
             .map(|s| s.identity.clone());
         if let Some(owner) = agent_owner.or(surr_owner) {
@@ -1556,15 +1593,12 @@ impl AppState {
         from_id: &str,
     ) -> anyhow::Result<Vec<(DiscoveredSession, Route)>> {
         // Use the exact same registry snapshot as discovery, including legacy agents.
-        let snap = self.discovery_snapshot(identity).await;
-        let routes: HashMap<&str, Route> = snap
-            .live_agents
+        let (sessions, live) = self.session_inventory(identity).await?;
+        let routes: HashMap<&str, Route> = live
             .iter()
             .map(|entry| (entry.registration.agent_id.as_str(), self.route_for(entry)))
             .collect();
-        Ok(self
-            .sessions_from_snapshot(&snap)
-            .await?
+        Ok(sessions
             .into_iter()
             .filter_map(|item| {
                 let id = item.agent_id.as_deref()?;
@@ -1587,15 +1621,21 @@ impl AppState {
         self: &Arc<Self>,
         req: SendRequest,
     ) -> Result<Value, (StatusCode, String)> {
-        self.submit_send(req)
+        self.submit_send_once(req,None)
             .await
             .map(|result| result.into_json(false))
     }
 
-    pub(crate) async fn submit_send(
+    async fn submit_new_send(
         self: &Arc<Self>,
         req: SendRequest,
+        request: Option<ClientRequest>,
+        local_dsh_only: bool,
     ) -> Result<Submission, (StatusCode, String)> {
+        if local_dsh_only && (req.broadcast == Some(true) || req.auto_heal == Some(true)
+            || req.target.as_deref().and_then(parse_peer_target).is_some()) {
+            return Err((StatusCode::BAD_REQUEST, "Explicit MCP mode requires one local DSH session without broadcast, peer routing or autoHeal.".into()));
+        }
         let identity_owned = req.identity.as_deref().unwrap_or("global").to_string();
         let identity = identity_owned.as_str();
         if req.message.trim().is_empty() {
@@ -1618,8 +1658,7 @@ impl AppState {
                     format!("No live sessions available in identity `{identity}` for broadcast."),
                 ));
             }
-            let mut deliveries = Vec::new();
-            let mut failed = 0;
+            let mut messages = Vec::with_capacity(targets.len());
             for (item, route) in targets {
                 let Some(to_agent_id) = item.agent_id else {
                     continue;
@@ -1645,16 +1684,16 @@ impl AppState {
                     expects_response: Some(expects_response),
                     identity: Some(identity.to_string()),
                 };
-                let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
-                if created
-                    && self.dispatch_checked(&saved, route).await.map_err(internal_error)?
-                        == ChannelDeliveryState::Failed
-                {
-                    failed += 1;
-                }
-                deliveries.push(json!({ "targetAgentId": to_agent_id, "shortId": item.short_id, "message": saved }));
+                messages.push((msg,route));
             }
-            return Ok(Submission::Broadcast { deliveries, failed });
+            let routes = messages.iter().map(|(_,route)|*route).collect::<Vec<_>>();
+            let (saved, created) = self.db(move |s| {
+                if let Some(request)=request {return s.create_broadcast_once(messages,&request);}
+                let saved=messages.into_iter().map(|(m,r)|s.create_routed_message(m,Some(r)).map(|(m,_)|m))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok((saved,true))
+            }).await.map_err(store_write_error)?;
+            return self.broadcast_result(saved,created.then_some(routes)).await;
         }
 
         let remote_pair = req
@@ -1673,10 +1712,10 @@ impl AppState {
             if peer_slug == "local" || self_pid.as_deref() == Some(peer_slug.as_str()) {
                 let mut local_req = req;
                 local_req.target = Some(inner_target);
-                return Box::pin(self.submit_send(local_req)).await;
+                return Box::pin(self.submit_new_send(local_req,request,local_dsh_only)).await;
             }
             return self
-                .send_to_remote_peer(&peer_slug, &inner_target, req, identity, expects_response)
+                .send_to_remote_peer(&peer_slug, &inner_target, req, identity, expects_response,request)
                 .await;
         }
 
@@ -1689,6 +1728,15 @@ impl AppState {
             )
             .await?;
 
+        let mut meta = delivery_meta(target_native_sid, req.mode);
+        if local_dsh_only {
+            if self.live_dsh_owner(&to_agent_id, identity).await.is_none() {
+                return Err((StatusCode::CONFLICT, "Explicit MCP mode requires a connected local DSH session.".into()));
+            }
+            // Persist the destination transport with the intent: a reconnect
+            // or a later manual resend cannot turn a DSH-only call into an inbox turn.
+            meta.get_or_insert_with(HashMap::new).insert("dshOnly".into(), Value::Bool(true));
+        }
         let from_agent_id = req.from_agent_id.unwrap_or_else(|| "oab-panel".into());
         let conv_id = req
             .conversation_id
@@ -1704,7 +1752,7 @@ impl AppState {
             task_id: None,
             kind: ChannelMessageKind::Chat,
             content: req.message,
-            meta: delivery_meta(target_native_sid, req.mode),
+            meta,
             created_at: now_ms(),
             expires_at: expects_response.then(|| now_ms() + 300_000),
             attempt_count: Some(1),
@@ -1713,17 +1761,10 @@ impl AppState {
             identity: Some(identity.to_string()),
         };
 
-        let (saved, created) = self
-            .store
-            .create_message(msg)
-            .map_err(store_write_error)?;
-        let state = if created {
-            self.dispatch_with_receipt(&saved, route)
-                .await
-                .map_err(internal_error)?
-        } else {
-            ChannelDeliveryState::Queued
-        };
+        let (saved, created) = self.db(move |db|
+            db.create_routed_message_once(msg,Some(route),request.as_ref())).await.map_err(store_write_error)?;
+        if !created { return self.replayed(&saved).await; }
+        let state = self.dispatch_with_receipt(&saved,route).await.map_err(internal_error)?;
         Ok(Submission::direct(&saved, None, state))
     }
 
@@ -1854,9 +1895,7 @@ impl AppState {
             return Err((StatusCode::BAD_REQUEST, "`project` must not be empty.".into()));
         }
         let matches: Vec<RegistryEntry> = self
-            .agents
-            .read()
-            .await
+            .registry.read().await.agents
             .values()
             .filter(|e| {
                 let reg = &e.registration;
@@ -1909,10 +1948,10 @@ impl AppState {
     }
 
     pub async fn reply_v2(self: &Arc<Self>, req: ReplyRequest) -> Result<Value, (StatusCode, String)> {
-        self.submit_reply(req).await.map(|result| result.into_json(false))
+        self.submit_reply_once(req,None).await.map(|result| result.into_json(false))
     }
 
-    pub(crate) async fn submit_reply(self: &Arc<Self>, req: ReplyRequest) -> Result<Submission, (StatusCode, String)> {
+    async fn submit_new_reply(self: &Arc<Self>, req: ReplyRequest,request:Option<ClientRequest>) -> Result<Submission, (StatusCode, String)> {
         let identity = req.identity.as_deref().unwrap_or("global");
         if req.message.trim().is_empty() {
             return Err((StatusCode::BAD_REQUEST, "`message` must not be empty.".into()));
@@ -1929,8 +1968,8 @@ impl AppState {
         // If conversationId is specified without replyTo / agentId, inspect that conversation
         if let Some(cid) = conv_id.as_deref() {
             let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-            let scoped = self.conversation_in(cid, Some(identity), true).map_err(internal)?;
-            if scoped.is_none() && self.store.get_conversation_ex(cid, true).map_err(internal)?.is_some() {
+            let scoped = self.conversation_in(cid, Some(identity), true).await.map_err(internal)?;
+            if scoped.is_none() && self.conversation_in(cid, None, true).await.map_err(internal)?.is_some() {
                 return Err((
                     StatusCode::NOT_FOUND,
                     format!("Conversation {cid} not found in identity `{identity}`."),
@@ -1943,9 +1982,7 @@ impl AppState {
                         format!("Conversation {cid} not found in identity `{identity}`."),
                     ));
                 };
-                let pending_ids: HashSet<String> = self
-                    .store
-                    .pending_message_ids(cid)
+                let pending_ids: HashSet<String> = { let id = cid.to_owned(); self.db(move |s| s.pending_message_ids(&id)).await }
                     .map_err(internal)?
                     .into_iter()
                     .collect();
@@ -1990,9 +2027,7 @@ impl AppState {
 
         // Still missing conv_id or reply_to? Auto-fill from single unambiguous pending inbound question
         if conv_id.is_none() || reply_to.is_none() {
-            let convs = self
-                .store
-                .conversation_page(Some(identity), None, true, false, u32::MAX, 0)
+            let convs = self.page(Some(identity), None, true, false, u32::MAX, 0).await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let to_filter = req.to.as_deref().map(str::to_lowercase);
             let mut candidates: Vec<(String, ChannelMessage)> = Vec::new();
@@ -2003,7 +2038,7 @@ impl AppState {
                     }
                 }
                 let Some(snap) = self
-                    .conversation_in(&c.conversation_id, Some(identity), false)
+                    .conversation_in(&c.conversation_id, Some(identity), false).await
                     .map_err(internal_error)?
                 else {
                     continue;
@@ -2079,9 +2114,7 @@ impl AppState {
             .ok_or_else(|| (StatusCode::CONFLICT, "`replyTo` is required.".into()))?;
         let final_conv = match conv_id {
             Some(c) => c,
-            None => self
-                .store
-                .get_message(&orig_id)
+            None => self.message(&orig_id).await
                 .map_err(internal_error)?
                 .map(|m| m.conversation_id)
                 .ok_or_else(|| {
@@ -2091,8 +2124,10 @@ impl AppState {
                     )
                 })?,
         };
-        let (orig_sender_id, original_attempt) =
-            self.check_reply_binding(&orig_id, &final_conv, &sender_id, req.from_agent_id.is_some(), identity)?;
+        let original =
+            self.check_reply_binding(&orig_id, &final_conv, &sender_id, req.from_agent_id.is_some(), identity).await?;
+        let orig_sender_id = &original.from_agent_id;
+        let original_attempt = original.attempt_count;
         if let Some(explicit_to) = to_agent_id.as_deref() {
             if explicit_to != orig_sender_id {
                 return Err((
@@ -2103,25 +2138,13 @@ impl AppState {
                 ));
             }
         }
-        let mut target_id = orig_sender_id;
+        let mut target_id = orig_sender_id.clone();
 
         if let Some((peer_slug, remote_inner)) = parse_peer_target(&target_id) {
             let self_pid = self.tailscale.self_peer_id().await;
             if peer_slug != "local" && self_pid.as_deref() != Some(peer_slug) {
                 return self
-                    .reply_to_remote_peer(
-                        peer_slug,
-                        remote_inner,
-                        &target_id,
-                        &orig_id,
-                        &final_conv,
-                        original_attempt,
-                        &sender_id,
-                        req.from_agent_id.is_some(),
-                        req.from_agent_name,
-                        req.message,
-                        identity,
-                    )
+                    .reply_to_remote_peer(peer_slug, remote_inner, &original, req, request)
                     .await;
             }
             target_id = remote_inner.to_string();
@@ -2148,6 +2171,7 @@ impl AppState {
             identity: Some(identity.to_string()),
         };
         let answered_ack = ChannelAck {
+            refusal: None,
             conversation_id: final_conv,
             message_id: orig_id,
             state: ChannelDeliveryState::Answered,
@@ -2157,34 +2181,29 @@ impl AppState {
             detail: Some("replied".into()),
             attempt_count: original_attempt,
         };
-        let (saved, saved_ack, ack_created) = self
-            .store
-            .create_reply(msg, answered_ack)
+        let (saved, saved_ack, ack_created) = self.db(move |db|
+            db.create_routed_reply_once(msg, answered_ack, Some(route),request.as_ref())).await
             .map_err(store_write_error)?;
+        if !ack_created { return self.replayed(&saved).await; }
         let state = self
             .dispatch_with_receipt(&saved, route)
             .await
             .map_err(internal_error)?;
-        if ack_created {
-            self.publish_ack(&saved_ack).map_err(internal_error)?;
-        }
-
+        self.publish_ack(&saved_ack).await.map_err(internal_error)?;
         Ok(Submission::direct(&saved, None, state))
     }
 
     /// A reply answers a message that exists in this conversation and identity, was
     /// addressed to the replier (or to everyone), and expects a response (RC-4, OPUS-11).
-    fn check_reply_binding(
+    async fn check_reply_binding(
         &self,
         orig_id: &str,
         conv_id: &str,
         sender_id: &str,
         enforce_recipient: bool,
         identity: &str,
-    ) -> Result<(String, Option<u32>), (StatusCode, String)> {
-        let orig = self
-            .store
-            .get_message(orig_id)
+    ) -> Result<ChannelMessage, (StatusCode, String)> {
+        let orig = self.message(orig_id).await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .filter(|m| m.conversation_id == conv_id && message_identity(m) == identity)
             .ok_or_else(|| {
@@ -2209,7 +2228,7 @@ impl AppState {
                 format!("Message {orig_id} expects no response; send a new message instead."),
             ));
         }
-        Ok((orig.from_agent_id, orig.attempt_count))
+        Ok(orig)
     }
 
     /// Detach `agent_id` from WS connection `conn_id` when that connection still holds it:
@@ -2217,28 +2236,9 @@ impl AppState {
     /// (its successor registers anew); any other entry is marked unhealthy. A successor that
     /// already holds the id on another connection is left alone (RC-4).
     pub async fn release_agent_connection(&self, agent_id: &str, conn_id: usize) {
-        let removed_client = {
-            let mut map = self.agent_ws.write().await;
-            if map.get(agent_id) != Some(&conn_id) {
-                return;
-            }
-            map.remove(agent_id);
-            let mut agents = self.agents.write().await;
-            if agents
-                .get(agent_id)
-                .is_some_and(|e| e.registration.entry_type.as_deref() == Some("client"))
-            {
-                agents.remove(agent_id)
-            } else {
-                if let Some(e) = agents.get_mut(agent_id) {
-                    e.healthy = false;
-                }
-                None
-            }
-        };
-        if let Some(e) = removed_client {
-            let ident = e.registration.identity.unwrap_or_else(|| "global".into());
-            self.publish(&ident, None, "agent.deregistered", json!({ "agentId": agent_id }));
+        let removed = self.registry.write().await.release(agent_id, conn_id);
+        if let Some(identity) = removed {
+            self.notify_offline(vec![(identity, agent_id.to_owned())]);
         }
     }
 
@@ -2263,6 +2263,21 @@ impl AppState {
         gc: bool,
         identity: &str,
     ) -> (HealReport, Option<GcReport>) {
+        if self.registered_only() {
+            let report = HealReport {
+                attempted: 0,
+                healed: 0,
+                results: vec![HealOutcome {
+                    target: target.unwrap_or("*").into(),
+                    harness: "hub".into(),
+                    ok: false,
+                    action: "registered_only".into(),
+                    detail: "Host discovery and healing are disabled; reconnect the client directly.".into(),
+                    agent_id: None,
+                }],
+            };
+            return (report, None);
+        }
         let live_agents = self
             .list_agents_enriched(&AgentQuery {
                 identity: Some(identity.to_string()),
@@ -2440,6 +2455,13 @@ impl AppState {
     }
 
     pub async fn run_gc(&self, identity: &str) -> GcReport {
+        if self.registered_only() {
+            return GcReport {
+                removed_sidecars: 0,
+                removed_agents: 0,
+                details: vec!["Host cleanup disabled for this isolated profile.".into()],
+            };
+        }
         let live_agents = self.list_agents_enriched(&AgentQuery::default()).await;
         let snap = self.capture_snapshot(live_agents, identity);
         let removed_files = self.connectors.gc_all(&snap);
@@ -2451,9 +2473,7 @@ impl AppState {
             .collect();
 
         let candidates: Vec<_> = self
-            .surrogates
-            .read()
-            .await
+            .registry.read().await.surrogates
             .iter()
             .filter(|(_, mount)| mount.identity == identity)
             .map(|(aid, mount)| (aid.clone(), mount.clone()))
@@ -2464,17 +2484,14 @@ impl AppState {
             .collect();
         let mut removed = Vec::new();
         if !stale.is_empty() {
-            // Match lifecycle/native presence: mounts before registrations.
-            let mut mounts = self.surrogates.write().await;
-            let mut agents = self.agents.write().await;
+            let mut r = self.registry.write().await;
             for (aid, mount) in stale {
-                if mounts.get(&aid) != Some(&mount)
-                    || agents.get(&aid).is_none_or(|entry| !mount.matches(&entry.registration))
+                if r.surrogates.get(&aid) != Some(&mount)
+                    || r.agents.get(&aid).is_none_or(|entry| !mount.matches(&entry.registration))
                 {
                     continue;
                 }
-                mounts.remove(&aid);
-                agents.remove(&aid);
+                r.remove(&aid);
                 removed.push((aid, mount.identity));
             }
         }
@@ -2506,9 +2523,10 @@ impl AppState {
         let route = self
             .registered_route(peer_target.map(|(_, inner)| inner).or(target))
             .await;
-        let mut msg = self
-            .store
-            .bump_message_attempt(id, status.attempt_count)
+        let mut msg = {
+            let (id, n)=(id.to_owned(),status.attempt_count);
+            self.db(move |s| s.advance_routed_attempt(&id, n, n.saturating_add(1), Some(route))).await
+        }
             .map_err(internal)?
             .ok_or_else(|| {
                 (
@@ -2553,6 +2571,7 @@ impl AppState {
         req: SendRequest,
         identity: &str,
         expects_response: bool,
+        request:Option<ClientRequest>,
     ) -> Result<Submission, (StatusCode, String)> {
         let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
             (
@@ -2577,7 +2596,7 @@ impl AppState {
         let conv_id = req
             .conversation_id
             .unwrap_or_else(|| deterministic_conv_id(&qualified_from, &provisional_to));
-        let msg_id = Uuid::new_v4().to_string();
+        let msg_id = submissions::peer_message_id(&self_pid,request.as_ref());
         let from_name = req.from_agent_name.or_else(|| Some("oab".into()));
 
         let deliver_req = PeerDeliverRequest {
@@ -2610,7 +2629,7 @@ impl AppState {
                     conversation_id: conv_id.clone(),
                     message_id: msg_id.clone(),
                     reply_to: None,
-                    from_agent_id: local_from,
+                    from_agent_id: request.as_ref().map(|r|r.actor_id.clone()).unwrap_or(local_from),
                     from_agent_name: from_name,
                     to_agent_id: Some(provisional_to.clone()),
                     task_id: None,
@@ -2624,8 +2643,9 @@ impl AppState {
                     expects_response: Some(expects_response),
                     identity: Some(identity.to_string()),
                 };
-                let _ = self.store.create_message(msg).map_err(store_write_error)?;
+                let _ = self.db(move |db| db.create_routed_message_once(msg,None,request.as_ref())).await.map_err(store_write_error)?;
                 let _ = self.record_and_broadcast_ack(ChannelAck {
+                    refusal: None,
                     conversation_id: conv_id,
                     message_id: msg_id,
                     state: ChannelDeliveryState::Failed,
@@ -2634,13 +2654,14 @@ impl AppState {
                     timestamp: now_ms(),
                     detail: Some(format!("{DELIVERY_UNKNOWN} remote peer response lost: {net_err}")),
                     attempt_count: Some(1),
-                });
+                }).await;
                 Err((
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("Remote peer `{remote_peer_id}` timed out after transmit: {net_err}"),
+                    format!("No valid delivery receipt from peer `{remote_peer_id}`: {net_err}; delivery outcome unknown. Check the original message before retrying."),
                 ))
             }
             Ok(Ok(peer_resp)) => {
+                let peer_resp = untrusted_peer_delivery(peer_resp);
                 let final_to = peer_resp
                     .resolved_agent_id
                     .as_deref()
@@ -2650,7 +2671,7 @@ impl AppState {
                     conversation_id: conv_id.clone(),
                     message_id: msg_id.clone(),
                     reply_to: None,
-                    from_agent_id: local_from,
+                    from_agent_id: request.as_ref().map(|r|r.actor_id.clone()).unwrap_or(local_from),
                     from_agent_name: from_name,
                     to_agent_id: Some(final_to.clone()),
                     task_id: None,
@@ -2664,8 +2685,10 @@ impl AppState {
                     expects_response: Some(expects_response),
                     identity: Some(identity.to_string()),
                 };
-                let (saved, _) = self.store.create_message(msg).map_err(store_write_error)?;
+                let (saved, created) = self.db(move |db| db.create_routed_message_once(msg,None,request.as_ref())).await.map_err(store_write_error)?;
+                if !created {return self.replayed(&saved).await;}
                 self.record_and_broadcast_ack(ChannelAck {
+                    refusal: None,
                     conversation_id: conv_id,
                     message_id: msg_id,
                     state: peer_resp.delivery_state.clone(),
@@ -2674,7 +2697,7 @@ impl AppState {
                     timestamp: now_ms(),
                     detail: peer_resp.detail,
                     attempt_count: Some(1),
-                })
+                }).await
                 .map_err(internal_error)?;
                 self.record_routed_activity(&saved, &peer_resp.delivery_state).await;
                 Ok(Submission::direct(&saved, Some(remote_peer_id), peer_resp.delivery_state))
@@ -2682,20 +2705,13 @@ impl AppState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn reply_to_remote_peer(
         self: &Arc<Self>,
         remote_peer_id: &str,
         remote_inner: &str,
-        qualified_target: &str,
-        orig_id: &str,
-        final_conv: &str,
-        original_attempt: Option<u32>,
-        sender_id: &str,
-        explicit_sender: bool,
-        from_agent_name: Option<String>,
-        content: String,
-        identity: &str,
+        original: &ChannelMessage,
+        req: ReplyRequest,
+        request: Option<ClientRequest>,
     ) -> Result<Submission, (StatusCode, String)> {
         let self_pid = self.tailscale.self_peer_id().await.ok_or_else(|| {
             (
@@ -2704,98 +2720,102 @@ impl AppState {
             )
         })?;
 
-        let effective_local_sender = if explicit_sender {
-            sender_id.to_string()
-        } else {
-            self.store
-                .get_message(orig_id)
-                .map_err(internal_error)?
-                .and_then(|m| m.to_agent_id)
-                .unwrap_or_else(|| sender_id.to_string())
-        };
-        let qualified_from = qualify_peer_target(&self_pid, &effective_local_sender);
-        let reply_msg_id = Uuid::new_v4().to_string();
-        let from_name = from_agent_name.or_else(|| Some("oab".into()));
-
-        let deliver_req = PeerDeliverRequest {
-            message_id: reply_msg_id.clone(),
-            conversation_id: final_conv.to_string(),
-            identity: identity.to_string(),
-            origin_peer_id: self_pid,
-            from_agent_id: qualified_from,
-            from_agent_name: from_name.clone(),
-            target: Some(remote_inner.to_string()),
-            session_id: None,
-            content: content.clone(),
-            mode: None,
-            expects_response: false,
-            auto_heal: false,
-            is_reply: true,
-            reply_to: Some(orig_id.to_string()),
-            attempt_count: 1,
-        };
-
-        // Deliver to origin peer BEFORE marking local pending question Answered.
-        // Any `201 Created` (`Ok(Ok(r))`) means the origin peer already committed `create_reply`
-        // (`Answered`), so we commit locally as well to prevent split-brain duplicate replies.
-        let peer_resp = match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(peer_err)) => return Err(peer_err),
-            Err(net_err) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!(
-                        "Failed to reach origin peer `{remote_peer_id}` ({net_err}); local pending state preserved for retry."
-                    ),
-                ));
-            }
-        };
-
+        // Use the same scoped question checked by check_reply_binding. The
+        // panel owns its retry key, not the identity of the actual replier.
+        let mut recipient = original.to_agent_id.clone();
+        if req.from_agent_id.is_none() {
+            // The legacy implicit reply must not bypass a live V4 or DSH
+            // principal's credential requirement by omitting fromAgentId.
+            let mut scope = original.identity.clone();
+            self.bind_actor(None, &mut recipient, &mut scope).await
+                .map_err(|code| (code, "The original recipient requires a bound reply.".into()))?;
+        }
+        let sender = recipient
+            .filter(|id| oab_protocol::compat::valid_native_id(id)
+                && !id.trim().is_empty() && !id.contains("::"))
+            .ok_or_else(|| (StatusCode::CONFLICT, "Missing exact local reply actor.".into()))?;
         let msg = ChannelMessage {
-            conversation_id: final_conv.to_string(),
-            message_id: reply_msg_id.clone(),
-            reply_to: Some(orig_id.to_string()),
-            from_agent_id: effective_local_sender.clone(),
-            from_agent_name: from_name,
-            to_agent_id: Some(qualified_target.to_string()),
+            conversation_id: original.conversation_id.clone(),
+            message_id: submissions::peer_message_id(&self_pid, request.as_ref()),
+            reply_to: Some(original.message_id.clone()),
+            from_agent_id: sender.clone(),
+            from_agent_name: req.from_agent_name.or_else(|| Some("oab".into())),
+            to_agent_id: Some(original.from_agent_id.clone()),
             task_id: None,
             kind: ChannelMessageKind::Chat,
-            content,
+            content: req.message,
             meta: None,
             created_at: now_ms(),
             expires_at: None,
             attempt_count: Some(1),
             requires_ack: Some(true),
             expects_response: Some(false),
-            identity: Some(identity.to_string()),
+            identity: Some(message_identity(original).to_owned()),
+        };
+        if let Some(key) = &request {
+            key.check_peer_reply(original, &msg).map_err(store_write_error)?;
+        }
+        let deliver_req = PeerDeliverRequest {
+            message_id: msg.message_id.clone(),
+            conversation_id: msg.conversation_id.clone(),
+            identity: message_identity(original).to_owned(),
+            from_agent_id: qualify_peer_target(&self_pid, &sender),
+            origin_peer_id: self_pid,
+            from_agent_name: msg.from_agent_name.clone(),
+            target: Some(remote_inner.to_string()),
+            session_id: None,
+            content: msg.content.clone(),
+            mode: None,
+            expects_response: false,
+            auto_heal: false,
+            is_reply: true,
+            reply_to: msg.reply_to.clone(),
+            attempt_count: 1,
+        };
+
+        // The peer committed the reply before its success response. A
+        // peer-local native witness cannot prove insertion here, but it
+        // must not turn that committed reply back into a pending question.
+        let peer_resp = match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
+            Ok(Ok(r)) => untrusted_peer_delivery(r),
+            Ok(Err(peer_err)) => return Err(peer_err),
+            Err(net_err) => {
+                let detail = if net_err.is_connect() {
+                    "could not connect"
+                } else {
+                    "no valid delivery receipt; outcome unknown. Check the original message before retrying"
+                };
+                return Err((StatusCode::BAD_GATEWAY, format!(
+                    "Reply to origin peer `{remote_peer_id}`: {detail} ({net_err}); local question remains pending."
+                )));
+            }
         };
         let answered_ack = ChannelAck {
-            conversation_id: final_conv.to_string(),
-            message_id: orig_id.to_string(),
+            refusal: None,
+            conversation_id: original.conversation_id.clone(),
+            message_id: original.message_id.clone(),
             state: ChannelDeliveryState::Answered,
-            actor_id: effective_local_sender,
+            actor_id: sender,
             actor_type: "client".into(),
             timestamp: now_ms(),
             detail: Some("replied across Tailscale".into()),
-            attempt_count: original_attempt,
+            attempt_count: original.attempt_count,
         };
-        let (saved, saved_ack, ack_created) = self
-            .store
-            .create_reply(msg, answered_ack)
+        let (saved, saved_ack, ack_created) = self.db(move |db| db.create_routed_reply_once(msg,answered_ack,None,request.as_ref())).await
             .map_err(store_write_error)?;
-        if ack_created {
-            self.publish_ack(&saved_ack).map_err(internal_error)?;
-        }
+        if !ack_created {return self.replayed(&saved).await;}
+        self.publish_ack(&saved_ack).await.map_err(internal_error)?;
         self.record_and_broadcast_ack(ChannelAck {
-            conversation_id: final_conv.to_string(),
-            message_id: reply_msg_id,
+            refusal: None,
+            conversation_id: saved.conversation_id.clone(),
+            message_id: saved.message_id.clone(),
             state: peer_resp.delivery_state.clone(),
-            actor_id: qualified_target.to_string(),
+            actor_id: original.from_agent_id.clone(),
             actor_type: "peer".into(),
             timestamp: now_ms(),
             detail: peer_resp.detail,
             attempt_count: Some(1),
-        })
+        }).await
         .map_err(internal_error)?;
 
         self.record_routed_activity(&saved, &peer_resp.delivery_state).await;
@@ -2835,33 +2855,35 @@ impl AppState {
         };
 
         let ack = match self.tailscale.deliver_to_peer(remote_peer_id, &deliver_req).await {
-            Ok(Ok(resp)) => ChannelAck {
-                conversation_id: msg.conversation_id.clone(),
-                message_id: msg.message_id.clone(),
-                state: resp.delivery_state,
-                actor_id: qualified_to,
-                actor_type: "peer".into(),
-                timestamp: now_ms(),
-                detail: resp.detail,
-                attempt_count: Some(attempt),
-            },
+            Ok(Ok(resp)) => {
+                let resp = untrusted_peer_delivery(resp);
+                ChannelAck {
+                    refusal: None,
+                    conversation_id: msg.conversation_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    state: resp.delivery_state,
+                    actor_id: qualified_to,
+                    actor_type: "peer".into(),
+                    timestamp: now_ms(),
+                    detail: resp.detail,
+                    attempt_count: Some(attempt),
+                }
+            }
             Ok(Err((_, why))) => ChannelAck {
+                refusal: None,
                 conversation_id: msg.conversation_id.clone(),
                 message_id: msg.message_id.clone(),
                 state: ChannelDeliveryState::Failed,
                 actor_id: qualified_to,
                 actor_type: "peer".into(),
                 timestamp: now_ms(),
-                detail: Some(format!("{PRE_NATIVE_FAILURE} {why}")),
+                detail: Some(format!("{DELIVERY_UNKNOWN} remote peer returned an error: {why}")),
                 attempt_count: Some(attempt),
             },
             Err(net_err) => {
-                let prefix = if net_err.is_connect() {
-                    PRE_NATIVE_FAILURE
-                } else {
-                    DELIVERY_UNKNOWN
-                };
+                let prefix = DELIVERY_UNKNOWN;
                 ChannelAck {
+                    refusal: None,
                     conversation_id: msg.conversation_id.clone(),
                     message_id: msg.message_id.clone(),
                     state: ChannelDeliveryState::Failed,
@@ -2874,7 +2896,7 @@ impl AppState {
             }
         };
         let outcome = ack.state.clone();
-        self.record_and_broadcast_ack(ack).map_err(internal_error)?;
+        self.record_and_broadcast_ack(ack).await.map_err(internal_error)?;
         self.record_routed_activity(msg, &outcome).await;
         Ok(())
     }
@@ -2938,9 +2960,7 @@ impl AppState {
         };
 
         // Idempotency & resend handling if `message_id` already exists locally
-        if let Some(existing) = self
-            .store
-            .get_message(&req.message_id)
+        if let Some(existing) = self.message(&req.message_id).await
             .map_err(internal_error)?
         {
             if existing.conversation_id != req.conversation_id
@@ -2952,11 +2972,13 @@ impl AppState {
                 ));
             }
             check_peer_message_sender(&existing, &qualified_from)?;
+            if req.content != existing.content || req.is_reply != existing.reply_to.is_some()
+                || req.reply_to != existing.reply_to || existing.expects_response.unwrap_or(true) != req.expects_response {
+                return Err((StatusCode::CONFLICT,"messageId is already bound to another intent".into()));
+            }
             let cur_attempt = existing.attempt_count.unwrap_or(1);
-            let latest = self.stored_ack_for_attempt(&existing).map_err(internal_error)?;
-            let last_failed_resendable = latest.as_ref().is_some_and(|a| {
-                a.state == ChannelDeliveryState::Failed && is_resendable_failure(a.detail.as_deref())
-            });
+            let latest = self.stored_ack_for_attempt(&existing).await.map_err(internal_error)?;
+            let last_failed_resendable = latest.as_ref().is_some_and(is_resendable_failure);
             if !last_failed_resendable || req.attempt_count <= cur_attempt {
                 return Ok(peer_replay_response(existing, latest));
             }
@@ -2969,22 +2991,13 @@ impl AppState {
                 ));
             }
             let route = self.registered_route(existing.to_agent_id.as_deref()).await;
-            // Advance attempt_count across any skipped intermediate network attempts
-            let mut bumped = existing;
-            let mut c = cur_attempt;
-            while c < req.attempt_count {
-                bumped = self
-                    .store
-                    .bump_message_attempt(&req.message_id, c)
-                    .map_err(internal_error)?
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::CONFLICT,
-                            "Concurrent attempt update on target message.".into(),
-                        )
-                    })?;
-                c = bumped.attempt_count.unwrap_or(c + 1);
+            // One CAS: skipped network attempts are not local handoffs.
+            let bumped = {
+                let id = req.message_id.clone();
+                self.db(move |s| s.advance_routed_attempt(&id,cur_attempt,req.attempt_count,Some(route))).await
             }
+                .map_err(internal_error)?
+                .ok_or_else(|| (StatusCode::CONFLICT, "Message or delivery evidence changed.".into()))?;
             let mut ev_rx = self.event_tx.subscribe();
             let (st, det) = self
                 .dispatch_peer_inbound_and_await_ack(&bumped, route, &mut ev_rx)
@@ -3028,12 +3041,13 @@ impl AppState {
                 expects_response: Some(req.expects_response),
                 identity: Some(identity.to_string()),
             };
-            let (saved, created) = self.store.create_message(msg).map_err(store_write_error)?;
+            let (saved, created) = self.db(move |s|s.create_routed_message(msg,Some(route))).await
+                .map_err(store_write_error)?;
             // The preflight read can race a duplicate request during target resolution.
             // Only the insert winner owns the native dispatch for this attempt.
             if !created {
                 check_peer_message_sender(&saved, &qualified_from)?;
-                let latest = self.stored_ack_for_attempt(&saved).map_err(internal_error)?;
+                let latest = self.stored_ack_for_attempt(&saved).await.map_err(internal_error)?;
                 return Ok(peer_replay_response(saved, latest));
             }
             let (st, det) = self
@@ -3053,9 +3067,7 @@ impl AppState {
                     "`replyTo` is required when `isReply` is true.".into(),
                 )
             })?;
-            let orig = self
-                .store
-                .get_message(&orig_id)
+            let orig = self.message(&orig_id).await
                 .map_err(internal_error)?
                 .filter(|m| m.conversation_id == req.conversation_id && message_identity(m) == identity)
                 .ok_or_else(|| {
@@ -3127,6 +3139,7 @@ impl AppState {
                 identity: Some(identity.to_string()),
             };
             let answered_ack = ChannelAck {
+                refusal: None,
                 conversation_id: req.conversation_id,
                 message_id: orig_id,
                 state: ChannelDeliveryState::Answered,
@@ -3136,42 +3149,43 @@ impl AppState {
                 detail: Some("replied from remote Tailscale peer".into()),
                 attempt_count: orig.attempt_count,
             };
-            let (saved, saved_ack, ack_created) = self
-                .store
-                .create_reply(reply_msg, answered_ack)
+            let (saved, saved_ack, ack_created) = self.db(move |db|db.create_routed_reply_once(reply_msg,answered_ack,Some(route),None)).await
                 .map_err(store_write_error)?;
             if ack_created {
-                self.publish_ack(&saved_ack).map_err(internal_error)?;
+                self.publish_ack(&saved_ack).await.map_err(internal_error)?;
             }
 
-            let is_registered_session = route == Route::NativeOnly
-                || self.agents.read().await.contains_key(&local_recipient)
-                || self.surrogates.read().await.contains_key(&local_recipient)
-                || self
-                    .dsh_conns
-                    .read()
-                    .await
-                    .values()
-                    .any(|c| c.identity == identity && c.sessions.contains(&local_recipient));
+            if !ack_created {
+                let latest = self.stored_ack_for_attempt(&saved).await.map_err(internal_error)?;
+                return Ok(peer_replay_response(saved, latest));
+            }
+            let is_registered_session = {
+                let reg = self.registry.read().await;
+                route == Route::NativeOnly || reg.agents.contains_key(&local_recipient)
+                    || reg.surrogates.contains_key(&local_recipient)
+                    || reg.dsh_owner(&local_recipient, identity).is_some()
+            };
 
             let (st, det) = if is_registered_session {
                 self.dispatch_peer_inbound_and_await_ack(&saved, route, &mut ev_rx)
                     .await?
             } else {
+                // Inbox persistence is acceptance, never proof of display.
                 // Non-session caller (`oab-panel`, `oab-http-mcp`, CLI): stored & published to WS watchers
                 let ack = ChannelAck {
+                    refusal: None,
                     conversation_id: saved.conversation_id.clone(),
                     message_id: saved.message_id.clone(),
-                    state: ChannelDeliveryState::DisplayedToClient,
+                    state: ChannelDeliveryState::Accepted,
                     actor_id: local_recipient.clone(),
                     actor_type: "inbox".into(),
                     timestamp: now_ms(),
                     detail: Some("Stored in local panel/CLI inbox".into()),
                     attempt_count: saved.attempt_count,
                 };
-                self.record_and_broadcast_ack(ack).map_err(internal_error)?;
+                self.record_and_broadcast_ack(ack).await.map_err(internal_error)?;
                 (
-                    ChannelDeliveryState::DisplayedToClient,
+                    ChannelDeliveryState::Accepted,
                     Some("Stored in local panel/CLI inbox".into()),
                 )
             };
@@ -3197,10 +3211,10 @@ impl AppState {
         };
 
         // 1. Inline surrogate delivery. A fire-and-forget pipe write stays at the bridge.
-        let surr = self.surrogates.read().await.get(to_id).cloned();
+        let surr = self.registry.read().await.surrogates.get(to_id).cloned();
         if let Some(surr) = surr {
             if self.reject_sleeping_dispatch(msg).await.map_err(internal_error)? {
-                return Ok(self.latest_ack_for_attempt(msg));
+                return Ok(self.latest_ack_for_attempt(msg).await);
             }
             if self
                 .prepare_surrogate_delivery(&surr, msg, to_id)
@@ -3212,7 +3226,7 @@ impl AppState {
                     .await
                     .map_err(internal_error)?;
             }
-            return Ok(self.latest_ack_for_attempt(msg));
+            return Ok(self.latest_ack_for_attempt(msg).await);
         }
 
         // 2. WS / DSH delivery + bounded wait (up to 3s) for terminal ACK from child adapter
@@ -3221,7 +3235,7 @@ impl AppState {
             .map_err(internal_error)?;
 
         let target_attempt = msg.attempt_count.unwrap_or(1);
-        let wait_res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 match ev_rx.recv().await {
                     Ok(ev) if ev.event.event_type == "channel.ack" => {
@@ -3231,6 +3245,8 @@ impl AppState {
                                 && matches!(
                                     ack.state,
                                     ChannelDeliveryState::DisplayedToClient
+                                        | ChannelDeliveryState::Accepted
+                                        | ChannelDeliveryState::NativeInserted
                                         | ChannelDeliveryState::Failed
                                         | ChannelDeliveryState::Answered
                                 )
@@ -3245,23 +3261,32 @@ impl AppState {
                 }
             }
             None
-        })
-        .await;
+        });
 
+        // The write and its durable outcome above are counted even in drain.
+        // Only the optional adapter wait can end early. Read the stored fact
+        // under the original request permit, never synthesize a client ACK.
+        let wait_res = tokio::select! {
+            biased;
+            _ = crate::drain::draining_signal(self.drain.get()) => {
+                let ack = self.stored_ack_for_attempt(msg).await.map_err(internal_error)?;
+                return Ok(ack.map_or((ChannelDeliveryState::Queued, None), |a| (a.state, a.detail)));
+            }
+            result = wait => result,
+        };
         if let Ok(Some(found)) = wait_res {
             return Ok(found);
         }
-        Ok(self.latest_ack_for_attempt(msg))
+        Ok(self.latest_ack_for_attempt(msg).await)
     }
 
-    fn latest_ack_for_attempt(&self, msg: &ChannelMessage) -> (ChannelDeliveryState, Option<String>) {
-        if let Ok(Some(last)) = self.stored_ack_for_attempt(msg) {
+    async fn latest_ack_for_attempt(&self, msg: &ChannelMessage) -> (ChannelDeliveryState, Option<String>) {
+        if let Ok(Some(last)) = self.stored_ack_for_attempt(msg).await {
             return (last.state, last.detail);
         }
-        (
-            ChannelDeliveryState::DeliveredToBridge,
-            Some("Dispatched to local session WS".into()),
-        )
+        // A legacy durable inbox remains queued if its WS notification
+        // never reached the writer. Missing evidence is not a dispatch.
+        (ChannelDeliveryState::Queued, None)
     }
 }
 
@@ -3273,6 +3298,17 @@ fn check_peer_message_sender(msg: &ChannelMessage, sender: &str) -> Result<(), (
         ));
     }
     Ok(())
+}
+
+// A remote reply cannot establish local OMP proof. Do not classify
+// an unsupported positive receipt as a retryable failure after sending.
+fn untrusted_peer_delivery(mut reply: PeerDeliverResponse) -> PeerDeliverResponse {
+    if reply.delivery_state == ChannelDeliveryState::NativeInserted {
+        reply.accepted = false;
+        reply.delivery_state = ChannelDeliveryState::Failed;
+        reply.detail = Some(format!("{DELIVERY_UNKNOWN} native evidence is not a peer receipt"));
+    }
+    reply
 }
 
 fn peer_replay_response(msg: ChannelMessage, latest: Option<ChannelAck>) -> PeerDeliverResponse {
@@ -3301,7 +3337,7 @@ fn internal_error(e: anyhow::Error) -> (StatusCode, String) {
 }
 
 fn store_write_error(e: anyhow::Error) -> (StatusCode, String) {
-    if e.downcast_ref::<oab_store::ConversationIdentityConflict>()
+    if e.is::<oab_store::RequestConflict>() || e.downcast_ref::<oab_store::ConversationIdentityConflict>()
         .is_some()
     {
         (StatusCode::CONFLICT, e.to_string())
@@ -3383,9 +3419,9 @@ async fn concurrent_peer_duplicates_dispatch_once() {
     }))
     .unwrap();
     state.register_agent(registration).await.unwrap();
-    state.agent_ws.write().await.insert("native".into(), 1);
+    state.registry.write().await.agent_ws.insert("native".into(), 1);
     let (tx, mut frames) = mpsc::channel(4);
-    state.ws_clients.write().await.insert(1, tx);
+    state.registry.write().await.ws_clients.insert(1, tx);
 
     let peer = AuthorizedPeer {
         peer_id: "fixture-peer".into(),
@@ -3403,7 +3439,7 @@ async fn concurrent_peer_duplicates_dispatch_once() {
     let second = state.receive_peer_delivery(&peer, request);
     tokio::pin!(first, second);
     // Park both requests after their initial missing-row lookup, at exact-target resolution.
-    let registry = state.agents.write().await;
+    let registry = state.registry.write().await;
     poll_fn(|cx| {
         assert!(first.as_mut().poll(cx).is_pending());
         assert!(second.as_mut().poll(cx).is_pending());
@@ -3418,10 +3454,14 @@ async fn concurrent_peer_duplicates_dispatch_once() {
             .await
             .expect("target received a frame")
             .unwrap();
-        let frame: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(frame["data"]["messageId"], "sample");
+        assert!(raw.write_with(|text| async move {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(frame["data"]["messageId"], "sample");
+            true
+        }).await);
         state
             .record_and_broadcast_ack(ChannelAck {
+                refusal: None,
                 conversation_id: "thread".into(),
                 message_id: "sample".into(),
                 state: ChannelDeliveryState::DisplayedToClient,
@@ -3430,7 +3470,7 @@ async fn concurrent_peer_duplicates_dispatch_once() {
                 timestamp: now_ms(),
                 detail: Some("fixture client acknowledged".into()),
                 attempt_count: Some(1),
-            })
+            }).await
             .unwrap();
     };
     let (first, second, ()) = tokio::join!(first, second, acknowledge);
@@ -3468,6 +3508,7 @@ fn peer_replay_preserves_receipt_evidence() {
     let failure = peer_replay_response(
         msg,
         Some(ChannelAck {
+            refusal: None,
             conversation_id: "thread".into(),
             message_id: "sample".into(),
             state: ChannelDeliveryState::Failed,
@@ -3481,6 +3522,61 @@ fn peer_replay_preserves_receipt_evidence() {
     assert!(!failure.accepted);
     assert_eq!(failure.delivery_state, ChannelDeliveryState::Failed);
     assert_eq!(failure.detail.as_deref(), Some(detail.as_str()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn wake_queued_disconnect_and_send_finish_without_replaying() {
+    use crate::drain::{Drain, Kind};
+    use oab_protocol::api::WakeRequest;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("lock-order.sqlite")).unwrap());
+    let (shutdown, _rx) = mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, shutdown, dir.path().to_owned());
+    let gate = Arc::new(Drain::starting());
+    assert!(state.drain.set(gate.clone()).is_ok());
+    gate.activate();
+    let work = gate.enter(Kind::Work).unwrap();
+    state.register_agent(serde_json::from_value(json!({
+        "agentId":"native", "name":"fixture", "entryType":"client",
+        "session":{"id":"sid", "client":"omp"}, "sessionStatus":"bound"
+    })).unwrap()).await.unwrap();
+    state.registry.write().await.agent_ws.insert("native".into(), 1);
+    let (tx, mut frames) = mpsc::channel(1);
+    state.registry.write().await.ws_clients.insert(1, tx);
+    let msg = serde_json::from_value(json!({
+        "conversationId":"fixture", "messageId":"once", "toAgentId":"native",
+        "fromAgentId":"sender", "createdAt":now_ms(), "content":"test", "attemptCount":1
+    })).unwrap();
+    let route = Route::NativeOnly;
+    let (saved, _) = state.store.create_routed_message(msg, Some(route)).unwrap();
+
+    // Hold the only registry lock and queue wake, retirement and dispatch.
+    let pause = state.registry.write().await;
+    let wake = state.wake_session(WakeRequest { target: "native".into(), identity: None }, None);
+    let disconnect = async {
+        state.registry.write().await.ws_clients.remove(&1);
+        state.release_agent_connection("native", 1).await;
+    };
+    let send = state.push_to_agent(&saved, "native", route);
+    tokio::pin!(wake, disconnect, send);
+    assert!(futures_util::poll!(&mut wake).is_pending());
+    assert!(futures_util::poll!(&mut disconnect).is_pending());
+    assert!(futures_util::poll!(&mut send).is_pending());
+    drop(pause);
+    let (woke, (), result) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(wake, disconnect, send)
+    }).await.expect("wake, queued socket writer and dispatch must make progress");
+    assert!(woke.is_ok() || woke.unwrap_err().0 == StatusCode::CONFLICT);
+    assert_eq!(result.unwrap(), ChannelDeliveryState::Failed);
+    assert!(frames.try_recv().is_err());
+    assert!(!state.registry.read().await.agent_ws.contains_key("native"));
+    let receipt = state.stored_ack_for_attempt(&saved).await.unwrap().unwrap();
+    assert_eq!(receipt.refusal, Some(RefusalProof::NotQueued(1)));
+    drop(work);
+    assert!(gate.close_when_idle(Duration::from_secs(1)).await);
 }
 
 #[cfg(test)]
@@ -3500,7 +3596,7 @@ async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
         }))
         .unwrap();
         state.register_agent(registration).await.unwrap();
-        state.agent_ws.write().await.insert(id.into(), conn);
+        state.registry.write().await.agent_ws.insert(id.into(), conn);
     }
     let targets = state
         .broadcast_targets("global", "oab-panel")
@@ -3515,7 +3611,7 @@ async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
             .unwrap();
         assert_eq!(direct, route);
         assert_eq!(state.registered_route(Some(&id)).await, route);
-        let conn = state.agent_ws.read().await[&id];
+        let conn = state.registry.read().await.agent_ws[&id];
         state.release_agent_connection(&id, conn).await;
         let message: ChannelMessage = serde_json::from_value(json!({
             "conversationId": "fixture", "messageId": id, "toAgentId": id,
@@ -3524,7 +3620,7 @@ async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
         .unwrap();
         let (saved, _) = state.store.create_message(message).unwrap();
         let result = state.dispatch_with_receipt(&saved, route).await.unwrap();
-        let ack = state.stored_ack_for_attempt(&saved).unwrap();
+        let ack = state.stored_ack_for_attempt(&saved).await.unwrap();
         if id == "native" {
             assert_eq!(result, ChannelDeliveryState::Failed);
             assert_eq!(ack.unwrap().state, ChannelDeliveryState::Failed);
@@ -3533,6 +3629,39 @@ async fn resolved_route_survives_disconnect_without_changing_v1_inboxes() {
             assert!(ack.is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unknown_receipt_survives_a_later_refusal_and_blocks_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("hub.sqlite")).unwrap());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, tx, dir.path().to_owned());
+    let msg = serde_json::from_value(json!({
+        "conversationId":"fixture","messageId":"once","toAgentId":"target",
+        "fromAgentId":"sender","createdAt":1,"content":"fixture","attemptCount":1,"identity":"global"
+    })).unwrap();
+    let (saved, _) = state.store.create_message(msg).unwrap();
+    for (time, source, detail) in [
+        (2, "client", "delivery_unknown: OMP callback failed"),
+        (3, "bridge", "delivery_failed_pre_native: offline"),
+    ] {
+        state.store.add_ack(ChannelAck {
+            conversation_id: "fixture".into(), message_id: "once".into(), actor_id: "target".into(),
+            refusal: (source == "bridge").then_some(RefusalProof::NotQueued(1)),
+            state: ChannelDeliveryState::Failed, actor_type: source.into(), timestamp: time,
+            detail: Some(detail.into()), attempt_count: Some(1),
+        }).unwrap();
+    }
+    let receipt = state.stored_ack_for_attempt(&saved).await.unwrap().unwrap();
+    assert_eq!(receipt.detail.as_deref(), Some("delivery_unknown: OMP callback failed"));
+    let response=state.replayed(&saved).await.unwrap().response_json(&state,true).await;
+    assert_eq!(response["deliveryState"], "unknown");
+    let (code, error) = state.resend("fixture", "once", Some("global")).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["status"]["state"], "unknown");
+    assert_eq!(state.store.get_message("once").unwrap().unwrap().attempt_count, Some(1));
 }
 
 #[cfg(test)]
@@ -3565,39 +3694,27 @@ async fn explicit_resend_keeps_the_id_and_reports_a_lost_native_route() {
     }))
     .unwrap();
     state.register_agent(registration).await.unwrap();
-    state.agent_ws.write().await.insert("native".into(), 1);
+    state.registry.write().await.agent_ws.insert("native".into(), 1);
     let (tx, mut frames) = mpsc::channel(2);
-    state.ws_clients.write().await.insert(1, tx);
+    state.registry.write().await.ws_clients.insert(1, tx);
 
-    let sent = state
-        .resend("thread", "healthy", Some("global"))
-        .await
-        .unwrap();
+    let writer = async {
+        assert!(frames.recv().await.unwrap().write_with(|text| async move {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(frame["data"]["messageId"], "healthy");
+            assert_eq!(frame["data"]["attemptCount"], 2);
+            true
+        }).await);
+    };
+    let (sent, ()) = tokio::join!(state.resend("thread", "healthy", Some("global")), writer);
+    let sent = sent.unwrap();
     assert_eq!(sent.message_id, "healthy");
     assert_eq!(sent.attempt_count, Some(2));
-    let frame: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
-    assert_eq!(frame["data"]["messageId"], "healthy");
-    assert_eq!(frame["data"]["attemptCount"], 2);
 
-    // Pause dispatch until after the attempt has changed, then release the
-    // client. No timer or scheduler race is needed to observe the failure.
-    let mut clients = state.ws_clients.write().await;
-    let retry = state.resend("thread", "lost", Some("global"));
-    tokio::pin!(retry);
-    assert!(futures_util::poll!(&mut retry).is_pending());
-    assert_eq!(
-        state
-            .store
-            .get_message("lost")
-            .unwrap()
-            .unwrap()
-            .attempt_count,
-        Some(2)
-    );
-    state.release_agent_connection("native", 1).await;
-    clients.remove(&1);
-    drop(clients);
-    let (code, error) = retry.await.unwrap_err();
+    // The receiver closed after identification. The admission snapshot still
+    // names this route, but its bounded queue can no longer accept the frame.
+    frames.close();
+    let (code, error) = state.resend("thread","lost",Some("global")).await.unwrap_err();
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(error["attemptCount"], 2);
     assert_eq!(error["messageId"], "lost");

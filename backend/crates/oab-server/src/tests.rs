@@ -180,7 +180,7 @@ async fn herdr_api_and_dsh_ws_share_same_hub() {
         }
     }
     assert!(delivered);
-    assert!(state.agents.read().await.contains_key("dsh-sess-1"));
+    assert!(state.registry.read().await.agents.contains_key("dsh-sess-1"));
 }
 
 #[tokio::test]
@@ -448,5 +448,5 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
     )
     .await;
     assert_eq!(rem["isError"], Value::Null);
-    assert!(!state.agents.read().await.contains_key("client-codex-bbbb2222"));
+    assert!(!state.registry.read().await.agents.contains_key("client-codex-bbbb2222"));
 }

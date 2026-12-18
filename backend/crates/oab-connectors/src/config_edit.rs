@@ -98,16 +98,22 @@ pub fn set_toml_flag(doc: &mut DocumentMut, table: &str, key: &str) -> Result<()
     Ok(())
 }
 
-/// Build `oab mcp start` argv, preserving explicit non-default `--backend-url` (AST-10).
-pub fn mcp_start_args(identity: &str, backend_url: Option<&str>) -> Vec<String> {
-    let mut args = vec![
-        "mcp".to_string(),
-        "start".to_string(),
-        "--identity".to_string(),
-        identity.to_string(),
-    ];
+/// A missing identity must remain absent so the launcher can choose it at run time.
+pub fn mcp_start_args(identity: Option<&str>, backend_url: Option<&str>) -> Vec<String> {
+    let mut args = vec!["mcp".to_string(), "start".to_string()];
+    if let Some(identity) = identity {
+        if identity.starts_with('-') {
+            args.push(format!("--identity={identity}"));
+        } else {
+            args.extend(["--identity".to_owned(), identity.to_owned()]);
+        }
+    }
+    let profile = oab_sys::hub::profile_name();
+    if profile != "default" {
+        args.push(format!("--profile={profile}"));
+    }
     if let Some(url) = backend_url.map(str::trim).filter(|u| !u.is_empty()) {
-        if url.trim_end_matches('/') != oab_protocol::DEFAULT_BACKEND_URL {
+        if profile != "default" || url.trim_end_matches('/') != oab_protocol::DEFAULT_BACKEND_URL {
             args.push("--backend-url".to_string());
             args.push(url.to_string());
         }
@@ -126,4 +132,71 @@ pub fn check_identity(identity: &str) -> Result<()> {
         bail!("identity `{identity}` may only contain ASCII letters, digits, `-`, `_`, `.` and `:`");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod v4_tests {
+    use super::*;
+    use crate::ConnectorRegistry;
+    use oab_protocol::api::ConnectorSetupRequest;
+    use serde_json::json;
+
+    #[test]
+    fn leading_dash_identity_is_a_value_not_an_option() {
+        assert!(mcp_start_args(Some("-team"),None).contains(&"--identity=-team".into()));
+    }
+
+    #[test]
+    fn project_setup_can_revert_an_explicit_identity_to_runtime_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("test-project");
+        let connectors = root.path().join("connectors");
+        let bin = root.path().join("test-bridge");
+        let url = "http://127.0.0.1:58081";
+        write_atomic(&connectors.join("opencode/agent-bridge.ts"),
+            "const MCP_ENTRY = { command: [\"oab\", \"mcp\", \"start\"] };").unwrap();
+        let registry = ConnectorRegistry::new();
+        for identity in [Some("operator-choice"), None] {
+            let req = ConnectorSetupRequest {
+                project_path: Some(project.display().to_string()),
+                desktop: Some(false), identity: identity.map(str::to_owned),
+                backend_url: Some(url.into()),
+            };
+            for harness in ["claude", "codex", "antigravity", "grok", "opencode"] {
+                let result = registry.by_id(harness).unwrap().setup(&req, &bin, Some(&connectors)).unwrap();
+                assert!(result.ok);
+                let cfg = std::fs::read_to_string(&result.written_paths[0]).unwrap();
+                assert_eq!(cfg.contains("--identity"), identity.is_some(), "{harness}");
+                assert_eq!(cfg.contains("operator-choice"), identity.is_some(), "{harness}");
+                assert!(!cfg.contains("\"global\""), "{harness}");
+                assert!(cfg.contains(url), "{harness}");
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_setup_replaces_explicit_identity_on_both_hooks_and_stdio() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("fixture");
+        let config = root.path().join("config");
+        let bin = root.path().join("bridge with spaces");
+        let url = "http://127.0.0.1:58082";
+        write_atomic(&source.join("plugin.json"),r#"{"name":"oab"}"#).unwrap();
+        for identity in [Some("chosen"), None] {
+            crate::antigravity::install_desktop_with_url(
+                &config, &source, &bin, identity, Some(url),
+            ).unwrap();
+            let plugin = config.join("plugins/oab");
+            let mcp = read_json_object(&plugin.join("mcp_config.json")).unwrap();
+            assert_eq!(mcp["mcpServers"]["open-agent-bridge"]["args"],
+                json!(mcp_start_args(identity,Some(url))));
+            let hooks = read_json_object(&plugin.join("hooks.json")).unwrap();
+            for name in ["SessionStart","Stop"] {
+                let command = hooks["open-agent-bridge"][name][0]["command"].as_str().unwrap();
+                assert!(command.contains(url));
+                assert_eq!(command.contains("--identity"),identity.is_some());
+                if let Some(id)=identity { assert!(command.contains(id)); }
+            }
+        }
+    }
 }

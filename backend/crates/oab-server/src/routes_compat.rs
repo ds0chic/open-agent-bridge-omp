@@ -6,9 +6,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use oab_protocol::api::MetadataUpdateRequest;
 use oab_protocol::compat::{
-    AgentRegistration, ChannelAck, ChannelDeliveryState, ChannelMessage, ChannelMessageKind,
+    valid_native_id, AgentRegistration, ChannelAck, ChannelDeliveryState, ChannelMessage,
+    ChannelMessageKind, RefusalProof, PRE_NATIVE_FAILURE, DELIVERY_UNKNOWN,
 };
-use oab_store::now_ms;
+use oab_store::{now_ms, NativeInsertionProof, ReceiptAccess, DeliveryBinding};
+use crate::state::registry::SessionBinding;
+use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -88,16 +91,24 @@ struct CreateMsgReq {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AckReq {
+#[serde(rename_all = "camelCase",deny_unknown_fields)]
+pub(crate) struct AckReq {
     conversation_id: Option<String>,
     message_id: String,
-    state: ChannelDeliveryState,
-    actor_id: Option<String>,
+    state: String,
+    actor_id: String,
     actor_type: Option<String>,
     timestamp: Option<i64>,
     detail: Option<String>,
+    #[serde(alias = "attempt")]
     attempt_count: Option<u32>,
+    native_session_id: Option<String>,
+    #[serde(alias = "entryId")]
+    native_entry_id: Option<String>,
+    session_epoch: Option<u64>,
+    delivery_token: Option<String>,
+    phase: Option<String>,
+    identity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,12 +124,11 @@ struct MetaReq {
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let base = state.backend_url().await;
-    let total_agents = state.agents.read().await.len();
-    let ws_connections = state.ws_clients.read().await.len();
-    let surrogates = state.surrogates.read().await.len();
+    let (total_agents, ws_connections, surrogates) = state.registry.counts();
     let uptime_ms = (now_ms() - state.started_at_ms).max(0);
-    Json(json!({
-        "status": "ok",
+    let status = state.hub_health_status();
+    let mut body = json!({
+        "status": status,
         "product": "open-agent-bridge",
         "protocolMajor": 2,
         "version": env!("CARGO_PKG_VERSION"),
@@ -127,7 +137,15 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "wsConnections": ws_connections,
         "surrogates": surrogates,
         "httpMcpEndpoint": format!("{}/mcp", base.trim_end_matches('/')),
-    }))
+    });
+    if let Some(runtime) = state.runtime.get() {
+        body["hub"] = runtime.health();
+    }
+    if status != "ok" {
+        body["code"] = json!("hub_draining");
+        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], Json(body)).into_response();
+    }
+    Json(body).into_response()
 }
 
 async fn handle_list_agents(
@@ -141,6 +159,9 @@ async fn handle_register_agent(
     State(state): State<Arc<AppState>>,
     Json(reg): Json<AgentRegistration>,
 ) -> Response {
+    if reg.session.as_ref().is_some_and(|s|s.client=="omp") || reg.url=="dsh://ws" {
+        return (StatusCode::CONFLICT,Json(json!({"error":"direct session must register on its WebSocket"}))).into_response();
+    }
     match state.register_agent(reg).await {
         Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
         Err(e) => internal(e),
@@ -151,8 +172,11 @@ async fn handle_heartbeat(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let mut guard = state.agents.write().await;
-    if let Some(entry) = guard.get_mut(&id) {
+    let mut guard = state.registry.write().await;
+    if guard.bindings.contains_key(&id) || guard.dsh_session_ws.contains_key(&id) {
+        return (StatusCode::CONFLICT,Json(json!({"error":"use the current session WebSocket"}))).into_response();
+    }
+    if let Some(entry) = guard.agents.get_mut(&id) {
         let now = now_ms();
         let revived = !entry.healthy || now.saturating_sub(entry.last_heartbeat) > 60_000;
         entry.last_heartbeat = now;
@@ -173,28 +197,30 @@ async fn handle_heartbeat(
         .into_response()
 }
 
-async fn handle_deregister(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    state.deregister_agent_ids(&[id]).await;
-    Json(json!({ "deregistered": true }))
+// V4 owners release through the current socket, not a stateless legacy
+// heartbeat or delayed process-exit callback from a previous generation.
+async fn remove_legacy(state:&AppState,id:String)->Response {
+    let removed={
+        let mut reg=state.registry.write().await;
+        if reg.bindings.contains_key(&id) || reg.dsh_session_ws.contains_key(&id) {
+            return (StatusCode::CONFLICT,Json(json!({"error":"active V4 session"}))).into_response();
+        }
+        reg.remove(&id)
+    };
+    if let Some(e)=removed {state.notify_offline(vec![(e.registration.identity.unwrap_or_else(||"global".into()),id)]);}
+    Json(json!({"deregistered":true})).into_response()
 }
 
-async fn handle_deregister_body(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<DeregisterBody>,
-) -> impl IntoResponse {
-    state.deregister_agent_ids(&[body.agent_id]).await;
-    Json(json!({ "deregistered": true }))
+async fn handle_deregister(State(state): State<Arc<AppState>>,Path(id):Path<String>)->Response {
+    remove_legacy(&state,id).await
 }
 
-async fn handle_delete_agent(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    state.deregister_agent_ids(&[id]).await;
-    Json(json!({ "deregistered": true }))
+async fn handle_deregister_body(State(state): State<Arc<AppState>>,Json(body):Json<DeregisterBody>)->Response {
+    remove_legacy(&state,body.agent_id).await
+}
+
+async fn handle_delete_agent(State(state): State<Arc<AppState>>,Path(id):Path<String>)->Response {
+    remove_legacy(&state,id).await
 }
 
 async fn handle_get_agent(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -232,8 +258,13 @@ async fn handle_update_client_meta(
 
 async fn handle_create_message(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CreateMsgReq>,
+    headers:HeaderMap,
+    Json(mut req): Json<CreateMsgReq>,
 ) -> Response {
+    let auth=match state.authenticate(&headers).await { Ok(auth)=>auth,Err(code)=>return code.into_response() };
+    if let Err(code)=state.bind_actor(auth.as_ref(),&mut Some(req.from_agent_id.clone()),&mut req.identity).await {
+        return (code,Json(json!({"error":"actor or identity mismatch"}))).into_response();
+    }
     if req
         .to_agent_id
         .as_deref()
@@ -284,9 +315,12 @@ async fn handle_create_message(
         identity: Some(req.identity.unwrap_or_else(|| "global".into())),
     };
 
-    let (saved, created) = match state.store.create_message(msg) {
+    let (saved, created) = match state.db(move |db| db.create_routed_message(msg, Some(route))).await {
         Ok(result) => result,
         Err(e) => {
+            if e.is::<oab_store::RequestConflict>() {
+                return (StatusCode::CONFLICT,Json(json!({"error":e.to_string()}))).into_response();
+            }
             if let Some(conflict) = e.downcast_ref::<oab_store::ConversationIdentityConflict>() {
                 return (
                     StatusCode::CONFLICT,
@@ -310,64 +344,125 @@ async fn handle_create_message(
 
 async fn handle_ack_message(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AckReq>,
+    headers: HeaderMap,
+    body: Result<Json<AckReq>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let msg = match state.store.get_message(&req.message_id) {
-        Ok(Some(m)) if req.conversation_id.as_ref().is_none_or(|c| *c == m.conversation_id) => m,
-        Ok(_) => return not_found("Message"),
-        Err(e) => return internal(e),
+    let Ok(Json(req)) = body else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid ACK fields"}))).into_response();
     };
-    // Only the message's target acknowledges it; an untargeted message is acknowledged by
-    // agents registered in its namespace (RC-4, AST-03 / audit D5).
-    let actor_id = req.actor_id.unwrap_or_default();
-    let may_ack = match msg.to_agent_id.as_deref() {
-        Some(to) => to == actor_id,
-        None => {
-            state.agent_identity(&actor_id).await.as_deref()
-                == Some(msg.identity.as_deref().unwrap_or("global"))
+    let mut auth=match state.authenticate(&headers).await {
+        Ok(auth)=>auth,
+        Err(code)=>return (code,Json(json!({"error":"invalid session credentials"}))).into_response(),
+    };
+    let dsh_owner=match &auth {
+        Some((aid,b)) if b.epoch==0 => {
+            if aid!=&req.actor_id {return StatusCode::CONFLICT.into_response();}
+            Some(b.connection)
         }
+        _=>None,
     };
-    if !may_ack {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": format!(
-                    "`{actor_id}` may not acknowledge message {}: only its target may.",
-                    msg.message_id
-                )
-            })),
-        )
-            .into_response();
+    if dsh_owner.is_some(){auth=None;}
+    match acknowledge(&state, req, auth, dsh_owner).await {
+        Ok(saved) => Json(saved).into_response(),
+        Err((code,error)) => (code,Json(json!({"error":error}))).into_response(),
     }
-    let ack = ChannelAck {
-        conversation_id: msg.conversation_id,
-        message_id: req.message_id,
-        state: req.state,
-        actor_id,
-        actor_type: req.actor_type.unwrap_or_else(|| "client".into()),
-        timestamp: req.timestamp.unwrap_or_else(now_ms),
-        detail: req.detail,
-        attempt_count: req.attempt_count,
+}
+
+pub(crate) async fn acknowledge(
+    state: &AppState, req: AckReq, auth: Option<(String, SessionBinding)>, dsh: Option<usize>,
+) -> Result<ChannelAck,(StatusCode,String)> {
+    let invalid = || (StatusCode::BAD_REQUEST, "invalid ACK fields".to_owned());
+    let conflict = || (StatusCode::CONFLICT, "receipt conflicts with the original message, actor, attempt or evidence".to_owned());
+    let internal = |error: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR,error.to_string());
+    if !valid_native_id(&req.actor_id) || !valid_native_id(&req.message_id)
+        || req.conversation_id.as_deref().is_some_and(|s| !valid_native_id(s))
+        || req.native_entry_id.as_deref().is_some_and(|s| !valid_native_id(s))
+        || req.native_session_id.as_deref().is_some_and(|s| !valid_native_id(s))
+        || req.delivery_token.as_deref().is_some_and(|s| !valid_native_id(s))
+        || req.attempt_count == Some(0) || req.session_epoch == Some(0)
+        || req.phase.as_deref().is_some_and(|phase| phase != "pre_native" || req.state != "failed")
+    { return Err(invalid()); }
+    let unknown = req.state == "unknown";
+    let phase = if unknown { ChannelDeliveryState::Failed } else {
+        serde_json::from_value::<ChannelDeliveryState>(Value::String(req.state)).map_err(|_|invalid())?
     };
-    let (saved, created) = match state.store.add_ack(ack) {
-        Ok(r) => r,
-        Err(e) => return internal(e),
-    };
-    if created {
-        if let Err(e) = state.publish_ack(&saved) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+    if (phase == ChannelDeliveryState::NativeInserted) != req.native_entry_id.is_some() { return Err(invalid()); }
+    let actor_type = req.actor_type.unwrap_or_else(||"client".into());
+    if !valid_native_id(&actor_type) || matches!(actor_type.as_str(),"registry"|"bridge"|"peer") { return Err(invalid()); }
+    let msg = state.message(&req.message_id).await.map_err(internal)?.ok_or_else(conflict)?;
+    let identity = msg.identity.as_deref().unwrap_or("global");
+    if req.identity.as_deref().is_some_and(|id| id != identity)
+        || req.conversation_id.as_ref().is_some_and(|cid| cid != &msg.conversation_id)
+        || req.attempt_count.unwrap_or(1) != msg.attempt_count.unwrap_or(1)
+        || msg.to_agent_id.as_ref().is_some_and(|id| id != &req.actor_id) { return Err(conflict()); }
+
+    if auth.is_none() && dsh.is_none() && state.known_dsh(&req.actor_id).await.map_err(internal)? {
+        return Err(conflict());
+    }
+    let mut refusal = None;
+    let mut detail = req.detail;
+    if unknown {
+        let reason = detail.unwrap_or_else(|| "adapter outcome unavailable".into());
+        detail = Some(if reason.starts_with(DELIVERY_UNKNOWN) { reason } else { format!("{DELIVERY_UNKNOWN} {reason}") });
+    }
+    let mut witness = None;
+    let pin = if let Some((actor, principal)) = auth.as_ref() {
+        if actor != &req.actor_id || principal.identity != identity || actor_type != "client"
+            || req.conversation_id.is_none() || req.attempt_count.is_none()
+            || req.native_session_id.as_deref() != Some(principal.session.as_str())
+            || msg.to_agent_id.as_deref() != Some(actor)
+        { return Err(conflict()); }
+        if let Some(entry) = req.native_entry_id {
+            if !principal.direct_omp { return Err(conflict()); }
+            witness = Some(NativeInsertionProof{native_session_id:principal.session.clone(),native_entry_id:entry});
         }
-    }
-    let code = if created {
-        StatusCode::CREATED
+        if req.phase.is_some() {
+            let attempt = req.attempt_count.ok_or_else(invalid)?;
+            let reason = detail.filter(|s|!s.trim().is_empty()).unwrap_or_else(||"adapter rejected before handoff".into());
+            detail = Some(if reason.starts_with(PRE_NATIVE_FAILURE) { reason } else { format!("{PRE_NATIVE_FAILURE} {reason}") });
+            refusal = Some(if principal.direct_omp { RefusalProof::LocalOmp(attempt) } else { RefusalProof::DirectAdapter(attempt) });
+        }
+        Some(DeliveryBinding{
+            session_id: principal.session.clone(),
+            session_epoch: req.session_epoch.ok_or_else(invalid)?,
+            delivery_token: req.delivery_token.ok_or_else(invalid)?,
+        })
     } else {
-        StatusCode::OK
+        if req.phase.is_some() || req.delivery_token.is_some() || req.native_session_id.is_some()
+            || req.session_epoch.is_some() || req.native_entry_id.is_some()
+        { return Err(conflict()); }
+        None
     };
-    (code, Json(saved)).into_response()
+    let ack = ChannelAck {
+        conversation_id:msg.conversation_id.clone(),message_id:req.message_id,
+        actor_id:req.actor_id,actor_type,timestamp:req.timestamp.unwrap_or_else(now_ms),
+        attempt_count:req.attempt_count.or(msg.attempt_count),state:phase,refusal,detail,
+    };
+    // Validate and reserve a queue slot while the owner is current. The DB
+    // transaction checks the immutable pin again, even across Hub restarts.
+    let job = {
+        let index = state.registry.read().await;
+        let actor = &ack.actor_id;
+        if let Some((id, principal)) = &auth {
+            if index.binding(id) != Some(principal) { return Err(conflict()); }
+        } else if let Some(conn) = dsh {
+            if index.dsh_owner(actor,identity) != Some(conn) { return Err(conflict()); }
+        } else if index.bindings.contains_key(actor) || index.dsh_session_ws.contains_key(actor)
+            || index.agents.get(actor).is_some_and(|e|e.registration.identity.as_deref().unwrap_or("global") != identity)
+            || (msg.to_agent_id.is_none() && !index.agents.contains_key(actor)) {
+            return Err(conflict());
+        }
+        state.enqueue(move |store| {
+            if let Some(pin) = pin {
+                store.record_bound_ack(&msg,&ack,witness.as_ref(),&pin)
+            } else {
+                store.record_routed_ack(&msg,&ack,|_|ReceiptAccess::Accept, |_| {})
+            }
+        }).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?
+    };
+    let (saved,created) = job.wait().await.map_err(internal)?.ok_or_else(conflict)?;
+    if created { state.publish_ack(&saved).await.map_err(internal)?; }
+    Ok(saved)
 }
 
 fn internal(e: anyhow::Error) -> Response {
@@ -395,7 +490,7 @@ async fn handle_get_conversation(
     Query(q): Query<ConvQuery>,
 ) -> Response {
     let include_suppressed = q.include_suppressed.as_deref() == Some("true");
-    match state.conversation_in(&id, q.identity.as_deref(), include_suppressed) {
+    match state.conversation_in(&id, q.identity.as_deref(), include_suppressed).await {
         Ok(Some(snap)) => Json(snap).into_response(),
         Ok(None) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -407,12 +502,12 @@ async fn handle_get_message(
     Path(message_id): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    let msg = match state.store.get_message(&message_id) {
+    let msg = match state.message(&message_id).await {
         Ok(Some(m)) => m,
         Ok(None) => return not_found("Message not found"),
         Err(e) => return internal(e),
     };
-    match state.conversation_in(&msg.conversation_id, q.identity.as_deref(), false) {
+    match state.conversation_in(&msg.conversation_id, q.identity.as_deref(), false).await {
         Ok(Some(snap)) => Json(snap).into_response(),
         Ok(None) => not_found("Message not found"),
         Err(e) => internal(e),
@@ -453,8 +548,8 @@ async fn handle_list_conversations(
         .identity
         .as_deref()
         .or(q.agent_id.as_ref().map(|_| "global"));
-    match state.store.conversation_page(scope, q.agent_id.as_deref(), pending_only, include_suppressed,
-        q.limit.unwrap_or(50).min(200), q.offset.unwrap_or(0)) {
+    match state.page(scope, q.agent_id.as_deref(), pending_only, include_suppressed,
+        q.limit.unwrap_or(50).min(200), q.offset.unwrap_or(0)).await {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal(e),
     }
@@ -465,7 +560,7 @@ async fn handle_suppress_conv(
     Path(id): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    match state.set_conversation_archived(&id, q.identity.as_deref(), true) {
+    match state.set_conversation_archived(&id, q.identity.as_deref(), true).await {
         Ok(true) => Json(json!({ "suppressed": true })).into_response(),
         Ok(false) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -477,9 +572,43 @@ async fn handle_revive_conv(
     Path(id): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    match state.set_conversation_archived(&id, q.identity.as_deref(), false) {
+    match state.set_conversation_archived(&id, q.identity.as_deref(), false).await {
         Ok(true) => Json(json!({ "revived": true })).into_response(),
         Ok(false) => not_found("Conversation not suppressed"),
         Err(e) => internal(e),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn health_and_status_share_the_existing_readiness_labels() {
+    use crate::drain::Drain;
+    use oab_store::BridgeStore;
+    use std::time::Duration;
+
+    async fn check(state: &Arc<AppState>, expected: &str) {
+        let response = handle_health(State(Arc::clone(state))).await.into_response();
+        assert_eq!(response.status(), if expected == "ok" { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let health: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(health["status"], expected);
+        assert_eq!(state.hub_health_status(),expected);
+        if expected == "ok" {
+            assert_eq!(state.server_status("global").await.unwrap().status,expected);
+        } else { assert_eq!(health["code"], "hub_draining"); }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("status.sqlite")).unwrap());
+    let (shutdown, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, shutdown, dir.path().to_owned());
+    check(&state, "ok").await; // Ordinary Hub with an empty registry.
+
+    let drain = Arc::new(Drain::starting());
+    assert!(state.drain.set(drain.clone()).is_ok());
+    check(&state, "starting").await;
+    drain.activate();
+    check(&state, "ok").await;
+    assert!(drain.close_when_idle(Duration::from_secs(1)).await);
+    check(&state, "draining").await;
 }

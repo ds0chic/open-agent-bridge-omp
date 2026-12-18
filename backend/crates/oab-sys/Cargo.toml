@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+sha2.workspace = true
+uuid.workspace = true
 dirs.workspace = true
 tempfile.workspace = true
 oab-protocol = { path = "../oab-protocol" }
@@ -14,6 +17,3 @@ tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[dev-dependencies]
-uuid.workspace = true

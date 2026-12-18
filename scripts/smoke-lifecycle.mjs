@@ -19,6 +19,7 @@ listener.listen(0, "127.0.0.1");
 await once(listener, "listening");
 const port = listener.address().port;
 await new Promise(resolveClose => listener.close(resolveClose));
+assert.notEqual(port, 4999);
 const url = "http://127.0.0.1:" + port;
 const env = {
   PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
@@ -26,6 +27,17 @@ const env = {
   APPDATA: root, LOCALAPPDATA: root, AGENT_BRIDGE_STATE_DIR: root,
   OAB_BACKEND_URL: url, AGENT_BRIDGE_IDENTITY: "smoke", NO_PROXY: "*",
 };
+// Seed a private V2 fixture before the sole Hub writer opens the database.
+const clock = new DatabaseSync(db);
+try {
+  clock.exec("CREATE TABLE channel_messages(message_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL);" +
+    "CREATE TABLE channel_acks(ack_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload_json TEXT NOT NULL);" +
+    "CREATE TABLE oab_activity(identity TEXT NOT NULL, client TEXT NOT NULL, session_id TEXT NOT NULL, last_activity_at INTEGER NOT NULL, PRIMARY KEY(identity,client,session_id));" +
+    "PRAGMA user_version=2;");
+  const seed = clock.prepare("INSERT INTO oab_activity(identity, client, session_id, last_activity_at) VALUES (?,?,?,?)");
+  seed.run("smoke", "claude", "sid-a", Date.now() - 181 * 60000);
+  seed.run("smoke", "codex", "sid-b", Date.now() - 8 * 86400000);
+} finally { clock.close(); }
 const hub = spawn(exe("oab-server"), [
   "--headless", "--host", "127.0.0.1", "--port", String(port),
   "--isolated-root", root, "--db", db, "--no-tailscale",
@@ -66,13 +78,7 @@ try {
     assert.equal((await res.json()).dbPath, db);
     return true;
   });
-  const clock = new DatabaseSync(db);
   const ids = ["client-smoke-a", "client-smoke-b"];
-  try {
-    const seed = clock.prepare("INSERT INTO oab_activity(identity, client, session_id, last_activity_at) VALUES (?,?,?,?)");
-    seed.run("smoke", "claude", "sid-a", Date.now() - 181 * 60000);
-    seed.run("smoke", "codex", "sid-b", Date.now() - 8 * 86400000);
-  } finally { clock.close(); }
   assert.deepEqual(cli("discover", "--json"), []);
   for (const [i, agentId] of ids.entries()) {
     const client = i ? "codex" : "claude";

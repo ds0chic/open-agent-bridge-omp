@@ -1,18 +1,23 @@
 mod dsh_inbox;
+mod migration;
+mod requests;
+mod receipts;
 mod message_status;
 
-pub use message_status::{classify_message_status, MessageReceipts};
+pub use message_status::{classify_message_status, compute_message_status, MessageReceipts};
+pub use migration::{schema_version, SCHEMA_VERSION};
+pub use requests::{ClientRequest, DeliveryBinding, RequestConflict};
+use receipts::{ack_key, insert_receipt};
 
 use anyhow::{Context, Result};
 use oab_protocol::compat::{
-    ChannelAck, ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState,
-    ChannelMessage, ClientSessionMetadata,
+    ChannelAck, ChannelConversationListEntry,
+    ChannelConversationSnapshot, ChannelDeliveryState, ChannelMessage, ClientSessionMetadata,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationIdentityConflict {
@@ -47,24 +52,59 @@ pub struct DshSessionRecord {
     pub updated_at: i64,
 }
 
+/// One server-selected route is used for both admission and dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReceiptRoute {
+    NativeOnly,
+    InboxAllowed,
+}
+
+pub enum ReceiptAccess {
+    Accept,
+    ExistingOnly,
+    Refuse,
+}
+
+// Storage envelope only. Never deserialize this type from an API request or
+// serialize it to a caller. In particular, public message.meta is unrelated.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredMessage<M> {
+    #[serde(rename = "_oabRouteV1", default, skip_serializing_if = "Option::is_none")]
+    admission: Option<(u32, ReceiptRoute)>,
+    #[serde(flatten)]
+    message: M,
+}
+
+fn message_payload(msg: &ChannelMessage, route: Option<ReceiptRoute>) -> Result<String> {
+    let Some(route) = route else { return Ok(serde_json::to_string(msg)?) };
+    let attempt = msg.attempt_count.filter(|&n| n > 0).context("Missing delivery attempt")?;
+    Ok(serde_json::to_string(&StoredMessage { admission: Some((attempt, route)), message: msg })?)
+}
+
+/// Evidence supplied only on the scoped, authenticated original delivery.
+/// Neither free-form receipt text nor public message metadata can mint proof.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeInsertionProof {
+    pub native_session_id: String,
+    pub native_entry_id: String,
+}
+
+impl NativeInsertionProof {
+    pub fn valid(&self) -> bool {
+        oab_protocol::compat::valid_native_id(&self.native_session_id)
+            && oab_protocol::compat::valid_native_id(&self.native_entry_id)
+    }
+}
+
 pub struct BridgeStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    // Dropped after SQLite closes, not when startup finishes.
+    _writer_lease: std::fs::File,
 }
 
 impl BridgeStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db_path = path.as_ref().to_path_buf();
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = open_and_init(&db_path)?;
-        Ok(Self {
-            db_path,
-            conn: Mutex::new(conn),
-        })
-    }
-
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -78,7 +118,11 @@ impl BridgeStore {
         match f(&guard) {
             Ok(v) => Ok(v),
             Err(e) if e.to_string().to_lowercase().contains("readonly database") => {
-                *guard = open_and_init(&self.db_path)?;
+                // Never create or migrate another database during a write retry.
+                let conn = Connection::open_with_flags(&self.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                migration::validate_current(&conn)?;
+                *guard = conn;
                 f(&guard)
             }
             Err(e) => Err(e),
@@ -145,92 +189,6 @@ impl BridgeStore {
         })
     }
 
-    pub fn create_message(&self, msg: ChannelMessage) -> Result<(ChannelMessage, bool)> {
-        self.with_conn(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let req_identity = msg.identity.as_deref().unwrap_or("global");
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT payload_json FROM channel_messages WHERE message_id = ?1",
-                    params![msg.message_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(raw) = existing {
-                let decoded: ChannelMessage = serde_json::from_str(&raw)?;
-                let ex_ident = decoded.identity.as_deref().unwrap_or("global");
-                if decoded.conversation_id != msg.conversation_id || ex_ident != req_identity {
-                    return Err(ConversationIdentityConflict {
-                        conversation_id: msg.conversation_id.clone(),
-                        existing_identity: ex_ident.to_string(),
-                        requested_identity: req_identity.to_string(),
-                    }
-                    .into());
-                }
-                tx.commit()?;
-                return Ok((decoded, false));
-            }
-            let head_ident: Option<String> = tx
-                .query_row(
-                    "SELECT identity FROM channel_heads WHERE conversation_id = ?1",
-                    params![msg.conversation_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing_identity) = head_ident.filter(|h| h != req_identity) {
-                return Err(ConversationIdentityConflict {
-                    conversation_id: msg.conversation_id.clone(),
-                    existing_identity,
-                    requested_identity: req_identity.to_string(),
-                }
-                .into());
-            }
-            let raw = serde_json::to_string(&msg)?;
-            tx.execute(
-                "INSERT INTO channel_messages (message_id, conversation_id, created_at, payload_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![msg.message_id, msg.conversation_id, msg.created_at, raw],
-            )?;
-            tx.commit()?;
-            Ok((msg.clone(), true))
-        })
-    }
-
-    pub fn create_reply(
-        &self,
-        reply_msg: ChannelMessage,
-        answered_ack: ChannelAck,
-    ) -> Result<(ChannelMessage, ChannelAck, bool)> {
-        self.with_conn(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let req_identity = reply_msg.identity.as_deref().unwrap_or("global");
-            let head_ident: Option<String> = tx
-                .query_row(
-                    "SELECT identity FROM channel_heads WHERE conversation_id = ?1",
-                    params![reply_msg.conversation_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing_identity) = head_ident.filter(|h| h != req_identity) {
-                return Err(ConversationIdentityConflict {
-                    conversation_id: reply_msg.conversation_id.clone(),
-                    existing_identity,
-                    requested_identity: req_identity.to_string(),
-                }
-                .into());
-            }
-            let raw = serde_json::to_string(&reply_msg)?;
-            tx.execute(
-                "INSERT INTO channel_messages (message_id, conversation_id, created_at, payload_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![reply_msg.message_id, reply_msg.conversation_id, reply_msg.created_at, raw],
-            )?;
-            let (saved_ack, ack_inserted) = insert_ack(&tx, &answered_ack)?;
-            tx.commit()?;
-            Ok((reply_msg.clone(), saved_ack, ack_inserted))
-        })
-    }
-
     pub fn pending_message_ids(&self, conversation_id: &str) -> Result<Vec<String>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(
@@ -269,6 +227,24 @@ impl BridgeStore {
         expected_attempt: u32,
         now: i64,
     ) -> Result<Option<ChannelMessage>> {
+        let Some(next) = expected_attempt.checked_add(1) else { return Ok(None) };
+        self.advance_message_attempt_at(message_id, expected_attempt, next, now, None)
+    }
+
+    pub fn advance_message_attempt(&self, id: &str, expected: u32, next: u32) -> Result<Option<ChannelMessage>> {
+        self.advance_routed_attempt(id, expected, next, None)
+    }
+
+    pub fn advance_routed_attempt(
+        &self, id: &str, expected: u32, next: u32, route: Option<ReceiptRoute>,
+    ) -> Result<Option<ChannelMessage>> {
+        self.advance_message_attempt_at(id, expected, next, now_ms(), route)
+    }
+
+    fn advance_message_attempt_at(
+        &self, message_id: &str, expected_attempt: u32, next_attempt: u32, now: i64, route: Option<ReceiptRoute>,
+    ) -> Result<Option<ChannelMessage>> {
+        if next_attempt <= expected_attempt { return Ok(None); }
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let raw: Option<String> = tx
@@ -281,19 +257,32 @@ impl BridgeStore {
             let Some(raw) = raw else {
                 return Ok(None);
             };
-            let mut msg: ChannelMessage = serde_json::from_str(&raw)?;
+            let stored: StoredMessage<ChannelMessage> = serde_json::from_str(&raw)?;
+            if stored.admission.is_some_and(|(attempt, prior)| {
+                attempt != expected_attempt || route.is_none()
+                    || (prior == ReceiptRoute::NativeOnly && route != Some(prior))
+            }) {
+                return Ok(None);
+            }
+            let mut msg = stored.message;
             if msg.attempt_count.unwrap_or(1) != expected_attempt {
                 return Ok(None);
             }
-            msg.attempt_count = Some(expected_attempt + 1);
+            // Re-evaluate the current refusal and every veto while holding the
+            // same IMMEDIATE transaction as the CAS. No evidence means no retry.
+            let receipts = message_status::receipt_rows(&tx,&msg)?;
+            if !compute_message_status(&receipts,&msg,None,None).resendable {
+                return Ok(None);
+            }
+            msg.attempt_count = Some(next_attempt);
             if msg.expires_at.is_some() {
                 msg.expires_at = Some(now + 300_000);
             }
-            let next = serde_json::to_string(&msg)?;
+            let next = message_payload(&msg, route)?;
             let changed = tx.execute(
                 "UPDATE channel_messages SET payload_json = ?1 WHERE message_id = ?2 AND payload_json = ?3
                  AND NOT EXISTS (SELECT 1 FROM channel_acks WHERE message_id = ?2
-                 AND json_extract(payload_json, '$.state') IN ('answered','displayed_to_client'))",
+                 AND json_extract(payload_json, '$.state') IN ('answered','displayed_to_client','native_inserted'))",
                 params![next, message_id, raw],
             )?;
             if changed == 1 {
@@ -302,15 +291,6 @@ impl BridgeStore {
             } else {
                 Ok(None)
             }
-        })
-    }
-
-    pub fn add_ack(&self, ack: ChannelAck) -> Result<(ChannelAck, bool)> {
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let result = insert_ack(&tx, &ack)?;
-            tx.commit()?;
-            Ok(result)
         })
     }
 
@@ -387,7 +367,7 @@ impl BridgeStore {
             }
 
             let acknowledgements = payloads(conn,
-                "SELECT ack_id, payload_json FROM channel_acks WHERE conversation_id = ?1 ORDER BY timestamp, rowid",
+                "SELECT ack_id, payload_json FROM oab_receipt_source WHERE conversation_id = ?1 ORDER BY timestamp, seq",
                 params![conversation_id])?;
 
             Ok(Some(ChannelConversationSnapshot {
@@ -423,10 +403,7 @@ impl BridgeStore {
     pub fn conversation_page(&self, identity: Option<&str>, agent: Option<&str>, pending_only: bool,
         include_suppressed: bool, limit: u32, offset: u32) -> Result<Vec<ChannelConversationListEntry>> {
         self.with_conn(|conn| {
-            let mut sql = String::from("SELECT m.message_id, m.payload_json, s.conversation_id IS NOT NULL,
-                (SELECT a.payload_json FROM channel_acks a WHERE a.message_id=h.message_id AND
-                 coalesce(json_extract(a.payload_json,'$.attemptCount'),1)=coalesce(CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.attemptCount') END,1)
-                 ORDER BY a.timestamp DESC, a.rowid DESC LIMIT 1)
+            let mut sql = String::from("SELECT m.message_id, m.payload_json, s.conversation_id IS NOT NULL
                 FROM channel_heads h JOIN channel_messages m ON m.message_id=h.message_id
                 LEFT JOIN channel_suppressed_conversations s ON s.conversation_id=h.conversation_id WHERE 1");
             if identity.is_some() { sql.push_str(" AND h.identity=?1"); }
@@ -444,20 +421,16 @@ impl BridgeStore {
                 let last: ChannelMessage = serde_json::from_str(&row.get::<_, String>(1)?)
                     .with_context(|| format!("Invalid payload in row {id}"))?;
                 let archived: bool = row.get(2)?;
-                let ack = row.get::<_, Option<String>>(3)?.map(|raw| serde_json::from_str::<ChannelAck>(&raw)).transpose()?;
-                let last_ack_state = ack.map(|a| a.state);
+                let facts = message_status::receipt_rows(conn,&last)?;
+                let status = compute_message_status(&facts,&last,None,None);
                 let pending_ids = pending.query_map([&last.conversation_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
                 let pending_reply = !pending_ids.is_empty();
-                let expired = last.expires_at.is_some_and(|exp| now > exp);
-                let status = if archived { "archived" } else { match last_ack_state {
-                    Some(ChannelDeliveryState::Failed) => "failed",
-                    Some(ChannelDeliveryState::Answered) => "answered",
-                    _ if expired && pending_reply => "expired",
-                    _ if pending_reply => "pending", _ => "active",
-                }};
+                let expired = !matches!(status.state.as_str(),"native_inserted"|"displayed"|"answered")
+                    && last.expires_at.is_some_and(|exp| now > exp);
+                let last_ack_state = status.last_ack_state;
                 entries.push(ChannelConversationListEntry { conversation_id: last.conversation_id.clone(), last_message: last,
                     pending_reply, expired, last_ack_state, pending_count: Some(pending_ids.len()),
-                    pending_message_ids: Some(pending_ids), status: Some(status.into()), suppressed: archived.then_some(true) });
+                    pending_message_ids: Some(pending_ids), status: Some(status.state), suppressed: archived.then_some(true) });
             }
             Ok(entries)
         })
@@ -586,10 +559,10 @@ impl BridgeStore {
                 [now])?;
             let mut saved = Vec::with_capacity(due.len());
             for m in due {
-                let ack = ChannelAck { conversation_id: m.conversation_id, message_id: m.message_id,
+                let ack = ChannelAck { refusal: None, conversation_id: m.conversation_id, message_id: m.message_id,
                     state: ChannelDeliveryState::Failed, actor_id: "registry".into(), actor_type: "registry".into(),
                     timestamp: now, detail: Some("Expired without reply".into()), attempt_count: m.attempt_count };
-                if insert_ack(&tx, &ack)?.1 { saved.push(ack); }
+                if insert_receipt(&tx, &ack, true)?.1 { saved.push(ack); }
             }
             tx.commit()?;
             Ok(saved)
@@ -609,30 +582,11 @@ fn payloads<T: serde::de::DeserializeOwned>(conn: &Connection, sql: &str, args: 
     Ok(result)
 }
 
-fn ack_key(ack: &ChannelAck) -> serde_json::Result<String> {
-    serde_json::to_string(&(&ack.message_id, &ack.state, ack.attempt_count.unwrap_or(1), &ack.actor_id, &ack.actor_type))
-}
-
-fn insert_ack(conn: &Connection, ack: &ChannelAck) -> Result<(ChannelAck, bool)> {
-    let key = ack_key(ack)?;
-    let existing: Option<String> = conn.query_row(
-        "SELECT a.payload_json FROM channel_ack_dedup d JOIN channel_acks a USING(ack_id) WHERE d.dedup_key=?1",
-        [&key], |row| row.get(0)).optional()?;
-    if let Some(raw) = existing { return Ok((serde_json::from_str(&raw)?, false)); }
-    let id = Uuid::new_v4().to_string();
-    conn.execute("INSERT INTO channel_acks (ack_id, conversation_id, message_id, timestamp, payload_json)
-                  VALUES (?1, ?2, ?3, ?4, ?5)", params![id, ack.conversation_id, ack.message_id, ack.timestamp, serde_json::to_string(ack)?])?;
-    conn.execute("INSERT INTO channel_ack_dedup (dedup_key, ack_id, conversation_id) VALUES (?1, ?2, ?3)",
-                 params![key, id, ack.conversation_id])?;
-    Ok((ack.clone(), true))
-}
-
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-// Additive and ignored by pre-lifecycle V2 binaries. Keep the existing
-// user_version for rollback; install on current databases as well as upgrades.
+// Added on upgrade from pre-lifecycle databases, without resetting existing clocks.
 const ACTIVITY_DDL: &str = "
         -- Only a high-water mark, not an offline session catalog. Never used to
         -- register, launch, discover or reconnect an agent.
@@ -645,29 +599,7 @@ const ACTIVITY_DDL: &str = "
           PRIMARY KEY (identity, client, session_id)
         );";
 
-fn open_and_init(path: &Path) -> Result<Connection> {
-    let mut conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(version <= 2, "Unsupported OAB database schema {version} at {}", path.display());
-    conn.execute_batch("PRAGMA journal_mode=WAL")?;
-    let has_floor = |db: &Connection| db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_activity') WHERE name='idle_floor_ms')",
-        [], |row| row.get::<_,bool>(0),
-    );
-    if version == 2 && has_floor(&conn)? {
-        return Ok(conn);
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let locked_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_,u32>(0))?;
-    anyhow::ensure!(locked_version <= 2, "Unsupported OAB database schema {locked_version} at {}", path.display());
-    tx.execute_batch(ACTIVITY_DDL)?;
-    // Recheck under the write lock in case two starters race to update the
-    // timestamp-only table used by the earlier prototype.
-    if !has_floor(&tx)? {
-        tx.execute_batch("ALTER TABLE oab_activity ADD COLUMN idle_floor_ms INTEGER NOT NULL DEFAULT 0")?;
-    }
-    if locked_version == 0 {
+fn initialize_base_schema(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS channel_messages (
@@ -724,28 +656,44 @@ fn open_and_init(path: &Path) -> Result<Connection> {
         );
         ",
     )?;
-    tx.execute_batch(include_str!("schema_v1.sql"))?;
-    let mut stmt = tx.prepare("SELECT ack_id,payload_json FROM channel_acks ORDER BY timestamp,rowid")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let ack: ChannelAck = serde_json::from_str(&row.get::<_,String>(1)?).with_context(|| format!("Invalid ACK {id}"))?;
-        tx.execute("INSERT OR IGNORE INTO channel_ack_dedup(dedup_key,ack_id,conversation_id) VALUES (?1,?2,?3)",
-            params![ack_key(&ack)?, id, ack.conversation_id])?;
-    }
-    }
-    if locked_version < 2 {
-        tx.execute_batch(include_str!("schema_v2.sql"))?;
-        tx.pragma_update(None, "user_version", 2)?;
-    }
-    tx.commit()?;
-    Ok(conn)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oab_protocol::compat::{ChannelMessageKind, PRE_NATIVE_FAILURE};
+    use oab_protocol::compat::{is_resendable_failure, is_unknown_failure, ChannelMessageKind, RefusalProof, PRE_NATIVE_FAILURE};
+
+    mod v4;
+
+    #[test]
+    fn current_reopen_rejects_missing_trigger_without_repair_or_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let store = BridgeStore::open(&path).unwrap();
+        store.exec_raw_batch("DROP TRIGGER oab_ack_added").unwrap();
+        assert!(store.backup().unwrap_err().to_string().contains("oab_ack_added"));
+        drop(store);
+        assert!(BridgeStore::open(&path).is_err());
+        assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn readonly_probe_never_creates_or_migrates_and_second_writer_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        assert!(schema_version(&path).is_err());
+        assert!(!path.exists());
+        let store = BridgeStore::open(&path).unwrap();
+        store.exec_raw_batch("PRAGMA user_version=1").unwrap();
+        assert!(BridgeStore::open(dir.path().join(".").join("hub.sqlite")).is_err());
+        assert_eq!(schema_version(&path).unwrap(),1);
+        assert!(!dir.path().join("hub.sqlite.v1.bak").exists());
+        drop(store);
+        drop(BridgeStore::open(&path).unwrap());
+        assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION);
+        assert_eq!(schema_version(&dir.path().join("hub.sqlite.v1.bak")).unwrap(),1);
+    }
 
     #[test]
     fn store_idempotency_suppress_revive_and_status() {
@@ -783,6 +731,7 @@ mod tests {
         assert_eq!(store.list_conversations(false).unwrap().len(), 1);
 
         let ack = ChannelAck {
+            refusal: Some(RefusalProof::NotQueued(1)),
             conversation_id: "c1".into(),
             message_id: "m1".into(),
             state: ChannelDeliveryState::Failed,
@@ -820,6 +769,87 @@ mod tests {
         }
     }
 
+    fn refused(id: &str, attempt: u32) -> ChannelAck {
+        ChannelAck {
+            conversation_id: "rc7-c".into(), message_id: id.into(), actor_id: "a2".into(),
+            actor_type: "client".into(), state: ChannelDeliveryState::Failed, timestamp: 3,
+            detail: Some(format!("{PRE_NATIVE_FAILURE} OMP inbox is busy")), attempt_count: Some(attempt),
+            refusal: Some(RefusalProof::ManagedOmp(attempt)),
+        }
+    }
+
+    #[test]
+    fn weaker_refusal_never_hides_ambiguous_or_post_accept_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("omp.sqlite")).unwrap();
+        for (i, reason) in [
+            None,
+            Some("unclassified"),
+            Some("delivery_unknown: OMP callback failed"),
+            Some("delivery_failed_pre_native: synthetic failure"),
+            Some("delivery_failed_pre_native: OMP did not accept the frame: synthetic failure"),
+            Some("delivery_failed_after_accept: synthetic failure"),
+        ].into_iter().enumerate() {
+            for refusal_first in [false, true] {
+                let id = format!("ambiguous-{i}-{refusal_first}");
+                let msg = rc7_message(&id);
+                store.create_message(msg.clone()).unwrap();
+                let receipts = || store.message_receipts(&msg.conversation_id, &id, None).unwrap().unwrap();
+                let safe = refused(&id, 1);
+                let veto = ChannelAck { refusal: None, detail: reason.map(str::to_owned), ..safe.clone() };
+                let (first, second) = if refusal_first { (&safe, &veto) } else { (&veto, &safe) };
+                assert!(store.add_ack(first.clone()).unwrap().1);
+                assert_eq!(receipts().status(true, None).resendable, refusal_first);
+                assert!(store.add_ack(second.clone()).unwrap().1);
+                assert!(!store.add_ack(second.clone()).unwrap().1);
+                let snapshot = receipts();
+                assert_eq!(snapshot.acknowledgements.len(), 2);
+                let status = snapshot.status(true, None);
+                let expected = if is_unknown_failure(&veto) { "unknown" } else { "failed" };
+                assert_eq!(status.state, expected);
+                assert!(!status.resendable);
+                assert!(store.bump_message_attempt(&id, 1).unwrap().is_none());
+                let mut older = snapshot;
+                older.message.attempt_count = Some(2);
+                older.acknowledgements.push(refused(&id, 2));
+                assert_eq!(older.status(true, None).state, expected);
+                assert!(!older.status(true, None).resendable);
+                store.add_ack(ChannelAck {
+                    state: ChannelDeliveryState::DisplayedToClient, detail: None, refusal: None, timestamp: 1, ..safe
+                }).unwrap();
+                let resolved = receipts().status(true, None);
+                assert_eq!(resolved.state, "displayed");
+                assert!(!resolved.resendable);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_requires_current_proof_and_skips_network_gaps_in_one_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("retry.sqlite")).unwrap();
+        let id = "retry";
+        store.create_message(rc7_message(id)).unwrap();
+        assert!(store.bump_message_attempt(id, 1).unwrap().is_none());
+        store.add_ack(ChannelAck {
+            state: ChannelDeliveryState::DeliveredToBridge, refusal: None, detail: None, timestamp: 1, ..refused(id, 1)
+        }).unwrap();
+        assert!(store.bump_message_attempt(id, 1).unwrap().is_none());
+        let mut inconsistent = refused(id, 1);
+        inconsistent.refusal = Some(RefusalProof::ManagedOmp(2));
+        assert!(!is_resendable_failure(&inconsistent));
+        store.add_ack(refused(id, 1)).unwrap();
+        let bumped = store.advance_message_attempt(id, 1, 7).unwrap().unwrap();
+        assert_eq!(bumped.attempt_count, Some(7));
+        assert!(store.advance_message_attempt(id, 1, 9).unwrap().is_none());
+        assert!(store.bump_message_attempt(id, 7).unwrap().is_none());
+        store.add_ack(refused(id, 7)).unwrap();
+        store.add_ack(ChannelAck {
+            refusal: None, detail: None, timestamp: 4, ..refused(id, 1)
+        }).unwrap();
+        assert!(store.bump_message_attempt(id, 7).unwrap().is_none());
+    }
+
     #[test]
     fn scoped_message_receipts_match_the_full_thread_across_attempts() {
         let dir = tempfile::tempdir().unwrap();
@@ -835,6 +865,7 @@ mod tests {
             ("target", 2, ChannelDeliveryState::Failed),
         ] {
             store.add_ack(ChannelAck {
+                refusal: (state == ChannelDeliveryState::Failed).then_some(RefusalProof::NotQueued(attempt)),
                 conversation_id: msg.conversation_id.clone(), message_id: id.into(), state,
                 actor_id: "receiver".into(), actor_type: "bridge".into(),
                 timestamp: 1001, // ties must preserve insertion order
@@ -855,6 +886,108 @@ mod tests {
         assert!(store.message_receipts(cid, "target", Some("other")).unwrap().is_none());
         assert!(store.message_receipts("other", "target", None).unwrap().is_none());
         assert!(store.message_receipts(cid, "missing", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn private_route_survives_retry_and_does_not_cross_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admission.sqlite");
+        let store = BridgeStore::open(&path).unwrap();
+        let msg = rc7_message("guarded");
+        let native = Some(ReceiptRoute::NativeOnly);
+        let inbox = Some(ReceiptRoute::InboxAllowed);
+        store.create_routed_message(msg.clone(), native).unwrap();
+        assert!(!store.create_routed_message(msg.clone(), inbox).unwrap().1);
+        let pre = refused("guarded", 1);
+        let check = |route| { assert_eq!(route, native); ReceiptAccess::Accept };
+        let never: fn(&ChannelAck) = |_| panic!("no release before a successful guarded commit");
+        store.exec_raw_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON channel_acks
+            BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+        assert!(store.record_routed_ack(&msg, &pre, check, never).is_err());
+        store.exec_raw_batch("DROP TRIGGER fail_receipt").unwrap();
+        assert!(store.message_receipts("rc7-c", "guarded", None).unwrap().unwrap().acknowledgements.is_empty());
+        store.record_routed_ack(&msg, &pre, check, |_| {}).unwrap().unwrap();
+        assert!(store.advance_routed_attempt("guarded", 1, 2, inbox).unwrap().is_none());
+        let next = store.advance_routed_attempt("guarded", 1, 2, native).unwrap().unwrap();
+        assert!(store.record_routed_ack(&msg, &pre, check, never).unwrap().is_none());
+        drop(store);
+        let reopened = BridgeStore::open(&path).unwrap();
+        let (saved, _) = reopened.record_routed_ack(&next, &refused("guarded", 2), check, |_| {}).unwrap().unwrap();
+        assert_eq!(saved.attempt_count, Some(2));
+        let snap = reopened.get_conversation("rc7-c").unwrap().unwrap();
+        assert!(!serde_json::to_string(&snap).unwrap().contains("_oabRouteV1"));
+        let page = reopened.list_conversations(false).unwrap();
+        assert!(!serde_json::to_string(&page).unwrap().contains("_oabRouteV1"));
+        assert_eq!(reopened.get_message("guarded").unwrap().unwrap().attempt_count, Some(2));
+    }
+
+    #[test]
+    fn business_answer_is_terminal_and_expiry_is_not_a_delivery_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("receipts.sqlite")).unwrap();
+        let mut msg = rc7_message("pending");
+        msg.expires_at = Some(1_050);
+        store.create_routed_message(msg.clone(), Some(ReceiptRoute::NativeOnly)).unwrap();
+        let expired = store.expire_due(1_051).unwrap();
+        assert_eq!(expired.len(), 1);
+        let mut reply = rc7_message("reply");
+        reply.reply_to = Some("pending".into());
+        reply.from_agent_id = "a2".into();
+        reply.to_agent_id = Some("a1".into());
+        let answered = ChannelAck {
+            state: ChannelDeliveryState::Answered, refusal: None, detail: None, ..refused("pending", 1)
+        };
+        let inbox = Some(ReceiptRoute::InboxAllowed);
+        store.create_routed_reply(reply.clone(), answered, inbox).unwrap();
+        assert!(store.record_routed_ack(&reply, &refused("reply", 1),
+            |route| { assert_eq!(route, inbox); ReceiptAccess::Refuse }, |_| panic!()).unwrap().is_none());
+        assert!(store.record_routed_ack(&msg, &refused("pending", 1),
+            |_| ReceiptAccess::Accept, |_| panic!()).unwrap().is_none());
+        let history = store.get_conversation("rc7-c").unwrap().unwrap();
+        assert!(!serde_json::to_string(&history).unwrap().contains("_oabExpiryV1"));
+        let computed = classify_message_status(&history, &msg, Some(true), None);
+        assert_eq!(computed.state,"answered");
+        assert!(!computed.resendable);
+    }
+
+    #[test]
+    fn legacy_unsuffixed_failed_receipt_is_read_only_and_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("legacy.sqlite")).unwrap();
+        let msg = rc7_message("legacy");
+        store.create_message(msg.clone()).unwrap();
+        let mut ack = refused("legacy", 1);
+        ack.refusal = None;
+        ack.detail = Some("delivery_failed_pre_native: synthetic failure".into());
+        store.add_ack(ack.clone()).unwrap();
+        let old = r#"["legacy","failed",1,"a2","client"]"#;
+        let changed = store.with_conn(|conn| Ok(conn.execute(
+            "UPDATE channel_ack_dedup SET dedup_key=?1 WHERE dedup_key=?2",
+            params![old, ack_key(&ack,false)?],
+        )?)).unwrap();
+        assert_eq!(changed, 1);
+        store.exec_raw_batch("PRAGMA user_version=2").unwrap();
+        drop(store);
+        let store = BridgeStore::open(dir.path().join("legacy.sqlite")).unwrap();
+        let existing = |route: Option<ReceiptRoute>| {
+            assert!(route.is_none());
+            ReceiptAccess::ExistingOnly
+        };
+        let never: fn(&ChannelAck) = |_| panic!("legacy replay must not release a native receipt");
+        let (prior, created) = store.record_routed_ack(&msg, &ack, existing, never).unwrap().unwrap();
+        assert!(!created && prior.refusal.is_none());
+        for other in [
+            ChannelAck { detail: None, ..ack.clone() },
+            ChannelAck { attempt_count: Some(2), ..ack.clone() },
+            ChannelAck { actor_type: "inbox".into(), ..ack.clone() },
+            ChannelAck { actor_id: "other".into(), ..ack.clone() },
+            ChannelAck { state: ChannelDeliveryState::DisplayedToClient, ..ack },
+        ] {
+            assert!(store.record_routed_ack(&msg, &other, existing, never).unwrap().is_none());
+        }
+        let receipts = store.message_receipts("rc7-c", "legacy", None).unwrap().unwrap();
+        assert_eq!(receipts.acknowledgements.len(), 1);
+        assert!(!receipts.status(true, None).resendable);
     }
 
     #[test]
@@ -926,6 +1059,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = BridgeStore::open(dir.path().join("rc7cas.sqlite")).unwrap();
         store.create_message(rc7_message("rc7-cas")).unwrap();
+        assert!(store.bump_message_attempt("rc7-cas", 1).unwrap().is_none());
+        store.add_ack(refused("rc7-cas", 1)).unwrap();
         let first = store.bump_message_attempt("rc7-cas", 1).unwrap();
         assert_eq!(first.and_then(|m| m.attempt_count), Some(2));
         assert!(store.bump_message_attempt("rc7-cas", 1).unwrap().is_none(), "second bump from attempt 1 went through");
@@ -960,6 +1095,7 @@ mod tests {
         let m = rc7_message("legacy");
         store.create_message(m.clone()).unwrap();
         let ack = ChannelAck { conversation_id: m.conversation_id.clone(), message_id: m.message_id,
+            refusal: None,
             state: ChannelDeliveryState::Answered, actor_id: "peer".into(), actor_type: "client".into(),
             timestamp: 17, detail: None, attempt_count: None };
         store.add_ack(ack.clone()).unwrap();
@@ -976,14 +1112,14 @@ mod tests {
     }
 
     #[test]
-    fn clock_is_added_to_pre_lifecycle_v2_without_changing_messages_or_schema_version() {
+    fn clock_is_added_to_pre_lifecycle_v2_without_changing_messages() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("existing-v2.sqlite");
         {
             let store = BridgeStore::open(&db).unwrap();
             store.create_message(rc7_message("old-message")).unwrap();
             // Simulate a populated release 2.0.2 database in this temp directory.
-            store.exec_raw_batch("DROP TABLE oab_activity").unwrap();
+            store.exec_raw_batch("DROP TABLE oab_activity; PRAGMA user_version=2;").unwrap();
         }
         let store = BridgeStore::open(&db).unwrap();
         assert!(store.get_message("old-message").unwrap().is_some());
@@ -994,7 +1130,7 @@ mod tests {
         let store = BridgeStore::open(&db).unwrap();
         assert_eq!(store.session_activity("ns", "omp", "s", 99).unwrap(), 30);
         let conn = Connection::open(&db).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
     }
 
     #[test]
@@ -1004,7 +1140,7 @@ mod tests {
         {
             let store = BridgeStore::open(&db).unwrap();
             store.session_activity("ns", "omp", "s", 100).unwrap();
-            store.exec_raw_batch("ALTER TABLE oab_activity DROP COLUMN idle_floor_ms").unwrap();
+            store.exec_raw_batch("ALTER TABLE oab_activity DROP COLUMN idle_floor_ms; PRAGMA user_version=2;").unwrap();
         }
         let store = BridgeStore::open(&db).unwrap();
         assert_eq!(store.session_clock("ns","omp","s",0).unwrap(), (100,0));
@@ -1053,6 +1189,7 @@ mod tests {
         store.create_message(msg.clone()).unwrap();
         store
             .add_ack(ChannelAck {
+                refusal: Some(RefusalProof::NotQueued(1)),
                 conversation_id: msg.conversation_id.clone(),
                 message_id: msg.message_id.clone(),
                 state: ChannelDeliveryState::Failed,
@@ -1110,6 +1247,7 @@ mod tests {
         reply.expects_response = Some(false);
         reply.identity = Some("team-a".into());
         let ack = ChannelAck {
+            refusal: None,
             conversation_id: q.conversation_id.clone(),
             message_id: "q-1".into(),
             state: ChannelDeliveryState::Answered,

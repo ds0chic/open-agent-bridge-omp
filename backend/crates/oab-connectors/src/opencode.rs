@@ -20,6 +20,14 @@ use std::time::Duration;
 
 pub struct OpenCodeConnector;
 
+#[cfg(windows)]
+fn inbox_prefix() -> String {
+    match oab_sys::hub::profile_name() {
+        "default" => "open-agent-bridge-inbox-".to_owned(),
+        profile => format!("open-agent-bridge-profile-{profile}-inbox-"),
+    }
+}
+
 fn norm_dir_key(dir: &str) -> String {
     let slashed = dir.replace('\\', "/");
     let trimmed = slashed.trim_end_matches('/');
@@ -55,6 +63,11 @@ fn sessions_from_pong(pong: &HostPingReply) -> Vec<HostInboxSessionInfo> {
     out
 }
 
+fn same_project(expected: Option<&str>, observed: Option<&str>) -> bool {
+    expected.filter(|s| !s.is_empty()).is_none_or(|expected|
+        observed.is_some_and(|dir| norm_dir_key(dir) == norm_dir_key(expected)))
+}
+
 async fn resolve_host_pipe_and_pong(
     host_pid: u32,
     project_path: Option<&str>,
@@ -65,17 +78,19 @@ async fn resolve_host_pipe_and_pong(
         let exact = opencode_inbox_pipe(host_pid, Some(dir));
         if pipe_exists(&exact) {
             if let Some(pong) = ping_host_inbox(&exact, owner, Duration::from_millis(500)).await {
-                return Some((exact, pong));
+                if same_project(project_path, pong.project_path.as_deref()) {
+                    return Some((exact, pong));
+                }
             }
         }
     }
 
     // 2. Scan all inbox pipes owned by `host_pid` (handles Windows drive-case / trailing-slash differences
     //    between OpenCode 2.x `ctx.location.directory` and MCP `roots[0]` / cwd).
-    let prefix = format!("open-agent-bridge-inbox-{host_pid}-");
-    let want_key = project_path
-        .filter(|d| !d.is_empty())
-        .map(norm_dir_key);
+    #[cfg(windows)]
+    let prefix = format!("{}{host_pid}-", inbox_prefix());
+    #[cfg(not(windows))]
+    let prefix = String::new();
     let mut fallback_hit: Option<(String, HostPingReply)> = None;
     let mut candidate_count = 0usize;
 
@@ -84,10 +99,11 @@ async fn resolve_host_pipe_and_pong(
             continue;
         };
         candidate_count += 1;
-        if let (Some(want), Some(got)) = (&want_key, pong.project_path.as_deref()) {
-            if norm_dir_key(got) == *want {
-                return Some((candidate, pong));
-            }
+        if !same_project(project_path, pong.project_path.as_deref()) {
+            continue; // A single pipe without proof of the requested directory is not a match.
+        }
+        if project_path.is_some_and(|dir| !dir.is_empty()) {
+            return Some((candidate, pong));
         }
         if fallback_hit.is_none() {
             fallback_hit = Some((candidate, pong));
@@ -101,7 +117,9 @@ async fn resolve_host_pipe_and_pong(
     let plain = opencode_inbox_pipe(host_pid, None);
     if pipe_exists(&plain) {
         if let Some(pong) = ping_host_inbox(&plain, owner, Duration::from_millis(500)).await {
-            return Some((plain, pong));
+            if same_project(project_path, pong.project_path.as_deref()) {
+                return Some((plain, pong));
+            }
         }
     }
     None
@@ -114,7 +132,7 @@ fn list_host_inbox_pipes(host_pid: u32, win_prefix: &str) -> Vec<String> {
         let low_prefix = win_prefix.to_lowercase();
         oab_sys::proc_tree::list_named_pipes()
             .into_iter()
-            .filter(|p| p.to_lowercase().starts_with(&low_prefix))
+            .filter(|p| p.to_lowercase().strip_prefix(&low_prefix).is_some_and(directory_hash))
             .map(|p| format!(r"\\.\pipe\{p}"))
             .collect()
     }
@@ -129,7 +147,7 @@ fn list_host_inbox_pipes(host_pid: u32, win_prefix: &str) -> Vec<String> {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with(&sock_prefix) && name.ends_with(".sock") {
+                if name.strip_prefix(&sock_prefix).and_then(|n| n.strip_suffix(".sock")).is_some_and(directory_hash) {
                     Some(e.path().display().to_string())
                 } else {
                     None
@@ -150,7 +168,7 @@ pub fn opencode_inbox_pipe(host_pid: u32, directory: Option<&str>) -> String {
         .unwrap_or_default();
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\open-agent-bridge-inbox-{host_pid}{scope}")
+        format!(r"\\.\pipe\{}{host_pid}{scope}", inbox_prefix())
     }
     #[cfg(not(windows))]
     {
@@ -159,6 +177,32 @@ pub fn opencode_inbox_pipe(host_pid: u32, directory: Option<&str>) -> String {
             .display()
             .to_string()
     }
+}
+
+fn discovery_endpoints(snap: &SystemSnapshot) -> Vec<(u32, String)> {
+    #[cfg(windows)]
+    {
+        let prefix = inbox_prefix().to_lowercase();
+        snap.pipes.iter().filter_map(|pipe| {
+            let (pid, hash) = pipe.strip_prefix(&prefix)?.split_once('-')?;
+            if !directory_hash(hash) { return None; }
+            Some((pid.parse().ok()?, format!(r"\\.\pipe\{pipe}")))
+        }).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(entries) = std::fs::read_dir(&snap.runtime_dir) else { return Vec::new() };
+        entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let (pid, hash) = name.to_str()?.strip_prefix("inbox-")?.strip_suffix(".sock")?.split_once('-')?;
+            if !directory_hash(hash) { return None; }
+            Some((pid.parse().ok()?, entry.path().to_str()?.to_owned()))
+        }).collect()
+    }
+}
+
+fn directory_hash(hash: &str) -> bool {
+    hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl HarnessConnector for OpenCodeConnector {
@@ -281,20 +325,8 @@ impl HarnessConnector for OpenCodeConnector {
     fn discover_local<'a>(&'a self, snap: &'a SystemSnapshot) -> BoxFuture<'a, Vec<DiscoveredSession>> {
         Box::pin(async move {
             let mut out = Vec::new();
-            for pipe in &snap.pipes {
-                let Some(rest) = pipe.strip_prefix("open-agent-bridge-inbox-") else {
-                    continue;
-                };
-                let Some((pid_str, _hash)) = rest.split_once('-') else {
-                    continue;
-                };
-                let Ok(pid) = pid_str.parse::<u32>() else {
-                    continue;
-                };
-                if !snap.proc_snap.is_alive(pid) {
-                    continue;
-                }
-                let full_pipe = format!(r"\\.\pipe\{pipe}");
+            for (pid, full_pipe) in discovery_endpoints(snap) {
+                if !snap.proc_snap.is_alive(pid) { continue; }
                 let Some(owner) = ProcessOwner::capture(pid) else { continue };
                 let Some(pong) = ping_host_inbox(&full_pipe, &owner, Duration::from_millis(500)).await else { continue };
                 let project_path = pong.project_path.clone().unwrap_or_default();
@@ -449,7 +481,7 @@ impl HarnessConnector for OpenCodeConnector {
         if !src.exists() {
             anyhow::bail!("missing {}", src.display());
         }
-        let identity = req.identity.as_deref().unwrap_or("global");
+        let identity = req.identity.as_deref();
         let dest_dir = match req.project_path.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(p) => PathBuf::from(p).join(".opencode").join("plugins"),
             None => dirs::home_dir()
@@ -490,5 +522,21 @@ fn pipe_exists(path: &str) -> bool {
     #[cfg(not(windows))]
     {
         Path::new(path).exists()
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn a_scoped_inbox_requires_a_matching_directory() {
+        assert!(same_project(Some("/project/"),Some("/project")));
+        assert!(!same_project(Some("/project/"),Some("/other")));
+        assert!(!same_project(Some("/project/"),None));
+        assert!(same_project(None,Some("/project")));
+        assert_eq!(same_project(Some("C:\\A"),Some("c:/a")),cfg!(windows));
+        assert!(directory_hash("a1B2c3D4E5f6"));
+        assert!(!directory_hash("unrelated"));
     }
 }

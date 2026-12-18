@@ -84,7 +84,8 @@ pub async fn deliver_via_grok_leader(
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -141,6 +142,7 @@ pub async fn deliver_via_grok_leader(
 
     let mut lines = BufReader::new(stdout);
     let mut line = String::new();
+    let mut prompt_started = false;
     let fut = async {
         while matches!(oab_sys::pipe_io::bounded_line(&mut lines, &mut line, oab_sys::pipe_io::MAX_LINE).await, Ok(1..)) {
             if !line.starts_with('{') {
@@ -148,7 +150,7 @@ pub async fn deliver_via_grok_leader(
             }
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             let id = msg.get("id").and_then(|v| v.as_u64());
-            if id == Some(1) {
+            if id == Some(1) && !prompt_started {
                 if let Some(err) = msg.get("error") {
                     return DeliveryOutcome {
                         ok: false,
@@ -156,6 +158,14 @@ pub async fn deliver_via_grok_leader(
                         detail: format!("Grok leader refused initialize: {err}"),
                     };
                 }
+                if !msg.get("result").is_some_and(Value::is_object) {
+                    return DeliveryOutcome {
+                        ok: false,
+                        kind: PipeOutcomeKind::PreNative,
+                        detail: "Grok leader returned an invalid initialize response".into(),
+                    };
+                }
+                prompt_started = true;
                 let req = json!({
                     "jsonrpc": "2.0",
                     "id": 2,
@@ -168,19 +178,26 @@ pub async fn deliver_via_grok_leader(
                 if let Err(e) = stdin.write_all(format!("{req}\n").as_bytes()).await {
                     return DeliveryOutcome {
                         ok: false,
-                        kind: PipeOutcomeKind::PreNative,
+                        kind: PipeOutcomeKind::Unknown,
                         detail: format!("failed writing session/prompt: {e}"),
                     };
                 }
                 let _ = stdin.flush().await;
                 continue;
             }
+            if !prompt_started { continue; }
             if id == Some(2) {
                 if let Some(err) = msg.get("error") {
                     return DeliveryOutcome {
                         ok: false,
-                        kind: PipeOutcomeKind::PreNative,
-                        detail: format!("Grok session {session_id} refused the prompt: {err}"),
+                        kind: PipeOutcomeKind::Unknown,
+                        detail: format!("Grok session {session_id} reported a prompt error: {err}"),
+                    };
+                }
+                if !msg.get("result").is_some_and(Value::is_object) {
+                    return DeliveryOutcome {
+                        ok: false, kind: PipeOutcomeKind::Unknown,
+                        detail: "Grok did not confirm acceptance of the prompt".into(),
                     };
                 }
                 return DeliveryOutcome {
@@ -205,8 +222,8 @@ pub async fn deliver_via_grok_leader(
         }
         DeliveryOutcome {
             ok: false,
-            kind: PipeOutcomeKind::Unknown,
-            detail: "Grok ACP client exited before the session took the prompt".into(),
+            kind: if prompt_started { PipeOutcomeKind::Unknown } else { PipeOutcomeKind::PreNative },
+            detail: "Grok ACP client exited before confirming the prompt".into(),
         }
     };
 
@@ -214,7 +231,7 @@ pub async fn deliver_via_grok_leader(
         Ok(res) => res,
         Err(_) => DeliveryOutcome {
             ok: false,
-            kind: PipeOutcomeKind::Unknown,
+            kind: if prompt_started { PipeOutcomeKind::Unknown } else { PipeOutcomeKind::PreNative },
             detail: format!("no answer from Grok leader within {} ms", timeout.as_millis()),
         },
     };
@@ -359,7 +376,7 @@ impl HarnessConnector for GrokConnector {
         oab_bin: &Path,
         _connectors_dir: Option<&Path>,
     ) -> Result<ConnectorSetupResponse> {
-        let identity = req.identity.as_deref().unwrap_or("global");
+        let identity = req.identity.as_deref();
         let base = req
             .project_path
             .as_deref()

@@ -1,14 +1,14 @@
 use anyhow::Result;
 use eframe::egui;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use oab_protocol::api::{
     ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor,
     HealReport, MetadataUpdateRequest, ReplyRequest, SendRequest, ServerStatusResponse,
     StatusSnapshot, TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
-    ChannelConversationListEntry, ChannelConversationSnapshot, ChannelDeliveryState,
-    ClientSessionMetadata, MessageStatusView,
+    ChannelConversationListEntry, ChannelConversationSnapshot, ClientSessionMetadata,
+    MessageStatusView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,8 +17,17 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub enum WsNotice {
-    Connected { backend: String, connected: bool },
-    RefreshNeeded { backend: String },
+    Connected {
+        generation: u64,
+        connected: bool,
+    },
+    RefreshNeeded {
+        generation: u64,
+    },
+    Maintenance {
+        generation: u64,
+        retry_after: Duration,
+    },
 }
 
 /// Read only the fields the panel needs. Older servers omit dispatch receipts.
@@ -27,7 +36,7 @@ pub enum WsNotice {
 pub struct SubmissionReceipt {
     pub ok: bool,
     pub message: Option<RecordedMessage>,
-    pub delivery_state: Option<ChannelDeliveryState>,
+    pub delivery_state: Option<String>,
     pub sent_count: Option<u64>,
     #[serde(default)]
     pub failed_count: u64,
@@ -39,10 +48,12 @@ pub struct RecordedMessage {
     pub conversation_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
+    profile: &'static str,
     http: reqwest::Client,
+    pub submissions: crate::delivery::Submissions,
 }
 
 pub fn normalize_backend_url(raw: &str) -> String {
@@ -69,6 +80,7 @@ pub fn is_loopback_backend(raw: &str) -> bool {
 pub struct HttpError {
     pub status: reqwest::StatusCode,
     message: String,
+    retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for HttpError {
@@ -79,15 +91,105 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+// A read admitted just before drain may still complete with HTTP 200 and an
+// explicit non-ready Hub status. Never publish its hash as the new active Hub.
+#[derive(Debug)]
+struct Transition;
+impl std::fmt::Display for Transition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hub 维护中")
+    }
+}
+impl std::error::Error for Transition {}
+
+fn ready(status: &str) -> Result<()> {
+    match status {
+        "ok" => Ok(()),
+        "starting" | "draining" => Err(Transition.into()),
+        _ => anyhow::bail!("Hub 未就绪：{status}"),
+    }
+}
+
+/// Only an explicit Retry-After classifies 503 as maintenance. Preserve
+/// ordinary backend/provider failures instead of swallowing every 503.
+pub fn maintenance_retry(error: &anyhow::Error) -> Option<Duration> {
+    if error.is::<Transition>() {
+        return Some(Duration::from_secs(1));
+    }
+    error.downcast_ref::<HttpError>()?.retry_after
+}
+
+fn retry_after(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<Duration> {
+    if status != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    let secs = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(secs.clamp(1, 60)))
+}
+
+/// Append opaque IDs as single URL segments, even when they contain a slash,
+/// percent sign, non-ASCII text, a query delimiter or a fragment delimiter.
+fn endpoint(base: &str, segments: &[&str]) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base)?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Hub 地址应为 HTTP(S) 服务根地址"
+    );
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("无效的 Hub 地址"))?;
+        path.pop_if_empty();
+        for &part in segments {
+            // url::PathSegmentsMut silently skips dot segments. Never let
+            // an opaque ID collapse the route to a different resource.
+            anyhow::ensure!(
+                !matches!(part, "" | "." | "..") && !part.chars().any(char::is_control),
+                "无效的路径编号"
+            );
+            path.push(part);
+        }
+    }
+    Ok(url)
+}
+
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(12);
+const SLOW_TIMEOUT: Duration = Duration::from_secs(35);
+
 impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::for_profile(base_url, oab_sys::hub::profile_name())
+    }
+
+    fn for_profile(base_url: impl Into<String>, profile: &'static str) -> Self {
         let base_url = normalize_backend_url(&base_url.into());
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-oab-profile", profile.parse().expect("validated profile"));
         let http = reqwest::Client::builder()
+            .default_headers(headers)
             .no_proxy()
-            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(WRITE_TIMEOUT)
             .build()
             .expect("reqwest client");
-        Self { base_url, http }
+        Self {
+            base_url,
+            profile,
+            http,
+            submissions: Default::default(),
+        }
     }
 
     pub fn base_url(&self) -> &str {
@@ -95,7 +197,21 @@ impl ApiClient {
     }
 
     pub fn with_base_url(&self, base_url: impl Into<String>) -> Self {
-        Self::new(base_url)
+        Self {
+            base_url: normalize_backend_url(&base_url.into()),
+            ..self.clone()
+        }
+    }
+
+    fn get(&self, path: &[&str]) -> Result<reqwest::RequestBuilder> {
+        Ok(self
+            .http
+            .get(endpoint(&self.base_url, path)?)
+            .timeout(READ_TIMEOUT))
+    }
+
+    fn post(&self, path: &[&str]) -> Result<reqwest::RequestBuilder> {
+        Ok(self.http.post(endpoint(&self.base_url, path)?))
     }
 
     async fn decode_error_or<T: serde::de::DeserializeOwned>(
@@ -106,13 +222,44 @@ impl ApiClient {
         if status.is_success() {
             Ok(res.json::<T>().await?)
         } else {
+            let retry_after = retry_after(status, res.headers());
             let txt = res.text().await.unwrap_or_default();
             let message = serde_json::from_str::<Value>(&txt)
                 .ok()
                 .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
                 .unwrap_or(txt);
-            Err(HttpError { status, message }.into())
+            Err(HttpError {
+                status,
+                message,
+                retry_after,
+            }
+            .into())
         }
+    }
+
+    /// Legacy V2 ignores profile headers. For an explicit nondefault profile,
+    /// confirm a V4 endpoint before any discovery, subscription or write.
+    pub async fn verify_profile(&self) -> Result<()> {
+        if self.profile == "default" {
+            return Ok(());
+        }
+        let url = endpoint(&self.base_url, &["health"])?;
+        let port = url.port_or_known_default().expect("HTTP(S)");
+        let response = self.http.get(url).timeout(READ_TIMEOUT).send().await?;
+        let health: Value = self.decode_error_or(response).await?;
+        anyhow::ensure!(
+            health["product"] == "open-agent-bridge"
+                && health["protocolMajor"] == 2
+                && health["hub"]["protocol"] == 4
+                && health["hub"]["profile"] == self.profile
+                && health["hub"]["port"] == port
+                && health["hub"]["instanceId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()),
+            "端口 {port} 不是所选 Hub（{}），未执行操作",
+            self.profile
+        );
+        ready(health["status"].as_str().unwrap_or(""))
     }
 
     pub async fn fetch_local_status(
@@ -120,12 +267,16 @@ impl ApiClient {
         identity: &str,
     ) -> Result<(ServerStatusResponse, Vec<DiscoveredSession>)> {
         let res = self
-            .http
-            .get(format!("{}/api/v1/status", self.base_url))
+            .get(&["api", "v1", "status"])?
             .query(&[("identity", identity), ("includeSessions", "true")])
             .send()
             .await?;
         let snapshot: StatusSnapshot = self.decode_error_or(res).await?;
+        anyhow::ensure!(
+            snapshot.status.identity == identity,
+            "Hub 返回了不同的命名空间"
+        );
+        ready(&snapshot.status.status)?;
         let sessions = match snapshot.sessions {
             Some(sessions) => sessions,
             // Older hubs ignore includeSessions. Never treat a real error as a legacy hub.
@@ -136,8 +287,7 @@ impl ApiClient {
 
     pub async fn fetch_harnesses(&self, identity: &str) -> Result<Vec<HarnessDescriptor>> {
         let res = self
-            .http
-            .get(format!("{}/api/v1/harnesses", self.base_url))
+            .get(&["api", "v1", "harnesses"])?
             .query(&[("identity", identity)])
             .send()
             .await?;
@@ -150,11 +300,8 @@ impl ApiClient {
         req: &ConnectorSetupRequest,
     ) -> Result<ConnectorSetupResponse> {
         let res = self
-            .http
-            .post(format!(
-                "{}/api/v1/harnesses/{}/setup",
-                self.base_url, harness_id
-            ))
+            .post(&["api", "v1", "harnesses", harness_id, "setup"])?
+            .timeout(SLOW_TIMEOUT)
             .json(req)
             .send()
             .await?;
@@ -163,8 +310,7 @@ impl ApiClient {
 
     async fn fetch_sessions(&self, identity: &str) -> Result<Vec<DiscoveredSession>> {
         let res = self
-            .http
-            .get(format!("{}/api/v1/sessions", self.base_url))
+            .get(&["api", "v1", "sessions"])?
             .query(&[("identity", identity), ("includeDropped", "true")])
             .send()
             .await?;
@@ -174,9 +320,10 @@ impl ApiClient {
     /// Fetches Tailscale mesh status; degrades to `Ok(None)` on `404` when
     /// connected to an older single-node backend without `/api/v1/peers`.
     pub async fn fetch_peers(&self, refresh: bool) -> Result<Option<TailscaleMeshStatus>> {
+        self.verify_profile().await?;
         let res = self
-            .http
-            .get(format!("{}/api/v1/peers", self.base_url))
+            .get(&["api", "v1", "peers"])?
+            .timeout(SLOW_TIMEOUT)
             .query(&[("refresh", if refresh { "true" } else { "false" })])
             .send()
             .await?;
@@ -190,8 +337,8 @@ impl ApiClient {
     /// blocking high-frequency local WS snapshots.
     pub async fn fetch_remote_sessions(&self, identity: &str) -> Result<Vec<DiscoveredSession>> {
         let res = self
-            .http
-            .get(format!("{}/api/v1/sessions", self.base_url))
+            .get(&["api", "v1", "sessions"])?
+            .timeout(SLOW_TIMEOUT)
             .query(&[
                 ("identity", identity),
                 ("includeDropped", "false"),
@@ -209,8 +356,7 @@ impl ApiClient {
         req: &MetadataUpdateRequest,
     ) -> Result<ClientSessionMetadata> {
         let res = self
-            .http
-            .post(format!("{}/api/v1/sessions/metadata", self.base_url))
+            .post(&["api", "v1", "sessions", "metadata"])?
             .json(req)
             .send()
             .await?;
@@ -220,17 +366,26 @@ impl ApiClient {
     pub async fn remove_session(&self, target: &str, identity: &str) -> Result<Value> {
         let res = self
             .http
-            .delete(format!("{}/api/v1/sessions/{}", self.base_url, target))
+            .delete(endpoint(
+                &self.base_url,
+                &["api", "v1", "sessions", target],
+            )?)
             .query(&[("identity", identity)])
             .send()
             .await?;
         self.decode_error_or(res).await
     }
 
-    pub async fn send_message(&self, req: &SendRequest) -> Result<SubmissionReceipt> {
-        let res = self
-            .http
-            .post(format!("{}/api/v1/send", self.base_url))
+    pub async fn send_message(
+        &self,
+        req: &SendRequest,
+        key: Option<&str>,
+    ) -> Result<SubmissionReceipt> {
+        let mut post = self.post(&["api", "v1", "send"])?;
+        if let Some(id) = key {
+            post = post.header("X-OAB-Client-Message-Id", id);
+        }
+        let res = post
             .query(&[("includeReceipt", "true")])
             .json(req)
             .send()
@@ -238,10 +393,16 @@ impl ApiClient {
         self.decode_error_or(res).await
     }
 
-    pub async fn reply_message(&self, req: &ReplyRequest) -> Result<SubmissionReceipt> {
-        let res = self
-            .http
-            .post(format!("{}/api/v1/reply", self.base_url))
+    pub async fn reply_message(
+        &self,
+        req: &ReplyRequest,
+        key: Option<&str>,
+    ) -> Result<SubmissionReceipt> {
+        let mut post = self.post(&["api", "v1", "reply"])?;
+        if let Some(id) = key {
+            post = post.header("X-OAB-Client-Message-Id", id);
+        }
+        let res = post
             .query(&[("includeReceipt", "true")])
             .json(req)
             .send()
@@ -257,8 +418,8 @@ impl ApiClient {
         identity: &str,
     ) -> Result<HealReport> {
         let res = self
-            .http
-            .post(format!("{}/api/v1/heal", self.base_url))
+            .post(&["api", "v1", "heal"])?
+            .timeout(SLOW_TIMEOUT)
             .json(&json!({
                 "target": target,
                 "all": all,
@@ -271,7 +432,10 @@ impl ApiClient {
     }
 
     pub async fn wake_session(&self, target: &str, identity: &str) -> Result<bool> {
-        anyhow::ensure!(is_loopback_backend(&self.base_url), "只允许唤醒本机 Hub 上的会话");
+        anyhow::ensure!(
+            is_loopback_backend(&self.base_url),
+            "只允许唤醒本机 Hub 上的会话"
+        );
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct WakeReceipt {
@@ -279,26 +443,24 @@ impl ApiClient {
             changed: bool,
             agent_id: String,
         }
-        // Even a loopback endpoint must not redirect a wake operation elsewhere.
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()?;
-        let res = http
-            .post(format!("{}/api/v1/sessions/wake", self.base_url))
+        // The shared client rejects redirects, even for loopback URLs.
+        let res = self
+            .post(&["api", "v1", "sessions", "wake"])?
             .json(&json!({ "target": target, "identity": identity }))
             .send()
             .await?;
         let receipt: WakeReceipt = self.decode_error_or(res).await?;
-        anyhow::ensure!(receipt.ok && receipt.agent_id == target, "Hub 未确认指定会话");
+        anyhow::ensure!(
+            receipt.ok && receipt.agent_id == target,
+            "Hub 未确认指定会话"
+        );
         Ok(receipt.changed)
     }
 
     pub async fn run_gc(&self, identity: &str) -> Result<GcReport> {
         let res = self
-            .http
-            .post(format!("{}/api/v1/gc", self.base_url))
+            .post(&["api", "v1", "gc"])?
+            .timeout(SLOW_TIMEOUT)
             .query(&[("identity", identity)])
             .send()
             .await?;
@@ -313,8 +475,7 @@ impl ApiClient {
         offset: u32,
     ) -> Result<Vec<ChannelConversationListEntry>> {
         let res = self
-            .http
-            .get(format!("{}/api/v1/conversations", self.base_url))
+            .get(&["api", "v1", "conversations"])?
             .query(&[("offset", offset), ("limit", crate::state::PAGE_SIZE)])
             .query(&[
                 ("pending", if pending_only { "true" } else { "false" }),
@@ -339,8 +500,7 @@ impl ApiClient {
         agent_id: &str,
     ) -> Result<Vec<ChannelConversationListEntry>> {
         let res = self
-            .http
-            .get(format!("{}/api/v1/conversations", self.base_url))
+            .get(&["api", "v1", "conversations"])?
             .query(&[
                 ("identity", identity),
                 ("agentId", agent_id),
@@ -363,11 +523,7 @@ impl ApiClient {
         identity: &str,
     ) -> Result<Option<ChannelConversationSnapshot>> {
         let res = self
-            .http
-            .get(format!(
-                "{}/api/v1/conversations/{}",
-                self.base_url, conv_id
-            ))
+            .get(&["api", "v1", "conversations", conv_id])?
             .query(&[
                 (
                     "includeSuppressed",
@@ -385,38 +541,45 @@ impl ApiClient {
 
     pub async fn suppress_conversation(&self, conv_id: &str, identity: &str) -> Result<Value> {
         let res = self
-            .http
-            .post(format!(
-                "{}/api/v1/conversations/{}/suppress",
-                self.base_url, conv_id
-            ))
+            .post(&["api", "v1", "conversations", conv_id, "suppress"])?
             .query(&[("identity", identity)])
             .send()
             .await?;
-        self.decode_error_or(res).await
+        let result: Value = self.decode_error_or(res).await?;
+        anyhow::ensure!(
+            result["suppressed"] == true || result["ok"] == true,
+            "Hub 未确认归档状态"
+        );
+        Ok(result)
     }
 
     pub async fn revive_conversation(&self, conv_id: &str, identity: &str) -> Result<Value> {
         let res = self
-            .http
-            .post(format!(
-                "{}/api/v1/conversations/{}/revive",
-                self.base_url, conv_id
-            ))
+            .post(&["api", "v1", "conversations", conv_id, "revive"])?
             .query(&[("identity", identity)])
             .send()
             .await?;
-        self.decode_error_or(res).await
+        let result: Value = self.decode_error_or(res).await?;
+        anyhow::ensure!(
+            result["revived"] == true || result["ok"] == true,
+            "Hub 未确认归档状态"
+        );
+        Ok(result)
     }
 
     pub async fn clear_all_conversations(&self, identity: &str) -> Result<usize> {
         let mut count = 0;
+        let mut archived = std::collections::HashSet::new();
         loop {
             let page = self.fetch_conversations(false, false, identity, 0).await?;
             if page.is_empty() {
                 return Ok(count);
             }
             for conversation in page {
+                anyhow::ensure!(
+                    archived.insert(conversation.conversation_id.clone()),
+                    "归档后数据未更新，已停止批量操作"
+                );
                 self.suppress_conversation(&conversation.conversation_id, identity)
                     .await?;
                 count += 1;
@@ -431,11 +594,7 @@ impl ApiClient {
         identity: &str,
     ) -> Result<MessageStatusView> {
         let res = self
-            .http
-            .get(format!(
-                "{}/channel/messages/{}/{}/status",
-                self.base_url, conv_id, msg_id
-            ))
+            .get(&["channel", "messages", conv_id, msg_id, "status"])?
             .query(&[("identity", identity)])
             .send()
             .await?;
@@ -449,11 +608,7 @@ impl ApiClient {
         identity: &str,
     ) -> Result<Value> {
         let res = self
-            .http
-            .post(format!(
-                "{}/channel/messages/{}/{}/resend",
-                self.base_url, conv_id, msg_id
-            ))
+            .post(&["channel", "messages", conv_id, msg_id, "resend"])?
             .query(&[("identity", identity)])
             .send()
             .await?;
@@ -464,15 +619,27 @@ impl ApiClient {
 /// The hub's anonymous WS watchers receive only `hub.changed` notices for the
 /// identity named in the query, so the panel watches the identity it shows.
 pub fn ws_watch_url(base: &str, identity: &str) -> Result<reqwest::Url> {
-    let ws_base = base.trim_end_matches('/').replacen("http", "ws", 1);
-    Ok(reqwest::Url::parse_with_params(
-        &format!("{ws_base}/api/v1/ws"),
-        &[("identity", identity)],
-    )?)
+    let mut url = endpoint(base, &["api", "v1", "ws"])?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|_| anyhow::anyhow!("无效的 Hub WS 地址"))?;
+    url.query_pairs_mut().append_pair("identity", identity);
+    Ok(url)
+}
+
+fn ws_maintenance_retry(frame: &Value) -> Option<Duration> {
+    match frame["type"].as_str()? {
+        "hub.draining" => Some(Duration::from_secs(1)),
+        "error" if frame["code"].as_str() == Some("hub_draining") => {
+            let secs = frame["retryAfter"].as_u64().unwrap_or(1);
+            Some(Duration::from_secs(secs.clamp(1, 60)))
+        }
+        _ => None,
+    }
 }
 
 pub fn spawn_ws_watcher(
-    mut url_rx: tokio::sync::watch::Receiver<String>,
+    mut url_rx: tokio::sync::watch::Receiver<(u64, String)>,
     identity: String,
     notice_tx: mpsc::UnboundedSender<WsNotice>,
     egui_ctx: Option<egui::Context>,
@@ -485,58 +652,180 @@ pub fn spawn_ws_watcher(
     };
 
     tokio::spawn(async move {
+        use tokio::time::{sleep_until, Instant};
+        use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+        let profile = oab_sys::hub::profile_name();
+        let verifier = (profile != "default").then(|| ApiClient::new(url_rx.borrow().1.clone()));
+        let mut reconnect = false;
         'watch: loop {
-            let base = url_rx.borrow_and_update().clone();
+            let (generation, base) = url_rx.borrow_and_update().clone();
             let connect = async {
+                if let Some(client) = &verifier {
+                    client.with_base_url(&base).verify_profile().await?;
+                }
                 let ws_url = ws_watch_url(&base, &identity)?;
-                anyhow::Ok(tokio_tungstenite::connect_async(ws_url.as_str()).await?)
+                use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                let mut request = ws_url.as_str().into_client_request()?;
+                request
+                    .headers_mut()
+                    .insert("x-oab-profile", profile.parse()?);
+                anyhow::Ok(tokio_tungstenite::connect_async(request).await?)
             };
-            // A socket may open but never complete the handshake. Changing the
-            // hub must cancel that attempt as well as an established connection.
             let connected = tokio::select! {
                 changed = url_rx.changed() => {
                     if changed.is_err() { return; }
+                    reconnect = false;
                     continue;
                 }
-                result = tokio::time::timeout(Duration::from_secs(8), connect) => result,
+                result = tokio::time::timeout(Duration::from_secs(3), connect) => result,
             };
-            if let Ok(Ok((mut ws, _))) = connected {
-                notify(WsNotice::Connected {
-                    backend: base.clone(),
-                    connected: true,
-                });
-                loop {
-                    tokio::select! {
-                        changed = url_rx.changed() => {
-                            if changed.is_err() { return; }
-                            continue 'watch;
-                        }
-                        frame = ws.next() => match frame {
-                            Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {
-                                notify(WsNotice::RefreshNeeded { backend: base.clone() });
+            let mut backoff = Duration::from_millis(900);
+            match connected {
+                Ok(Ok((mut ws, _))) => {
+                    notify(WsNotice::Connected {
+                        generation,
+                        connected: true,
+                    });
+                    // The HTTP worker already owns the initial snapshot. Only a
+                    // reconnection or a real change asks for another one.
+                    let mut pending = reconnect.then(|| RefreshWindow::new(Instant::now()));
+                    loop {
+                        let delay = async {
+                            match pending {
+                                Some(window) => sleep_until(window.deadline).await,
+                                None => std::future::pending::<()>().await,
                             }
-                            Some(Ok(_)) => {}
-                            _ => break,
+                        };
+                        tokio::select! {
+                            biased;
+                            changed = url_rx.changed() => {
+                                if changed.is_err() { return; }
+                                reconnect = false;
+                                continue 'watch;
+                            }
+                            _ = delay => {
+                                pending = None;
+                                notify(WsNotice::RefreshNeeded { generation });
+                            }
+                            frame = ws.next() => match frame {
+                                Some(Ok(Message::Text(raw))) => {
+                                    let Ok(frame) = serde_json::from_str::<Value>(&raw) else { continue };
+                                    if let Some(retry_after) = ws_maintenance_retry(&frame) {
+                                        pending = None;
+                                        notify(WsNotice::Maintenance { generation, retry_after });
+                                        continue;
+                                    }
+                                    match frame["type"].as_str() {
+                                        None | Some("snapshot" | "pong" | "hello_ok") => continue,
+                                        _ => {
+                                            let now = Instant::now();
+                                            pending.get_or_insert_with(|| RefreshWindow::new(now)).push(now);
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(_))) => {
+                                    // tungstenite queues Pong automatically. Flush it
+                                    // even if this read-only socket never sends text.
+                                    if !matches!(tokio::time::timeout(Duration::from_secs(2), ws.flush()).await, Ok(Ok(()))) {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                _ => {}
+                            }
                         }
                     }
                 }
+                Ok(Err(error)) => {
+                    let wait = maintenance_retry(&error).or_else(|| {
+                        match error.downcast_ref::<WsError>() {
+                            Some(WsError::Http(response)) => {
+                                retry_after(response.status(), response.headers())
+                            }
+                            _ => None,
+                        }
+                    });
+                    if let Some(retry_after) = wait {
+                        backoff = retry_after;
+                        notify(WsNotice::Maintenance {
+                            generation,
+                            retry_after,
+                        });
+                    }
+                }
+                Err(_) => {}
             }
             notify(WsNotice::Connected {
-                backend: base,
+                generation,
                 connected: false,
             });
+            reconnect = true;
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(1800)) => {}
-                changed = url_rx.changed() => if changed.is_err() { return; }
+                _ = tokio::time::sleep(backoff) => {}
+                changed = url_rx.changed() => {
+                    if changed.is_err() { return; }
+                    reconnect = false;
+                }
             }
         }
     });
+}
+
+#[derive(Clone, Copy)]
+struct RefreshWindow {
+    deadline: tokio::time::Instant,
+    limit: tokio::time::Instant,
+}
+
+impl RefreshWindow {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            deadline: now + Duration::from_millis(150),
+            limit: now + Duration::from_secs(1),
+        }
+    }
+
+    fn push(&mut self, now: tokio::time::Instant) {
+        // A sustained stream still refreshes at least once per second.
+        self.deadline = (now + Duration::from_millis(150)).min(self.limit);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::<u8>::new();
+        loop {
+            assert!(sock.read_buf(&mut data).await.unwrap() != 0);
+            assert!(data.len() < 32768);
+            if let Some(end) = data.windows(4).position(|s| s == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&data[..end]).unwrap();
+                let size = headers
+                    .lines()
+                    .filter_map(|s| s.split_once(':'))
+                    .find_map(|(name, val)| {
+                        name.eq_ignore_ascii_case("Content-Length")
+                            .then(|| val.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + size {
+                    return String::from_utf8(data).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn respond(sock: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(), body
+        );
+        sock.write_all(response.as_bytes()).await.unwrap();
+    }
 
     /// Serves `replies` in order on one listener and returns the request lines seen.
     async fn scripted_hub(
@@ -556,22 +845,41 @@ mod tests {
             let mut seen = Vec::new();
             for _ in 0..count {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let line = req.lines().next().unwrap();
-                let (status, body) = reply(line);
-                seen.push(line.to_string());
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
+                let request = read_request(&mut sock).await;
+                let (status, body) = reply(&request);
+                seen.push(request.lines().next().unwrap().to_string());
+                respond(&mut sock, status, &body).await;
             }
             seen
         });
         (base, handle)
+    }
+
+    #[test]
+    fn ws_drain_error_uses_the_bounded_retry_hint() {
+        let mut frame = json!({"type":"error","code":"hub_draining","retryAfter":1});
+        for (hint, expected) in [(1, 1), (5, 5), (0, 1), (90, 60)] {
+            frame["retryAfter"] = json!(hint);
+            assert_eq!(
+                ws_maintenance_retry(&frame),
+                Some(Duration::from_secs(expected))
+            );
+        }
+        assert_eq!(
+            ws_maintenance_retry(&json!({"type":"hub.draining"})),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn ws_unrelated_frames_are_not_maintenance() {
+        for frame in [
+            json!({"type":"error","code":"provider_failed","retryAfter":1}),
+            json!({"type":"error","error":"hub_draining"}),
+            json!({"type":"hub.changed","code":"hub_draining"}),
+        ] {
+            assert_eq!(ws_maintenance_retry(&frame), None);
+        }
     }
 
     #[tokio::test]
@@ -579,7 +887,7 @@ mod tests {
         let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (url, rx) =
-            tokio::sync::watch::channel(format!("http://{}", old.local_addr().unwrap()));
+            tokio::sync::watch::channel((0, format!("http://{}", old.local_addr().unwrap())));
         let (tx, _rx) = mpsc::unbounded_channel();
         spawn_ws_watcher(rx, "global".into(), tx, None);
         let limit = Duration::from_secs(2);
@@ -587,7 +895,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        url.send(format!("http://{}", new.local_addr().unwrap()))
+        url.send((1, format!("http://{}", new.local_addr().unwrap())))
             .unwrap();
         tokio::time::timeout(limit, new.accept())
             .await
@@ -634,20 +942,26 @@ mod tests {
         use futures_util::SinkExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend = format!("http://{}", listener.local_addr().unwrap());
-        let (_url_tx, url_rx) = tokio::sync::watch::channel(backend.clone());
+        let (_url_tx, url_rx) = tokio::sync::watch::channel((12, backend));
         let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
         spawn_ws_watcher(url_rx, "global".into(), notice_tx, None);
         let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
             r#"{"type":"hub.changed"}"#.into(),
-        )).await.unwrap();
+        ))
+        .await
+        .unwrap();
         let mut refresh = false;
         for _ in 0..2 {
             let notice = tokio::time::timeout(Duration::from_secs(3), notice_rx.recv())
-                .await.unwrap().unwrap();
-            if matches!(notice, WsNotice::RefreshNeeded { backend: ref got } if got == &backend) {
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(notice, WsNotice::RefreshNeeded { generation: 12 }) {
                 refresh = true;
                 break;
             }
@@ -658,11 +972,24 @@ mod tests {
     #[tokio::test]
     async fn wake_uses_the_exact_local_endpoint_and_checks_the_receipt() {
         let (base, hub) = scripted_hub(vec![
-            ("200 OK", json!({"ok":true,"changed":true,"agentId":"exact-client"}).to_string()),
-            ("200 OK", json!({"ok":true,"changed":false,"agentId":"exact-client"}).to_string()),
-            ("200 OK", json!({"ok":true,"changed":true,"agentId":"different-client"}).to_string()),
-            ("409 Conflict", json!({"error":"session is no longer connected"}).to_string()),
-        ]).await;
+            (
+                "200 OK",
+                json!({"ok":true,"changed":true,"agentId":"exact-client"}).to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"ok":true,"changed":false,"agentId":"exact-client"}).to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"ok":true,"changed":true,"agentId":"different-client"}).to_string(),
+            ),
+            (
+                "409 Conflict",
+                json!({"error":"session is no longer connected"}).to_string(),
+            ),
+        ])
+        .await;
         let local = ApiClient::new(base);
         assert!(local.wake_session("exact-client", "lab").await.unwrap());
         assert!(!local.wake_session("exact-client", "lab").await.unwrap());
@@ -676,7 +1003,9 @@ mod tests {
         assert!(is_loopback_backend("http://[::1]:4999"));
         assert!(!is_loopback_backend("http://127.0.0.1@100.64.0.2:4999"));
         let err = ApiClient::new("http://192.0.2.1:4999")
-            .wake_session("exact-client", "lab").await.unwrap_err();
+            .wake_session("exact-client", "lab")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("本机"));
     }
 
@@ -851,7 +1180,10 @@ mod tests {
             ("409 Conflict", refused.clone()),
             ("201 Created", recorded("queued")),
             ("409 Conflict", refused),
-            ("504 Gateway Timeout", json!({"error":"timed out"}).to_string()),
+            (
+                "504 Gateway Timeout",
+                json!({"error":"timed out"}).to_string(),
+            ),
         ])
         .await;
         let client = ApiClient::new(&base);
@@ -1101,13 +1433,482 @@ mod tests {
         assert_eq!(status.counts.recoverable, 1);
 
         let err = client
-            .send_message(&SendRequest {
-                target: Some("missing".into()),
-                message: "hello".into(),
-                ..Default::default()
-            })
+            .send_message(
+                &SendRequest {
+                    target: Some("missing".into()),
+                    message: "hello".into(),
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("target offline"));
+    }
+
+    #[tokio::test]
+    async fn opaque_ids_are_single_segments_on_all_dynamic_routes() {
+        let (base, hub) = routed_hub(7, |_| ("409 Conflict", "{}".into())).await;
+        let client = ApiClient::new(&base);
+        let id = "a/b?#%中文";
+        let encoded = "a%2Fb%3F%23%25%E4%B8%AD%E6%96%87";
+        let team = "a + 名";
+        assert!(client
+            .fetch_conversation_detail(id, false, team)
+            .await
+            .is_err());
+        assert!(client.suppress_conversation(id, team).await.is_err());
+        assert!(client.revive_conversation(id, team).await.is_err());
+        assert!(client.fetch_message_status(id, id, team).await.is_err());
+        assert!(client.resend_message(id, id, team).await.is_err());
+        assert!(client.remove_session(id, team).await.is_err());
+        assert!(client.setup_harness(id, &Default::default()).await.is_err());
+        let requests = hub.await.unwrap();
+        let routes = [
+            format!("GET /api/v1/conversations/{encoded}?includeSuppressed=false&"),
+            format!("POST /api/v1/conversations/{encoded}/suppress?"),
+            format!("POST /api/v1/conversations/{encoded}/revive?"),
+            format!("GET /channel/messages/{encoded}/{encoded}/status?"),
+            format!("POST /channel/messages/{encoded}/{encoded}/resend?"),
+            format!("DELETE /api/v1/sessions/{encoded}?"),
+        ];
+        for (line, route) in requests.iter().zip(routes) {
+            assert_eq!(line, &format!("{route}identity=a+%2B+%E5%90%8D HTTP/1.1"));
+        }
+        assert_eq!(
+            requests[6],
+            format!("POST /api/v1/harnesses/{encoded}/setup HTTP/1.1")
+        );
+        for invalid in ["", ".", "..", "\n"] {
+            assert!(endpoint(&base, &["messages", invalid, "status"]).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_retry_survives_maintenance_lost_result_and_discarded_completion() {
+        use crate::delivery::submit;
+        use crate::state::{PanelState, UiUpdate, WorkspaceRequest, WorkspaceTarget};
+        let (ids_tx, mut ids_rx) = mpsc::unbounded_channel();
+        let mut attempts = 0;
+        let (base, hub) = routed_hub(5, move |request| {
+            let header = |name: &str| {
+                request
+                    .lines()
+                    .filter_map(|s| s.split_once(':'))
+                    .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned()))
+                    .unwrap()
+            };
+            assert_eq!(header("X-OAB-Profile"), "default");
+            ids_tx.send(header("X-OAB-Client-Message-Id")).unwrap();
+            attempts += 1;
+            match attempts {
+                1 => ("503 Service Unavailable\r\nRetry-After: 3", "{}".into()),
+                2 => ("504 Gateway Timeout", "{}".into()),
+                _ => (
+                    "201 Created",
+                    json!({
+                        "ok":true, "message":{"conversationId":"c"}, "deliveryState":"accepted"
+                    })
+                    .to_string(),
+                ),
+            }
+        })
+        .await;
+        let client = ApiClient::new(&base);
+        let mut st = PanelState::new(base);
+        st.select_conversation_node("c".into());
+        st.selected_reply_to = Some("question".into());
+        let draft = st.draft_key(&WorkspaceTarget::Conversation {
+            conversation_id: "c".into(),
+        });
+        st.drafts.insert(draft.clone(), "reply".into());
+        let send = || {
+            submit(
+                &client,
+                "global",
+                WorkspaceRequest::Reply(ReplyRequest {
+                    conversation_id: Some("c".into()),
+                    reply_to: Some("question".into()),
+                    message: "reply".into(),
+                    ..Default::default()
+                }),
+                None,
+                draft.clone(),
+            )
+        };
+
+        st.sending_in_flight = true;
+        assert!(!st.apply_update(send().await));
+        assert!(st.in_maintenance() && !st.sending_in_flight);
+        assert!(st.connection_error.is_none() && st.toast_queue.is_empty());
+        assert_eq!(st.drafts[&draft], "reply");
+        assert_eq!(st.selected_reply_to.as_deref(), Some("question"));
+        assert!(st.maintenance_delay(true).unwrap() > Duration::from_secs(1));
+        assert!(matches!(send().await, UiUpdate::SendFailed { .. }));
+        // Discard a stale result after a Hub switch. It cannot clear the key.
+        assert!(matches!(
+            send().await,
+            UiUpdate::SendRecorded { failed: false, .. }
+        ));
+        let update = send().await;
+        st.drafts.insert(draft.clone(), "new draft".into());
+        st.selected_reply_to = Some("new question".into());
+        assert!(st.apply_update(update));
+        assert_eq!(st.drafts[&draft], "new draft");
+        assert_eq!(st.selected_reply_to.as_deref(), Some("new question"));
+        // A subsequent explicit send of the same text is a new intent.
+        assert!(matches!(
+            send().await,
+            UiUpdate::SendRecorded { failed: false, .. }
+        ));
+        hub.await.unwrap();
+        let id = ids_rx.recv().await.unwrap();
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+        for _ in 0..3 {
+            assert_eq!(ids_rx.recv().await.unwrap(), id);
+        }
+        assert_ne!(ids_rx.recv().await.unwrap(), id);
+    }
+
+    #[tokio::test]
+    async fn watcher_debounces_changes_but_not_initial_snapshot_ping_or_disconnect() {
+        use tokio::time::timeout;
+        use tokio_tungstenite::tungstenite::{
+            handshake::server::{Request, Response},
+            Message,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (_url_tx, url_rx) = tokio::sync::watch::channel((17, base));
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        spawn_ws_watcher(url_rx, "global".into(), tx, None);
+        let limit = Duration::from_secs(2);
+        let quiet = Duration::from_millis(220);
+        let (stream, _) = timeout(limit, listener.accept()).await.unwrap().unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
+            assert_eq!(req.headers()["X-OAB-Profile"], "default");
+            Ok(res)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            timeout(limit, notices.recv()).await.unwrap(),
+            Some(WsNotice::Connected {
+                generation: 17,
+                connected: true
+            })
+        ));
+        ws.send(Message::text(r#"{"type":"snapshot"}"#))
+            .await
+            .unwrap();
+        ws.send(Message::Ping(b"test".to_vec().into()))
+            .await
+            .unwrap();
+        assert!(matches!(timeout(limit, ws.next()).await.unwrap(),
+            Some(Ok(Message::Pong(payload))) if payload.as_ref() == b"test"));
+        assert!(timeout(quiet, notices.recv()).await.is_err());
+        for _ in 0..12 {
+            ws.send(Message::text(r#"{"type":"hub.changed"}"#))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            timeout(limit, notices.recv()).await.unwrap(),
+            Some(WsNotice::RefreshNeeded { generation: 17 })
+        ));
+        assert!(timeout(quiet, notices.recv()).await.is_err());
+        ws.close(None).await.unwrap();
+        assert!(matches!(
+            timeout(limit, notices.recv()).await.unwrap(),
+            Some(WsNotice::Connected {
+                generation: 17,
+                connected: false
+            })
+        ));
+        assert!(timeout(quiet, notices.recv()).await.is_err());
+    }
+
+    #[test]
+    fn debounce_deadline_moves_only_within_one_second_budget() {
+        let start = tokio::time::Instant::now();
+        let mut window = RefreshWindow::new(start);
+        assert_eq!(window.deadline - start, Duration::from_millis(150));
+        window.push(start + Duration::from_millis(115));
+        assert_eq!(window.deadline - start, Duration::from_millis(265));
+        window.push(start + Duration::from_millis(985));
+        assert_eq!(window.deadline - start, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn slow_snapshot_cannot_block_submit_or_restore_pre_write_status() {
+        use crate::state::{UiAction, UiUpdate, WorkspaceRequest};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let (actions, rx) = mpsc::unbounded_channel();
+                let (tx, mut events) = mpsc::unbounded_channel();
+                let (ws, _rx) = tokio::sync::watch::channel((0, base.clone()));
+                crate::worker::spawn_worker(&rt, base.clone(), "global".into(), rx, tx, ws, Default::default());
+                let mut delayed = None;
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let request = read_request(&mut stream).await;
+                    let line = request.lines().next().unwrap();
+                    if line.starts_with("GET /api/v1/status?") {
+                        delayed = Some(stream);
+                        actions.send(UiAction::Submit {
+                            request: WorkspaceRequest::Send(SendRequest {
+                                message:"hello".into(), target:Some("local".into()), ..Default::default()
+                            }),
+                            revive_conv_id: None, draft_key: "draft".into(),
+                        }).unwrap();
+                    } else if line.starts_with("POST /api/v1/send?") {
+                        assert!(delayed.is_some());
+                        respond(&mut stream, "201 Created",
+                            r#"{"ok":true,"message":{"conversationId":"c"},"deliveryState":"queued"}"#).await;
+                    } else if line.starts_with("GET /api/v1/peers?") {
+                        respond(&mut stream, "404 Not Found", "{}").await;
+                    } else {
+                        respond(&mut stream, "200 OK", "[]").await;
+                    }
+                }
+                loop {
+                    match events.recv().await.unwrap() {
+                        (0, UiUpdate::SendRecorded {failed: false, ..}) => break,
+                        (0, UiUpdate::PeersLoaded {..}) => {},
+                        e => panic!("unexpected update: {e:?}"),
+                    }
+                }
+                // A completed write has already invalidated this old snapshot.
+                respond(delayed.as_mut().unwrap(), "200 OK", &json!({
+                    "status":"ok", "version":"old", "uptimeMs":4, "identity":"global",
+                    "counts":oab_protocol::api::StatusCounts::default(), "sessions":[],
+                    "dbPath":"db", "runtimeDir":"run", "httpMcpEndpoint":"/mcp"
+                }).to_string()).await;
+                // Serial read lane: this request is a barrier for the stale response.
+                actions.send(UiAction::SelectConversation {
+                    conv_id:"c".into(), include_suppressed:false
+                }).unwrap();
+                let (mut next, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut next).await.starts_with("GET /api/v1/conversations/c?"));
+                respond(&mut next, "404 Not Found", "{}").await;
+                loop {
+                    match events.recv().await.unwrap() {
+                        (0, UiUpdate::Error(e)) if e.contains("不存在") => break,
+                        (0, UiUpdate::PeersLoaded {..}) => {},
+                        e => panic!("late event: {e:?}"),
+                    }
+                }
+                // A status click is not part of a replacement snapshot. Hold the
+                // real worker request across an unrelated, completed write.
+                let mut panel = crate::state::PanelState::new(base);
+                panel.select_conversation("c".into());
+                actions.send(panel.inspect_message("c".into(), "m".into())).unwrap();
+                let (mut receipt, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut receipt).await.starts_with("GET /channel/messages/c/m/status?"));
+                actions.send(UiAction::SuppressConversation("other".into())).unwrap();
+                let (mut archive, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut archive).await.starts_with("POST /api/v1/conversations/other/suppress?"));
+                respond(&mut archive, "200 OK", r#"{"ok":true}"#).await;
+                let (0, update @ UiUpdate::ConversationArchiveChanged { .. }) = events.recv().await.unwrap()
+                    else { panic!("expected archive completion before the receipt"); };
+                assert!(panel.apply_update(update));
+                respond(&mut receipt, "200 OK", &json!({
+                    "conversationId":"c", "messageId":"m", "state":"accepted",
+                    "fromAgentId":"sender", "attemptCount":1, "createdAt":1,
+                    "contentPreview":"hello", "deliveredEarlier":true, "resendable":false, "acks":[]
+                }).to_string()).await;
+                let (0, update @ UiUpdate::MessageStatus { .. }) = events.recv().await.unwrap()
+                    else { panic!("expected the requested receipt"); };
+                panel.apply_update(update.clone());
+                assert_eq!(panel.inspected_msg_status.as_ref().unwrap().message_id, "m");
+                // A newer click in the same conversation cancels the old selection.
+                let _ = panel.inspect_message("c".into(), "next".into());
+                panel.apply_update(update);
+                assert!(panel.inspected_msg_status.is_none());
+
+                for (http, change_selection, expect_maintenance) in [
+                    ("503 Service Unavailable", false, false),
+                    ("404 Not Found", false, false),
+                    ("503 Service Unavailable\r\nRetry-After: 2", true, false),
+                    ("503 Service Unavailable\r\nRetry-After: 2", false, true),
+                ] {
+                    actions.send(panel.inspect_message("c".into(), "m".into())).unwrap();
+                    let (mut receipt, _) = listener.accept().await.unwrap();
+                    assert!(read_request(&mut receipt).await.starts_with("GET /channel/messages/c/m/status?"));
+                    actions.send(UiAction::SuppressConversation("other".into())).unwrap();
+                    let (mut archive, _) = listener.accept().await.unwrap();
+                    assert!(read_request(&mut archive).await.starts_with("POST /api/v1/conversations/other/suppress?"));
+                    respond(&mut archive, "200 OK", r#"{"ok":true}"#).await;
+                    let (0, update @ UiUpdate::ConversationArchiveChanged { .. }) = events.recv().await.unwrap()
+                        else { panic!("expected unrelated write"); };
+                    panel.apply_update(update);
+                    if change_selection {
+                        let _ = panel.inspect_message("c".into(), "next".into());
+                    }
+                    respond(&mut receipt, http, r#"{"error":"fixture receipt unavailable"}"#).await;
+                    let (0, update @ UiUpdate::MessageStatus { .. }) = events.recv().await.unwrap()
+                        else { panic!("expected scoped receipt error"); };
+                    panel.apply_update(update);
+                    let notice = panel.inspection_notice.as_deref().unwrap();
+                    if change_selection {
+                        assert!(notice.contains("next") && !notice.contains("fixture"));
+                    } else {
+                        assert!(notice.contains(&http[..3]) && notice.contains("fixture receipt unavailable"));
+                    }
+                    assert_eq!(panel.in_maintenance(), expect_maintenance);
+                }
+                // A separate panel view starts healthy. Delay attempt one's receipt
+                // beyond a confirmed resend of the SAME message.
+                let mut panel = crate::state::PanelState::new(panel.backend_url.clone());
+                panel.select_conversation("c".into());
+                actions.send(panel.inspect_message("c".into(), "m".into())).unwrap();
+                let (mut old, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut old).await.starts_with("GET /channel/messages/c/m/status?"));
+                actions.send(UiAction::ResendMessage { conv_id: "c".into(), msg_id: "m".into() }).unwrap();
+                let (mut resend, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut resend).await.starts_with("POST /channel/messages/c/m/resend?"));
+                respond(&mut resend, "200 OK", r#"{"ok":true,"message":{"conversationId":"c","messageId":"m"},"deliveryState":"queued"}"#).await;
+                let (0, update @ UiUpdate::MessageResendFinished { outcome: Ok(()), .. }) = events.recv().await.unwrap()
+                    else { panic!("expected confirmed resend"); };
+                panel.apply_update(update);
+                let view = |attempt| json!({
+                    "conversationId":"c", "messageId":"m", "state":"accepted",
+                    "fromAgentId":"sender", "attemptCount":attempt, "createdAt":1,
+                    "contentPreview":"hello", "deliveredEarlier":true, "resendable":false, "acks":[]
+                }).to_string();
+                respond(&mut old, "200 OK", &view(1)).await;
+                let (0, update @ UiUpdate::MessageStatus { .. }) = events.recv().await.unwrap()
+                    else { panic!("expected late attempt one read"); };
+                panel.apply_update(update);
+                assert!(panel.inspected_msg_status.is_none());
+                assert!(panel.inspection_notice.as_deref().unwrap().contains("再点"));
+                assert!(panel.pending_actions.is_empty());
+                actions.send(panel.inspect_message("c".into(), "m".into())).unwrap();
+                let (mut fresh, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut fresh).await.starts_with("GET /channel/messages/c/m/status?"));
+                respond(&mut fresh, "200 OK", &view(2)).await;
+                let (0, update @ UiUpdate::MessageStatus { .. }) = events.recv().await.unwrap()
+                    else { panic!("expected fresh read"); };
+                panel.apply_update(update);
+                assert_eq!(panel.inspected_msg_status.as_ref().unwrap().attempt_count, 2);
+                assert!(panel.inspection_notice.is_none());
+            }).await.expect("the write lane must not wait for the read timeout");
+        });
+    }
+
+    #[tokio::test]
+    async fn custom_profile_never_probes_legacy_or_wrong_hub_sessions() {
+        use crate::state::{RefreshRequest, UiUpdate};
+        for hub_identity in [
+            json!(null),
+            json!({"profile":"other","protocol":4,"instanceId":"server"}),
+        ] {
+            let (base, requests) =
+                scripted_hub(vec![("200 OK", json!({
+                "product":"open-agent-bridge","protocolMajor":2,"status":"ok","hub":hub_identity
+            }).to_string())])
+                .await;
+            let client = ApiClient::for_profile(base, "dev");
+            let result =
+                crate::refresh::fetch_snapshot(&client, RefreshRequest::initial("global")).await;
+            assert!(
+                matches!(result, UiUpdate::ConnectionError {error, ..} if error.contains("dev"))
+            );
+            assert_eq!(requests.await.unwrap(), ["GET /health HTTP/1.1"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_draining_status_is_maintenance_not_a_fresh_snapshot() {
+        let (base, requests) = scripted_hub(vec![(
+            "200 OK",
+            json!({
+                "status":"draining", "version":"4", "uptimeMs":1, "identity":"global",
+                "counts":oab_protocol::api::StatusCounts::default(),
+                "dbPath":"db", "runtimeDir":"run", "httpMcpEndpoint":"/mcp"
+            })
+            .to_string(),
+        )])
+        .await;
+        let error = ApiClient::new(base)
+            .fetch_local_status("global")
+            .await
+            .unwrap_err();
+        assert_eq!(maintenance_retry(&error), Some(Duration::from_secs(1)));
+        assert_eq!(requests.await.unwrap().len(), 1); // never the V2 fallback
+    }
+
+    #[tokio::test]
+    async fn nondefault_snapshot_checks_the_bound_port_and_sends_the_same_profile() {
+        use crate::state::{RefreshRequest, UiUpdate};
+        let (base, requests) = routed_hub(4, |request| {
+            let headers = request.to_ascii_lowercase();
+            assert!(headers.contains("\r\nx-oab-profile: dev\r\n"));
+            let port = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("host: 127.0.0.1:"))
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            let body = if request.starts_with("GET /health ") {
+                json!({"product":"open-agent-bridge", "protocolMajor":2, "status":"ok",
+                    "hub":{"protocol":4,"port":port,"profile":"dev","instanceId":"fixture"}})
+            } else if request.starts_with("GET /api/v1/status?") {
+                json!({"status":"ok", "version":"4", "uptimeMs":1, "identity":"global",
+                    "counts":oab_protocol::api::StatusCounts::default(), "sessions":[],
+                    "dbPath":"db", "runtimeDir":"run", "httpMcpEndpoint":"/mcp",
+                    "capabilities":["client_message_id"], "hubSha256":"c".repeat(64)})
+            } else {
+                json!([])
+            };
+            ("200 OK", body.to_string())
+        })
+        .await;
+        let client = ApiClient::for_profile(base, "dev");
+        let response =
+            crate::refresh::fetch_snapshot(&client, RefreshRequest::initial("global")).await;
+        assert!(matches!(response, UiUpdate::Snapshot { status, .. }
+            if status.hub_sha256 == Some("c".repeat(64)) && status.capabilities == ["client_message_id"]));
+        assert_eq!(requests.await.unwrap()[0], "GET /health HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn empty_broadcast_and_unknown_receipt_preserve_the_draft() {
+        use crate::state::{PanelState, WorkspaceRequest};
+        let (base, requests) = scripted_hub(vec![
+            (
+                "201 Created",
+                json!({"ok":true,"sentCount":0,"failedCount":0}).to_string(),
+            ),
+            (
+                "201 Created",
+                json!({"ok":true,"message":{"conversationId":"c"},"deliveryState":"unknown"})
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let client = ApiClient::new(&base);
+        let mut state = PanelState::new(base);
+        state.drafts.insert("draft".into(), "note".into());
+        for broadcast in [true, false] {
+            state.sending_in_flight = true;
+            let request = WorkspaceRequest::Send(SendRequest {
+                broadcast: Some(broadcast),
+                message: "note".into(),
+                ..Default::default()
+            });
+            let update =
+                crate::delivery::submit(&client, "global", request, None, "draft".into()).await;
+            state.apply_update(update);
+            assert_eq!(state.drafts["draft"], "note");
+            assert!(!state.sending_in_flight && state.toast_queue.last().unwrap().is_err);
+        }
+        requests.await.unwrap();
     }
 }

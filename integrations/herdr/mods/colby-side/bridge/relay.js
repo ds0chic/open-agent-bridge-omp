@@ -2,15 +2,23 @@
 // runs and pushes its state over 127.0.0.1:47001; nothing here polls. The view
 // starts relay.py when nothing answers, and again once if it goes away (herdr-core
 // restarting); after that, 连接 starts it by hand.
-import { exec, home } from "herdr";
+import { exec, home, readTextFile } from "herdr";
 import net from "net";
 
 const PORT = 47001;
 
-export function startRelay() {
-  // --detach returns once relay.py answers, and leaves it running with no window.
-  const python = `${home()}\\AppData\\Local\\Programs\\Python\\Python313\\pythonw.exe`;
-  return exec(python, [`${home()}\\herdr-bridge\\relay.py`, "--detach"], { timeout: 15000 });
+export async function startRelay() {
+  const dir = `${home()}\\herdr-bridge`;
+  const raw = await readTextFile(`${dir}\\relay.json`);
+  if (raw == null) return; // A UI-only install has no configured relay.
+  const config = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  const python = config.pythonw === undefined
+    ? `${home()}\\AppData\\Local\\Programs\\Python\\Python313\\pythonw.exe` // legacy install
+    : config.pythonw;
+  if (typeof python !== "string" || !/^[a-z]:[\\/]/i.test(python) || !/[\\/]pythonw\.exe$/i.test(python))
+    throw new Error("relay.json: pythonw must be an absolute local path to pythonw.exe");
+  // One exec only: a failed/uncertain launch must not trigger another interpreter.
+  return exec(python, [`${dir}\\relay.py`, "--detach"], { timeout: 15000 });
 }
 
 async function open() {

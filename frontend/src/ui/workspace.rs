@@ -868,8 +868,13 @@ fn render_right_inspector(ui: &mut egui::Ui, state: &mut PanelState, p: &theme::
                                 .monospace()
                                 .color(p.ink_dim),
                         );
-                        ui.label(format!(
-                            "终态: {}  ·  最新回执: {:?}",
+                        let color = match st.state.as_str() {
+                            "unknown" => p.warning,
+                            "failed" => p.danger,
+                            _ => p.ink,
+                        };
+                        ui.colored_label(color, format!(
+                            "查询时状态: {}  ·  当时最新回执: {:?}",
                             st.state, st.last_ack_state
                         ));
                         ui.label(
@@ -893,7 +898,9 @@ fn render_right_inspector(ui: &mut egui::Ui, state: &mut PanelState, p: &theme::
                     });
             } else {
                 ui.label(
-                    egui::RichText::new("点击消息卡片上的「状态」可在此查看投递回执与重发诊断。")
+                    egui::RichText::new(state.inspection_notice.as_deref().unwrap_or(
+                        "点击消息卡片上的「状态」可在此查看投递回执与重发诊断。"
+                    ))
                         .small()
                         .color(p.ink_dim),
                 );
@@ -1061,7 +1068,7 @@ fn render_broadcast_workspace(
         )
         .show_separator_line(false)
         .show(ui, |ui| {
-            let can_send = live_count > 0 && !state.sending_in_flight;
+            let can_send = live_count > 0 && !state.sending_in_flight && !state.in_maintenance();
             let composer_id = PanelState::composer_id(&draft_key);
             let focused = ui.memory(|m| m.has_focus(composer_id));
             egui::Frame::new()
@@ -1342,7 +1349,7 @@ fn render_conversation_observer_workspace(
                     single_1to1_partner.as_deref()
                 };
                 let dormant = send_target.is_some_and(|id| state.target_is_dormant(id));
-                let can_send = !state.sending_in_flight && !dormant && send_target.is_some();
+                let can_send = !state.in_maintenance() && !state.sending_in_flight && !dormant && send_target.is_some();
                 let composer_id = PanelState::composer_id(&draft_key);
                 let focused = ui.memory(|m| m.has_focus(composer_id));
                 egui::Frame::new()
@@ -1408,6 +1415,7 @@ fn render_conversation_observer_workspace(
                                                 let _ =
                                                     action_tx.send(UiAction::Submit {
                                                         request: WorkspaceRequest::Reply(ReplyRequest {
+                                                            to: reply_target.map(str::to_owned),
                                                             message: msg,
                                                             conversation_id: Some(
                                                                 conv_id.to_string(),
@@ -1436,6 +1444,7 @@ fn render_conversation_observer_workspace(
                                                             expects_response: Some(true),
                                                             auto_heal: Some(
                                                                 state.auto_heal_on_send
+                                                                    && state.supports("heal")
                                                                     && is_local_partner,
                                                             ),
                                                             ..Default::default()
@@ -1498,11 +1507,12 @@ fn render_session_1to1_workspace(
     let is_remote = peer_id.is_some();
     let is_live = resolved_opt
         .as_ref()
-        .is_some_and(|s| session_is_sendable(s));
+        .is_some_and(session_is_sendable);
     let dormant = resolved_opt.as_ref().and_then(dormant_state).is_some();
     let wake_target = resolved_opt.as_ref()
         .and_then(|s| session_wake_target(s, &state.backend_url))
         .filter(|id| exact_id.as_deref() == Some(*id));
+    let can_heal = state.supports("heal");
     let healable_local = !is_remote
         && !dormant
         && exact_id.is_some()
@@ -1754,12 +1764,12 @@ fn render_session_1to1_workspace(
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(theme::ic_job(
                                     Icon::Zap,
-                                    &format!("会话当前掉线，支持一键恢复 ({reason})"),
+                                    &if can_heal { format!("会话当前掉线，支持一键恢复 ({reason})") } else { "会话掉线，当前 Hub 未开放恢复功能。".into() },
                                     13.0,
                                     p.warning,
                                 ));
                                 if ui
-                                    .add(theme::subtle_button(
+                                    .add_enabled(can_heal, theme::subtle_button(
                                         theme::ic_job(Icon::Zap, "立即恢复桥接", 12.5, p.ink),
                                         p,
                                     ))
@@ -1828,11 +1838,13 @@ fn render_session_1to1_workspace(
     });
     let reply_is_dormant = reply_status.flatten().is_some_and(|id| state.target_is_dormant(id));
     let reply_is_unavailable = reply_status == Some(None);
+    let reply_recipient = reply_status.flatten().map(str::to_owned);
     let can_send = exact_id.is_some()
+        && !state.in_maintenance()
         && !state.sending_in_flight
         && !reply_is_dormant
         && !reply_is_unavailable
-        && (is_live || (healable_local && state.auto_heal_on_send));
+        && (is_live || (can_heal && healable_local && state.auto_heal_on_send));
 
     egui::Panel::bottom("workspace_session_composer")
         .frame(
@@ -1863,7 +1875,7 @@ fn render_session_1to1_workspace(
                         "此消息已不可回复，请取消指定回复。"
                     } else if dormant || reply_is_dormant {
                         "请先显式唤醒目标会话，再发送或回复。"
-                    } else if !can_send && healable_local {
+                    } else if !can_send && healable_local && can_heal {
                         "请先点击上方「立即恢复桥接」，或勾选下方自动恢复后再发送..."
                     } else if !can_send {
                         "当前会话未接入或已离线，暂不可直接发送消息"
@@ -1880,12 +1892,12 @@ fn render_session_1to1_workspace(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if !is_remote && !dormant {
-                            theme::checkbox(
+                            ui.add_enabled_ui(can_heal, |ui| theme::checkbox(
                                 ui,
                                 &mut state.auto_heal_on_send,
                                 egui::RichText::new("掉线时自动恢复").small().color(p.ink_muted),
                                 p,
-                            )
+                            )).inner
                             .on_hover_text(parity_tooltip(
                                 "POST /api/v1/send {autoHeal:true}",
                                 "send(autoHeal=true)",
@@ -1949,6 +1961,7 @@ fn render_session_1to1_workspace(
                                         ) {
                                             let _ = action_tx.send(UiAction::Submit {
                                                 request: WorkspaceRequest::Reply(ReplyRequest {
+                                                    to: reply_recipient,
                                                     message: msg,
                                                     conversation_id: Some(cid),
                                                     reply_to: Some(rep_to),
@@ -1968,7 +1981,7 @@ fn render_session_1to1_workspace(
                                                     identity: Some(state.identity.clone()),
                                                     expects_response: Some(true),
                                                     auto_heal: Some(
-                                                        state.auto_heal_on_send && !is_remote,
+                                                        state.auto_heal_on_send && state.supports("heal") && !is_remote,
                                                     ),
                                                     ..Default::default()
                                                 }),

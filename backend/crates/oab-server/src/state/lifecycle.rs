@@ -53,7 +53,7 @@ fn key(reg: &AgentRegistration) -> Option<(&str, &str, &str)> {
 }
 
 impl AppState {
-    fn activity_now(&self) -> i64 {
+    pub(super) fn activity_now(&self) -> i64 {
         #[cfg(test)]
         {
             let clock = self
@@ -67,149 +67,116 @@ impl AppState {
     }
 
     pub(super) fn initial_lifecycle(
-        &self,
-        reg: &AgentRegistration,
+        store: &BridgeStore, reg: &AgentRegistration, now: i64,
     ) -> anyhow::Result<Option<SessionLifecycle>> {
-        let Some((identity, client, sid)) = key(reg) else {
-            return Ok(None);
-        };
-        let now = self.activity_now();
-        let (last, floor) = self.store.session_clock(identity, client, sid, now)?;
+        let Some((identity, client, sid)) = key(reg) else { return Ok(None) };
+        let (last, floor) = store.session_clock(identity, client, sid, now)?;
         let state = project(last, now, floor);
         if threshold(state.state) > floor {
-            self.store
-                .mark_dormant(identity, client, sid, threshold(state.state))?;
+            store.mark_dormant(identity, client, sid, threshold(state.state))?;
         }
         Ok(Some(state))
     }
 
-    /// Every observing path latches a transition, including reads just before a
-    /// wall-clock rollback. A healthy check or a reconnect cannot clear it.
-    fn observe(&self, entry: &mut RegistryEntry, now: i64) {
-        let Some(next) = next_tier(entry, now) else {
-            return;
-        };
-        let Some((ns, client, sid)) = key(&entry.registration) else {
-            return;
-        };
-        if let Err(e) = self
-            .store
-            .mark_dormant(ns, client, sid, threshold(next.state))
-        {
-            // Never let a write failure reopen the in-memory route.
-            tracing::error!("unable to persist session dormancy: {e}");
+    // Queue lifecycle transitions in registry order. The job is synchronous
+    // only on the DB thread. It never waits for registry access.
+    fn observe(&self, entry: &mut RegistryEntry, now: i64, jobs: &mut Vec<db::Pending<()>>) {
+        let Some(next) = next_tier(entry, now) else { return };
+        let Some((ns, client, sid)) = key(&entry.registration) else { return };
+        let (identity, client, sid) = (ns.to_owned(),client.to_owned(),sid.to_owned());
+        match self.enqueue(move |db| db.mark_dormant(&identity,&client,&sid,threshold(next.state))) {
+            Ok(job) => jobs.push(job),
+            Err(e) => tracing::error!("unable to queue session dormancy: {e}"),
         }
         entry.lifecycle = Some(next);
         self.publish(ns, Some(vec![]), "session.lifecycle", Value::Null);
     }
 
-    /// Snapshot readers stay shared unless a new threshold is crossed.
-    pub(super) async fn observed_agents(
-        &self,
-    ) -> tokio::sync::RwLockReadGuard<'_, HashMap<String, RegistryEntry>> {
-        let read = self.agents.read().await;
-        let now = self.activity_now();
-        if !read.values().any(|entry| next_tier(entry, now).is_some()) {
-            return read;
-        }
-        drop(read);
-        let mut entries = self.agents.write().await;
-        for entry in entries.values_mut() {
-            self.observe(entry, now);
-        }
-        tokio::sync::RwLockWriteGuard::downgrade(entries)
-    }
-
-    /// The sweep also invalidates stale physical leases. Do not use the
-    /// synthetic lifecycle clock for actual transport heartbeats.
-    pub(crate) async fn lifecycle_invalidations(&self) {
-        let mut agents = self.agents.write().await;
-        let now = self.activity_now();
-        let heartbeat_now = now_ms();
-        for entry in agents.values_mut() {
-            self.observe(entry, now);
-            let reg = &entry.registration;
-            if entry.lifecycle.is_some()
-                && entry.healthy
-                && reg.url != "dsh://ws"
-                && reg.url != SURROGATE_URL
-                && heartbeat_now.saturating_sub(entry.last_heartbeat) > 60_000
-            {
-                entry.healthy = false;
-                self.publish(
-                    reg.identity.as_deref().unwrap_or("global"),
-                    Some(vec![]),
-                    "session.lifecycle",
-                    Value::Null,
-                );
+    async fn finish_clocks(jobs: Vec<db::Pending<()>>) {
+        for job in jobs {
+            if let Err(e) = job.wait().await {
+                tracing::warn!("failed to persist session clock: {e}");
             }
         }
+    }
+
+    pub(super) async fn observed_agents(&self) -> HashMap<String, RegistryEntry> {
+        let now = self.activity_now();
+        let index = self.registry.read().await;
+        if !index.agents.values().any(|entry| next_tier(entry, now).is_some()) {
+            return index.agents.clone();
+        }
+        drop(index);
+        let mut jobs = Vec::new();
+        let entries = {
+            let mut index = self.registry.write().await;
+            for entry in index.agents.values_mut() { self.observe(entry, now, &mut jobs); }
+            index.agents.clone()
+        };
+        Self::finish_clocks(jobs).await;
+        entries
+    }
+
+    pub(crate) async fn lifecycle_invalidations(&self) {
+        let mut jobs = Vec::new();
+        {
+            let mut index = self.registry.write().await;
+            let now = self.activity_now();
+            let heartbeat_now = now_ms();
+            for entry in index.agents.values_mut() {
+                self.observe(entry, now, &mut jobs);
+                let reg = &entry.registration;
+                if entry.lifecycle.is_some() && entry.healthy && reg.url != "dsh://ws"
+                    && reg.url != SURROGATE_URL && heartbeat_now.saturating_sub(entry.last_heartbeat) > 60_000
+                {
+                    entry.healthy = false;
+                    self.publish(reg.identity.as_deref().unwrap_or("global"),Some(vec![]),"session.lifecycle",Value::Null);
+                }
+            }
+        }
+        Self::finish_clocks(jobs).await;
     }
 
     pub(super) async fn sleep_error(&self, aid: &str, identity: &str) -> Option<String> {
-        let mut agents = self.agents.write().await;
-        let entry = agents.get_mut(aid)?;
-        if entry.registration.identity.as_deref().unwrap_or("global") != identity {
-            return None;
-        }
-        self.observe(entry, self.activity_now());
-        asleep(entry).then(|| format!(
-            "Session {aid} is sleeping. Use wake_session(target=\"{aid}\") on this Hub first; no automatic wake or replay."
-        ))
+        let mut jobs = Vec::new();
+        let sleeping = {
+            let mut index = self.registry.write().await;
+            let entry = index.agents.get_mut(aid)?;
+            if entry.registration.identity.as_deref().unwrap_or("global") != identity { return None; }
+            self.observe(entry, self.activity_now(), &mut jobs);
+            asleep(entry)
+        };
+        Self::finish_clocks(jobs).await;
+        sleeping.then(|| format!("Session {aid} is sleeping. Use wake_session(target=\"{aid}\") on this Hub first; no automatic wake or replay."))
     }
 
-    /// Only accepted direct traffic counts. Reading the registry/inbox, transport
-    /// heartbeats, retries that failed to route and metadata edits are not activity.
-    /// Do not turn a receipt database error into an invitation to duplicate a send.
-    pub(super) async fn record_routed_activity(
-        &self,
-        msg: &ChannelMessage,
-        outcome: &ChannelDeliveryState,
-    ) {
-        if *outcome == ChannelDeliveryState::Failed {
-            return;
-        }
-        let Some(to) = msg.to_agent_id.as_deref() else {
-            return;
-        };
+    pub(super) async fn record_routed_activity(&self, msg: &ChannelMessage, outcome: &ChannelDeliveryState) {
+        if *outcome == ChannelDeliveryState::Failed { return; }
+        let Some(to) = msg.to_agent_id.as_deref() else { return };
         let identity = message_identity(msg);
-        let mut agents = self.agents.write().await;
-        let now = self.activity_now();
-        // Peer-qualified identities belong to their own Hub. Self-send is one event.
-        for aid in std::iter::once(to)
-            .chain((msg.from_agent_id != to).then_some(msg.from_agent_id.as_str()))
+        let mut jobs = Vec::new();
         {
-            if parse_peer_target(aid).is_some() {
-                continue;
-            }
-            let Some(entry) = agents.get_mut(aid) else {
-                continue;
-            };
-            self.observe(entry, now);
-            let Some((ns, client, sid)) = key(&entry.registration) else {
-                continue;
-            };
-            if ns != identity || asleep(entry) {
-                continue;
-            }
-            if aid == to
-                && msg
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("targetSessionId"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|target| target != sid)
-            {
-                continue;
-            }
-            if let Err(e) = self.store.record_activity(ns, client, sid, now) {
-                tracing::warn!("failed to persist session activity: {e}");
-                continue;
-            }
-            if let Some(l) = entry.lifecycle.as_mut() {
-                l.last_activity_at = l.last_activity_at.max(now);
+            let mut index = self.registry.write().await;
+            let now = self.activity_now();
+            for aid in std::iter::once(to).chain((msg.from_agent_id != to).then_some(msg.from_agent_id.as_str())) {
+                if parse_peer_target(aid).is_some() { continue; }
+                let Some(entry) = index.agents.get_mut(aid) else { continue; };
+                self.observe(entry, now, &mut jobs);
+                let Some((ns, client, sid)) = key(&entry.registration) else { continue };
+                if ns != identity || asleep(entry) { continue; }
+                if aid == to && msg.meta.as_ref().and_then(|m| m.get("targetSessionId"))
+                    .and_then(Value::as_str).is_some_and(|target| target != sid) { continue; }
+                let (ns,client,sid) = (ns.to_owned(),client.to_owned(),sid.to_owned());
+                match self.enqueue(move |db| db.record_activity(&ns,&client,&sid,now)) {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => { tracing::warn!("failed to queue session activity: {e}"); continue; }
+                }
+                if let Some(l) = entry.lifecycle.as_mut() {
+                    l.last_activity_at = l.last_activity_at.max(now);
+                }
             }
         }
+        Self::finish_clocks(jobs).await;
     }
 
     /// The wire caller must already have been admitted as local. Namespace is a
@@ -240,21 +207,14 @@ impl AppState {
         // Native I/O may block. Take a copy first; revalidate both the binding
         // and the entire mount (including process generation) under lock below.
         let candidate = self
-            .agents
-            .read()
-            .await
+            .registry.read().await.agents
             .get(target)
             .map(|entry| entry.registration.clone())
             .filter(|reg| key(reg).is_some_and(|(ns, _, _)| ns == identity))
             .ok_or_else(unavailable)?;
-        if self.omp_switched(&candidate) {
-            return Err(unavailable());
-        }
         let verified = if candidate.url == SURROGATE_URL {
             let m = self
-                .surrogates
-                .read()
-                .await
+                .registry.read().await.surrogates
                 .get(target)
                 .cloned()
                 .filter(|m| m.matches(&candidate))
@@ -270,14 +230,10 @@ impl AppState {
         } else {
             None
         };
-        // Keep ownership stable through the transition. WS identify takes
-        // agent_ws before ws_clients; DSH retirement takes dsh_conns before agents.
-        let ws = self.agent_ws.read().await;
-        let clients = self.ws_clients.read().await;
-        let surrogates = self.surrogates.read().await;
-        let dsh = self.dsh_conns.read().await;
-        let dsh_owner = self.dsh_session_ws.read().await;
-        let mut agents = self.agents.write().await;
+        // Check all route indexes under one short guard.
+        let mut registry = self.registry.write().await;
+        let registry::RegistryState {agent_ws:ws,ws_clients:clients,surrogates,dsh_conns:dsh,
+            dsh_session_ws:dsh_owner,agents,..} = &mut *registry;
         let now = now_ms();
         let live = |entry: &RegistryEntry| -> bool {
             let reg = &entry.registration;
@@ -327,15 +283,38 @@ impl AppState {
             })
             .ok_or_else(unavailable)?;
         let now = self.activity_now();
-        self.observe(entry, now);
-        let (ns, client, sid) = key(&entry.registration).ok_or_else(unavailable)?;
-        let changed = asleep(entry);
-        if changed {
-            self.store
-                .reactivate_session(ns, client, sid, now)
-                .map_err(internal_error)?;
-            entry.lifecycle = Some(project(now, now, 0));
-            self.publish(identity, Some(vec![]), "session.lifecycle", Value::Null);
+        let mut jobs = Vec::new();
+        self.observe(entry, now, &mut jobs);
+        let mut changed = asleep(entry);
+        let activation = if changed {
+            let (ns,client,sid) = key(&entry.registration).ok_or_else(unavailable)?;
+            let (ns,client,sid) = (ns.to_owned(),client.to_owned(),sid.to_owned());
+            Some(self.enqueue(move |db| {
+                // Two concurrent wake calls may both observe the dormant
+                // projection before SQLite replies. Only the first queued
+                // operation can consume the durable dormancy floor.
+                let (last, floor)=db.session_clock(&ns,&client,&sid,now)?;
+                if project(last,now,floor).state==LifecycleState::Active {return Ok((last,false));}
+                db.reactivate_session(&ns,&client,&sid,now)?;
+                Ok((now,true))
+            }).map_err(internal_error)?)
+        } else { None };
+        drop(registry);
+        Self::finish_clocks(jobs).await;
+        if let Some(activation) = activation {
+            let (activated,consumed)=activation.wait().await.map_err(internal_error)?;
+            let mut registry = self.registry.write().await;
+            let entry = registry.agents.get_mut(target)
+                .filter(|e| key(&e.registration) == key(&candidate)
+                    && e.registration.pid == candidate.pid
+                    && e.registration.url == candidate.url
+                    && e.registration.registered_at == candidate.registered_at)
+                .ok_or_else(unavailable)?;
+            changed=consumed;
+            if asleep(entry) {
+                entry.lifecycle = Some(project(activated, now, 0));
+                self.publish(identity,Some(vec![]),"session.lifecycle",Value::Null);
+            }
         }
         Ok(WakeResponse {
             ok: true,

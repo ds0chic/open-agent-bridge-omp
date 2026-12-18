@@ -1,5 +1,6 @@
 use crate::timeline::Timeline;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use oab_protocol::api::{
     BridgeState, ConnectorSetupRequest, DiscoveredSession, HarnessDescriptor, HealReport,
     LifecycleState, MetadataUpdateRequest, PeerBridgeState, ReplyRequest, SendRequest, ServerStatusResponse,
@@ -196,6 +197,7 @@ pub enum UiAction {
         identity: String,
     },
     InspectMessageStatus {
+        selection: u64,
         conv_id: String,
         msg_id: String,
     },
@@ -210,13 +212,19 @@ pub enum UiAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReceiptError {
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
 pub enum UiUpdate {
     /// `backend` is the hub the data was read from; the panel drops data from a
     /// hub it has since switched away from.
     Snapshot {
         backend: String,
         request: RefreshRequest,
-        status: ServerStatusResponse,
+        status: Box<ServerStatusResponse>,
         harnesses: Vec<HarnessDescriptor>,
         sessions: Vec<DiscoveredSession>,
         conversations: Vec<ChannelConversationListEntry>,
@@ -248,12 +256,22 @@ pub enum UiUpdate {
         detail: ChannelConversationSnapshot,
     },
     MessageStatus {
+        selection: u64,
         backend: String,
         conv_id: String,
-        view: MessageStatusView,
+        outcome: Result<MessageStatusView, ReceiptError>,
+    },
+    MessageResendFinished {
+        backend: String,
+        conv_id: String,
+        msg_id: String,
+        outcome: Result<(), ReceiptError>,
     },
     SendRecorded {
         backend: String,
+        confirmation: Option<crate::delivery::SubmissionKey>,
+        submitted_text: String,
+        submitted_reply: Option<String>,
         submitted_from: Option<String>,
         failed: bool,
         conversation_id: Option<String>,
@@ -273,6 +291,12 @@ pub enum UiUpdate {
         message: String,
         trigger_refresh: bool,
     },
+    Maintenance {
+        backend: String,
+        retry_after: Duration,
+        finished_send: bool,
+        finished_wake: Option<String>,
+    },
     ConnectionError {
         backend: String,
         error: String,
@@ -280,11 +304,28 @@ pub enum UiUpdate {
     Error(String),
 }
 
+impl UiUpdate {
+    pub fn maintenance(backend: &str, retry_after: Duration) -> Self {
+        Self::Maintenance {
+            backend: backend.to_owned(), retry_after, finished_send: false, finished_wake: None,
+        }
+    }
+}
+
+struct Maintenance {
+    since: Instant,
+    next_read: Option<Instant>,
+}
+
 pub struct PanelState {
     pub backend_url: String,
+    pub backend_generation: u64,
+    pub explicit_identity: bool,
+    maintenance: Option<Maintenance>,
     pub backend_url_draft: String,
     pub identity: String,
     pub ws_connected: bool,
+    awaiting_reconnect_snapshot: bool,
     pub primary_view: PrimaryView,
 
     pub status: Option<ServerStatusResponse>,
@@ -303,6 +344,9 @@ pub struct PanelState {
     pub selected_conv_id: Option<String>,
     pub selected_conv_detail: Option<Rc<Timeline>>,
     pub selected_reply_to: Option<String>,
+    inspection_selection: u64,
+    inspected_msg_id: Option<String>,
+    pub inspection_notice: Option<String>,
     pub inspected_msg_status: Option<MessageStatusView>,
 
     pub drafts: HashMap<String, String>,
@@ -360,9 +404,13 @@ impl PanelState {
             .unwrap_or_else(|_| ".".into());
         Self {
             backend_url: backend_url.clone(),
+            backend_generation: 0,
+            explicit_identity: false,
+            maintenance: None,
             backend_url_draft: backend_url,
             identity: "global".into(),
             ws_connected: false,
+            awaiting_reconnect_snapshot: false,
             primary_view: PrimaryView::Workspace,
             status: None,
             harnesses: Vec::new(),
@@ -379,6 +427,9 @@ impl PanelState {
             selected_conv_id: None,
             selected_conv_detail: None,
             selected_reply_to: None,
+            inspection_selection: 0,
+            inspected_msg_id: None,
+            inspection_notice: None,
             inspected_msg_status: None,
             drafts: HashMap::new(),
             sending_in_flight: false,
@@ -407,6 +458,59 @@ impl PanelState {
             connection_error: None,
             local_hostname: detect_local_hostname(),
         }
+    }
+
+    pub fn observe_ws(&mut self, connected: bool) {
+        self.ws_connected = connected;
+        if !connected {
+            self.awaiting_reconnect_snapshot = true;
+        }
+    }
+
+    pub fn hub_ready(&self) -> bool {
+        self.ws_connected && !self.awaiting_reconnect_snapshot && self.status.is_some()
+            && !self.in_maintenance() && self.connection_error.is_none()
+    }
+
+    pub fn live_hub_id(&self) -> Option<&str> {
+        if !self.hub_ready() { return None; }
+        let sha = self.status.as_ref()?.hub_sha256.as_deref()?;
+        (sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())).then(|| &sha[..8])
+    }
+
+    pub fn title_status(&self) -> &str {
+        if self.in_maintenance() {
+            "maintenance"
+        } else if !self.hub_ready() {
+            "reconnecting"
+        } else {
+            self.live_hub_id().unwrap_or("connected")
+        }
+    }
+
+    pub fn supports(&self, feature: &str) -> bool {
+        !self.awaiting_reconnect_snapshot && !self.in_maintenance() && self.connection_error.is_none() &&
+            self.status.as_ref().is_some_and(|s| s.capabilities.iter().any(|c| c == feature))
+    }
+
+    pub fn in_maintenance(&self) -> bool {
+        self.maintenance.is_some()
+    }
+
+    /// At most one automatic snapshot may be outstanding. A later 503 or
+    /// transient reconnect failure schedules another read, never another write.
+    pub fn maintenance_delay(&mut self, requested: bool) -> Option<Duration> {
+        let maintenance = self.maintenance.as_mut()?;
+        // A concurrent write can obsolete the in-flight read. Allow the
+        // replacement snapshot but never shorten a pending Retry-After.
+        if requested && maintenance.next_read.is_none() {
+            maintenance.next_read = Some(Instant::now());
+        }
+        let delay = maintenance.next_read?.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            maintenance.next_read = None;
+        }
+        Some(delay)
     }
 
     pub fn composer_id(draft_key: &str) -> egui::Id {
@@ -439,9 +543,13 @@ impl PanelState {
     /// Points the panel at another hub and forgets everything read from the old one.
     pub fn switch_backend(&mut self, url: String) {
         let url = crate::api_client::normalize_backend_url(&url);
+        self.backend_generation += 1;
+        self.maintenance = None;
+        self.auto_heal_on_send = false;
         self.backend_url = url.clone();
         self.backend_url_draft = url;
         self.ws_connected = false;
+        self.awaiting_reconnect_snapshot = false;
         self.status = None;
         self.harnesses.clear();
         self.sessions.clear();
@@ -460,12 +568,13 @@ impl PanelState {
         self.selected_conv_id = None;
         self.selected_conv_detail = None;
         self.selected_reply_to = None;
-        self.inspected_msg_status = None;
+        self.clear_inspection();
         self.sending_in_flight = false;
         self.waking_sessions.clear();
         self.active_modal = ActiveModal::None;
         self.broadcast_history.clear();
         self.pending_actions.clear();
+        self.toast_queue.clear();
         self.archived_conv_ids.clear();
         self.last_synced_tree_node_id = None;
         self.connection_error = None;
@@ -648,14 +757,33 @@ impl PanelState {
         agent_id.to_string()
     }
 
+    fn clear_inspection(&mut self) {
+        self.inspection_selection += 1;
+        self.inspected_msg_id = None;
+        self.inspection_notice = None;
+        self.inspected_msg_status = None;
+    }
+
+    pub fn inspect_message(&mut self, conv_id: String, msg_id: String) -> UiAction {
+        self.clear_inspection();
+        self.inspected_msg_id = Some(msg_id.clone());
+        self.inspection_notice = Some(format!("正在查询 {msg_id} 的投递回执…"));
+        self.inspector_open = true;
+        UiAction::InspectMessageStatus {
+            selection: self.inspection_selection,
+            conv_id,
+            msg_id,
+        }
+    }
+
     pub fn select_conversation(&mut self, conv_id: String) {
         if self.selected_conv_id.as_deref() != Some(conv_id.as_str()) {
             self.selected_conv_detail = None;
             self.selected_reply_to = None;
             self.visible_msg_limit = DEFAULT_VISIBLE_MESSAGES;
+            self.clear_inspection();
         }
         self.selected_conv_id = Some(conv_id);
-        self.inspected_msg_status = None;
     }
 
     pub fn select_conversation_node(&mut self, conv_id: String) -> UiAction {
@@ -678,7 +806,7 @@ impl PanelState {
         self.selected_conv_id = None;
         self.selected_conv_detail = None;
         self.selected_reply_to = None;
-        self.inspected_msg_status = None;
+        self.clear_inspection();
     }
 
     /// Selects a session in the Workspace and binds ONLY a 1:1 `oab-panel <-> exact_id`
@@ -697,7 +825,7 @@ impl PanelState {
         });
         self.forced_new_conv_id = None;
         self.selected_reply_to = None;
-        self.inspected_msg_status = None;
+        self.clear_inspection();
         self.visible_msg_limit = DEFAULT_VISIBLE_MESSAGES;
 
         let mut actions = Vec::new();
@@ -735,7 +863,7 @@ impl PanelState {
         self.selected_conv_id = Some(cid.clone());
         self.selected_conv_detail = None;
         self.selected_reply_to = None;
-        self.inspected_msg_status = None;
+        self.clear_inspection();
         self.visible_msg_limit = DEFAULT_VISIBLE_MESSAGES;
         cid
     }
@@ -883,7 +1011,14 @@ impl PanelState {
                     return false;
                 }
                 self.connection_error = None;
-                self.status = Some(status);
+                self.maintenance = None;
+                self.status = Some(*status);
+                if self.ws_connected {
+                    self.awaiting_reconnect_snapshot = false;
+                }
+                if !self.supports("heal") {
+                    self.auto_heal_on_send = false;
+                }
                 self.harnesses = harnesses;
                 self.sessions = sessions;
                 if request.offset == self.conversation_offset
@@ -945,6 +1080,11 @@ impl PanelState {
                 if backend != self.backend_url {
                     return false;
                 }
+                let note = match (&conv_id, archived) {
+                    (None, _) => "已归档活跃对话历史",
+                    (Some(_), true) => "已归档此对话历史",
+                    (Some(_), false) => "已恢复归档对话",
+                };
                 match conv_id {
                     Some(cid) => {
                         if archived {
@@ -969,7 +1109,8 @@ impl PanelState {
                     }
                     None => {}
                 }
-                false
+                self.push_toast(false, note);
+                true
             }
             UiUpdate::PeersLoaded {
                 backend,
@@ -1073,21 +1214,53 @@ impl PanelState {
                 }
                 false
             }
-            UiUpdate::MessageStatus {
-                backend,
-                conv_id,
-                view,
-            } => {
-                if backend == self.backend_url
-                    && self.selected_conv_id.as_deref() == Some(conv_id.as_str())
+            UiUpdate::MessageStatus { selection, backend, conv_id, outcome } => {
+                if backend != self.backend_url || self.inspection_selection != selection
+                    || self.selected_conv_id.as_deref() != Some(conv_id.as_str())
                 {
-                    self.inspected_msg_status = Some(view);
-                    self.inspector_open = true;
+                    return false;
+                }
+                match outcome {
+                    Ok(view) => {
+                        self.inspection_notice = None;
+                        self.inspected_msg_status = Some(view);
+                    }
+                    Err(error) => {
+                        self.inspected_msg_status = None;
+                        self.inspection_notice = Some(error.message);
+                        if let Some(wait) = error.retry_after {
+                            self.apply_update(UiUpdate::maintenance(&backend, wait));
+                        }
+                    }
                 }
                 false
             }
+            UiUpdate::MessageResendFinished { backend, conv_id, msg_id, outcome } => {
+                if backend != self.backend_url { return false; }
+                if self.selected_conv_id.as_ref() == Some(&conv_id)
+                    && self.inspected_msg_id.as_ref() == Some(&msg_id)
+                {
+                    // A POST may have changed the attempt even if its response was lost.
+                    // Discard both a displayed receipt and any GET still in flight.
+                    self.clear_inspection();
+                    self.inspection_notice = Some(format!("旧轮次的回执已清除，请再点「状态」查询 {msg_id}。"));
+                }
+                match outcome {
+                    Ok(()) => self.push_toast(false, format!("已请求重发 ({msg_id})，送达以回执为准。")),
+                    Err(error) => {
+                        self.push_toast(true, error.message);
+                        if let Some(wait) = error.retry_after {
+                            self.apply_update(UiUpdate::maintenance(&backend, wait));
+                        }
+                    }
+                }
+                true
+            }
             UiUpdate::SendRecorded {
+                confirmation,
                 backend,
+                submitted_text,
+                submitted_reply,
                 submitted_from,
                 failed,
                 conversation_id,
@@ -1101,7 +1274,9 @@ impl PanelState {
                 }
                 self.sending_in_flight = false;
                 if !failed {
-                    self.drafts.remove(&draft_key);
+                    if let Some(key) = confirmation {
+                        key.confirm(&draft_key);
+                    }
                 }
                 if let Some(summary) = broadcast_summary {
                     self.broadcast_history.insert(0, summary);
@@ -1116,7 +1291,13 @@ impl PanelState {
                     .map(|target| self.draft_key(target))
                     .as_deref()
                     == Some(draft_key.as_str());
-                if still_on_same_target && self.selected_conv_id == submitted_from {
+                let same_composer = still_on_same_target && self.selected_conv_id == submitted_from;
+                let unchanged = self.drafts.get(&draft_key).is_none_or(|d| d == &submitted_text)
+                    && (!same_composer || self.selected_reply_to == submitted_reply);
+                if !failed && unchanged {
+                    self.drafts.remove(&draft_key);
+                }
+                if same_composer && unchanged {
                     // A kept draft still answers the same question; dropping the target would
                     // turn it into a new message or hide the observer composer.
                     if !failed {
@@ -1146,7 +1327,7 @@ impl PanelState {
                 }
                 if report.attempted == 0 {
                     self.push_toast(false, "当前没有待恢复的掉线会话");
-                } else if report.healed > 0 && report.results.iter().all(|r| r.ok) {
+                } else if report.healed == report.attempted && report.results.len() == report.attempted && report.results.iter().all(|r| r.ok) {
                     self.push_toast(
                         false,
                         format!("已恢复 {}/{} 个会话桥接", report.healed, report.attempted),
@@ -1193,8 +1374,25 @@ impl PanelState {
                 self.push_toast(false, message);
                 trigger_refresh
             }
+            UiUpdate::Maintenance { backend, retry_after, finished_send, finished_wake } => {
+                if backend != self.backend_url { return false; }
+                if finished_send { self.sending_in_flight = false; }
+                if let Some(target) = finished_wake { self.waking_sessions.remove(&target); }
+                self.connection_error = None;
+                let now = Instant::now();
+                let maintenance = self.maintenance.get_or_insert(Maintenance { since: now, next_read: None });
+                maintenance.next_read.get_or_insert(now + retry_after);
+                false
+            }
             UiUpdate::ConnectionError { backend, error } => {
                 if backend == self.backend_url {
+                    if let Some(m) = &mut self.maintenance {
+                        if m.since.elapsed() < Duration::from_secs(15) {
+                            m.next_read.get_or_insert(Instant::now() + Duration::from_secs(1));
+                            return false;
+                        }
+                    }
+                    self.maintenance = None;
                     self.connection_error = Some(error.clone());
                     self.push_toast(true, error);
                 }
@@ -1690,7 +1888,7 @@ mod tests {
                 selected_conv_id: Some(conv.into()),
                 ..RefreshRequest::initial("global")
             },
-            status,
+            status: Box::new(status),
             harnesses: vec![],
             sessions: vec![sample_session("1111aaaa", "claude", BridgeState::Online, 1)],
             conversations: vec![],
@@ -1944,6 +2142,9 @@ mod tests {
         // SendRecorded clears draft and locks the returned 1:1 conversationId!
         st.sending_in_flight = true;
         let need_refresh = st.apply_update(UiUpdate::SendRecorded {
+            confirmation: None,
+            submitted_text: "multi-line\nimportant prompt".into(),
+            submitted_reply: None,
             submitted_from: None,
             failed: false,
             backend: "http://127.0.0.1:4999".into(),
@@ -2084,6 +2285,9 @@ mod tests {
         st.select_session_node(Some("client-codex-other222".into()), "other222".into(), None);
         assert!(st.selected_conv_id.is_none());
         st.apply_update(UiUpdate::SendRecorded {
+            confirmation: None,
+            submitted_text: "draft while dropped".into(),
+            submitted_reply: None,
             submitted_from: None,
             failed: false,
             backend: "http://127.0.0.1:4999".into(),
@@ -2106,5 +2310,46 @@ mod tests {
             archived: true,
         });
         assert_eq!(st.selected_conversation_is_archived(), Some(true));
+    }
+
+    #[test]
+    fn ready_hash_and_capabilities_follow_the_fresh_snapshot_only() {
+        let mut st = PanelState::new("hub".into());
+        let mut first = snapshot_from("hub", "c");
+        if let UiUpdate::Snapshot { status, .. } = &mut first {
+            status.capabilities.push("heal".into());
+            status.hub_sha256 = Some("a".repeat(64));
+        }
+        assert!(!st.supports("gc") && !st.supports("heal"));
+        st.observe_ws(true);
+        st.apply_update(first);
+        assert!(st.supports("heal") && !st.supports("gc"));
+        assert_eq!(st.title_status(), "aaaaaaaa");
+        st.apply_update(UiUpdate::maintenance("hub", Duration::ZERO));
+        assert_eq!(st.title_status(), "maintenance");
+        assert!(!st.supports("heal") && st.live_hub_id().is_none());
+        assert_eq!(st.maintenance_delay(false), Some(Duration::ZERO));
+        assert_eq!(st.maintenance_delay(false), None);
+        assert_eq!(st.maintenance_delay(true), Some(Duration::ZERO)); // replaced stale read
+        st.apply_update(UiUpdate::ConnectionError { backend: "hub".into(), error: "reset".into() });
+        assert!(st.connection_error.is_none() && st.toast_queue.is_empty());
+        st.observe_ws(false);
+        st.observe_ws(true);
+        assert_eq!(st.title_status(), "maintenance");
+        let mut second = snapshot_from("hub", "c");
+        if let UiUpdate::Snapshot { status, .. } = &mut second {
+            status.capabilities.push("gc".into());
+            status.hub_sha256 = Some("b".repeat(64));
+        }
+        st.apply_update(second);
+        assert!(st.supports("gc") && !st.supports("heal"));
+        assert_eq!(st.title_status(), "bbbbbbbb");
+        st.observe_ws(false);
+        st.observe_ws(true);
+        assert_eq!(st.title_status(), "reconnecting");
+        assert!(!st.supports("gc"));
+        st.apply_update(snapshot_from("hub", "c")); // legacy Hub advertises neither
+        assert!(!st.supports("gc") && !st.supports("heal"));
+        assert_eq!(st.title_status(), "connected");
     }
 }

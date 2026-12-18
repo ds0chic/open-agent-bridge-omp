@@ -25,6 +25,7 @@ pub fn peer_router(state: Arc<AppState>) -> Router {
             "/api/v1/peer/messages/{cid}/{mid}/status",
             get(handle_peer_message_status),
         )
+        .layer(middleware::from_fn_with_state(state.clone(), crate::admission))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             tailscale_peers_only,

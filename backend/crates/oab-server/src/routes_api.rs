@@ -1,12 +1,11 @@
+use crate::state::submissions::client_key;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use oab_protocol::api::{
-    ConnectorSetupRequest, MetadataUpdateRequest, ReplyRequest, SendRequest,
-};
+use oab_protocol::api::{ConnectorSetupRequest, MetadataUpdateRequest, ReplyRequest, SendRequest};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -16,13 +15,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/v1/status", get(handle_status))
         .route("/api/v1/peers", get(handle_list_peers))
         .route("/api/v1/harnesses", get(handle_list_harnesses))
-        .route(
-            "/api/v1/harnesses/{id}/setup",
-            post(handle_setup_harness),
-        )
+        .route("/api/v1/harnesses/{id}/setup", post(handle_setup_harness))
         .route("/api/v1/sessions", get(handle_list_sessions))
         .route("/api/v1/sessions/wake", post(handle_wake_session))
-        .route("/api/v1/sessions/{agent}/inbox", get(handle_dsh_inbox).post(handle_dsh_read))
+        .route(
+            "/api/v1/sessions/{agent}/inbox",
+            get(handle_dsh_inbox).post(handle_dsh_read),
+        )
         .route("/api/v1/sessions/metadata", post(handle_update_metadata))
         .route("/api/v1/sessions/{target}", delete(handle_remove_session))
         .route("/api/v1/send", post(handle_send))
@@ -39,13 +38,11 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/v1/conversations/{id}/revive",
             post(handle_revive_conv),
         )
-        .route("/api/v1/shutdown", post(handle_shutdown))
         // V2 legacy aliases for smooth cutover
         .route("/v2/discover", get(handle_list_sessions))
         .route("/v2/send", post(handle_send))
         .route("/v2/heal", post(handle_heal))
         .route("/v2/gc", post(handle_gc))
-        .route("/v2/shutdown", post(handle_shutdown))
 }
 
 #[derive(Deserialize)]
@@ -60,15 +57,30 @@ struct DshReadRequest {
     conversation_id: Option<String>,
 }
 
-async fn handle_dsh_inbox(State(state): State<Arc<AppState>>, Path(agent): Path<String>, Query(q): Query<DshInboxQuery>) -> Response {
-    match state.store.dsh_unread(&q.identity, &agent, q.pending.unwrap_or(true)) {
+async fn handle_dsh_inbox(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+    Query(q): Query<DshInboxQuery>,
+) -> Response {
+    match state
+        .db(move |db| db.dsh_unread(&q.identity, &agent, q.pending.unwrap_or(true)))
+        .await
+    {
         Ok(messages) => Json(messages).into_response(),
         Err(error) => internal(error),
     }
 }
 
-async fn handle_dsh_read(State(state): State<Arc<AppState>>, Path(agent): Path<String>, Query(q): Query<DshInboxQuery>, Json(req): Json<DshReadRequest>) -> Response {
-    match state.store.mark_dsh_read(&q.identity, &agent, req.conversation_id.as_deref()) {
+async fn handle_dsh_read(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+    Query(q): Query<DshInboxQuery>,
+    Json(req): Json<DshReadRequest>,
+) -> Response {
+    match state
+        .db(move |db| db.mark_dsh_read(&q.identity, &agent, req.conversation_id.as_deref()))
+        .await
+    {
         Ok(marked) => Json(json!({ "marked": marked })).into_response(),
         Err(error) => internal(error),
     }
@@ -165,7 +177,11 @@ async fn handle_wake_session(
     Json(req): Json<oab_protocol::api::WakeRequest>,
 ) -> Response {
     if !crate::local_wake_allowed(addr, &headers) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"Wake requires a direct local connection."}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Wake requires a direct local connection."})),
+        )
+            .into_response();
     }
     match state.wake_session(req, None).await {
         Ok(answer) => Json(answer).into_response(),
@@ -212,7 +228,9 @@ async fn handle_list_sessions(
                     .as_deref()
                     .is_some_and(|r| r.to_lowercase().contains(&low))
                 || s.pid.is_some_and(|p| p.to_string() == low)
-                || s.native_session_id.as_deref().is_some_and(|id| id.to_lowercase().contains(&low))
+                || s.native_session_id
+                    .as_deref()
+                    .is_some_and(|id| id.to_lowercase().contains(&low))
                 || s.agent_id
                     .as_deref()
                     .is_some_and(|a| a.to_lowercase().contains(&low))
@@ -256,13 +274,66 @@ struct SubmissionQuery {
     include_receipt: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Envelope<T> {
+    #[serde(default)]
+    client_message_id: Option<serde_json::Value>,
+    #[serde(flatten)]
+    args: T,
+}
+
+async fn authorize_submission(
+    state: &AppState,
+    headers: &HeaderMap,
+    supplied: Option<&serde_json::Value>,
+    actor: &mut Option<String>,
+    identity: &mut Option<String>,
+) -> Result<Option<String>, StatusCode> {
+    let auth = state.authenticate(headers).await?;
+    state.bind_actor(auth.as_ref(), actor, identity).await?;
+    client_key(headers, supplied)
+}
+
 async fn handle_send(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SubmissionQuery>,
-    Json(req): Json<SendRequest>,
+    headers: HeaderMap,
+    Json(body): Json<Envelope<SendRequest>>,
 ) -> Response {
-    match state.submit_send(req).await {
-        Ok(outcome) => (StatusCode::CREATED, Json(outcome.into_json(query.include_receipt))).into_response(),
+    let mut req = body.args;
+    let key =
+        match authorize_submission(
+            &state,
+            &headers,
+            body.client_message_id.as_ref(),
+            &mut req.from_agent_id,
+            &mut req.identity,
+        )
+        .await
+        {
+            Ok(k) => k,
+            Err(code) => return (
+                code,
+                Json(json!({"error":"invalid request identity, session token or clientMessageId"})),
+            )
+                .into_response(),
+        };
+    let request = key.map(|client_message_id| oab_store::ClientRequest {
+        identity: req.identity.clone().unwrap_or_else(|| "global".into()),
+        actor_id: req
+            .from_agent_id
+            .clone()
+            .unwrap_or_else(|| "oab-panel".into()),
+        client_message_id,
+        intent: json!({"operation":"send","request":req}),
+    });
+    match state.submit_send_once(req, request).await {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            Json(outcome.response_json(&state, query.include_receipt).await),
+        )
+            .into_response(),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
     }
 }
@@ -270,19 +341,55 @@ async fn handle_send(
 async fn handle_reply(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SubmissionQuery>,
-    Json(req): Json<ReplyRequest>,
+    headers: HeaderMap,
+    Json(body): Json<Envelope<ReplyRequest>>,
 ) -> Response {
-    match state.submit_reply(req).await {
-        Ok(outcome) => (StatusCode::CREATED, Json(outcome.into_json(query.include_receipt))).into_response(),
+    let mut req = body.args;
+    let key =
+        match authorize_submission(
+            &state,
+            &headers,
+            body.client_message_id.as_ref(),
+            &mut req.from_agent_id,
+            &mut req.identity,
+        )
+        .await
+        {
+            Ok(k) => k,
+            Err(code) => return (
+                code,
+                Json(json!({"error":"invalid request identity, session token or clientMessageId"})),
+            )
+                .into_response(),
+        };
+    let request = key.map(|client_message_id| oab_store::ClientRequest {
+        identity: req.identity.clone().unwrap_or_else(|| "global".into()),
+        actor_id: req
+            .from_agent_id
+            .clone()
+            .unwrap_or_else(|| "oab-panel".into()),
+        client_message_id,
+        intent: json!({"operation":"reply","request":req}),
+    });
+    match state.submit_reply_once(req, request).await {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            Json(outcome.response_json(&state, query.include_receipt).await),
+        )
+            .into_response(),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
     }
 }
 
-async fn handle_heal(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<HealReq>,
-) -> Response {
+async fn handle_heal(State(state): State<Arc<AppState>>, Json(req): Json<HealReq>) -> Response {
     let identity = req.identity.as_deref().unwrap_or("global");
+    if state.registered_only() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"heal is unavailable on this profile"})),
+        )
+            .into_response();
+    }
     let all = req.all.unwrap_or(req.target.is_none());
     let gc = req.gc.unwrap_or(false);
     let (report, gc_report) = match state
@@ -310,7 +417,14 @@ async fn handle_gc(
     Query(q): Query<IdentityQuery>,
 ) -> impl IntoResponse {
     let identity = q.identity.as_deref().unwrap_or("global");
-    Json(state.run_gc(identity).await)
+    if state.registered_only() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"gc is unavailable on this profile"})),
+        )
+            .into_response();
+    }
+    Json(state.run_gc(identity).await).into_response()
 }
 
 fn internal(e: anyhow::Error) -> Response {
@@ -333,8 +447,17 @@ async fn handle_list_conversations(
     let pending_only = q.pending.as_deref() == Some("true");
     let include_suppressed = q.include_suppressed.as_deref() == Some("true");
     let identity = q.identity.as_deref().unwrap_or("global");
-    match state.store.conversation_page(Some(identity), q.agent_id.as_deref(), pending_only, include_suppressed,
-        q.limit.unwrap_or(50).min(200), q.offset.unwrap_or(0)) {
+    match state
+        .page(
+            Some(identity),
+            q.agent_id.as_deref(),
+            pending_only,
+            include_suppressed,
+            q.limit.unwrap_or(50).min(200),
+            q.offset.unwrap_or(0),
+        )
+        .await
+    {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal(e),
     }
@@ -347,7 +470,10 @@ async fn handle_get_conversation(
 ) -> Response {
     let include_suppressed = q.include_suppressed.as_deref() == Some("true");
     let identity = q.identity.as_deref().unwrap_or("global");
-    match state.conversation_in(&id, Some(identity), include_suppressed) {
+    match state
+        .conversation_in(&id, Some(identity), include_suppressed)
+        .await
+    {
         Ok(Some(snap)) => Json(snap).into_response(),
         Ok(None) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -360,7 +486,10 @@ async fn handle_suppress_conv(
     Query(q): Query<ConvQuery>,
 ) -> Response {
     let identity = q.identity.as_deref().unwrap_or("global");
-    match state.set_conversation_archived(&id, Some(identity), true) {
+    match state
+        .set_conversation_archived(&id, Some(identity), true)
+        .await
+    {
         Ok(true) => Json(json!({ "suppressed": true })).into_response(),
         Ok(false) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -373,14 +502,12 @@ async fn handle_revive_conv(
     Query(q): Query<ConvQuery>,
 ) -> Response {
     let identity = q.identity.as_deref().unwrap_or("global");
-    match state.set_conversation_archived(&id, Some(identity), false) {
+    match state
+        .set_conversation_archived(&id, Some(identity), false)
+        .await
+    {
         Ok(true) => Json(json!({ "revived": true })).into_response(),
         Ok(false) => not_found("Conversation not suppressed"),
         Err(e) => internal(e),
     }
-}
-
-async fn handle_shutdown(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let _ = state.shutdown_tx.send(());
-    Json(json!({ "shuttingDown": true }))
 }

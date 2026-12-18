@@ -11,10 +11,12 @@ import socket
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, mock_open, patch
 import threading
 
-import relay
+# Never read a developer's live relay.json when running the suite.
+with patch("builtins.open", mock_open(read_data='{"vps":"example.invalid","oab":"fixtures/oab-server.exe","oabPort":52371,"profile":"dev"}')):
+    import relay
 
 
 def free_port():
@@ -210,6 +212,103 @@ class DetachTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class RegistryTests(unittest.TestCase):
+    def test_nondefault_never_inherits_default_port(self):
+        self.assertEqual(relay.registry_endpoint({}), ("default", 4999))
+        self.assertEqual(relay.registry_endpoint({"port": 52371, "profile": "DEV"}), ("dev", 52371))
+        for cfg in [{"profile": "dev"}, {"oabPort": True}, {"port": "4999"}, {"port": 0},
+                    {"port": 65536}, {"port": 52371, "oabPort": 4999}, {"profile": "../x"}, {"profile": "CON"}]:
+            with self.assertRaises(ValueError):
+                relay.registry_endpoint(cfg)
+
+    def test_health_goes_direct_and_checks_profile(self):
+        import io
+        import urllib.request
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in relay.LOCAL_HTTP.handlers))
+        ok = b'{"product":"open-agent-bridge","protocolMajor":2,"status":"ok","hub":{"protocol":4,"profile":"dev","port":52371}}'
+        with patch.object(relay.LOCAL_HTTP, "open", side_effect=[io.BytesIO(ok), io.BytesIO(ok.replace(b"dev", b"wrong"))]) as op:
+            relay.registry_health()
+            request = op.call_args.args[0]
+            self.assertEqual(request.full_url, "http://127.0.0.1:52371/health")
+            self.assertEqual(request.get_header("X-oab-profile"), "dev")
+            self.assertEqual(op.call_args.kwargs["timeout"], 2)
+            with self.assertRaisesRegex(ValueError, "profile"):
+                relay.registry_health()
+
+    def test_direct_health_over_a_real_loopback_socket_with_proxy_enabled(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json
+
+        seen = []
+
+        class Stub(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("X-OAB-Profile")))
+                data = json.dumps({"product": "open-agent-bridge", "protocolMajor": 2,
+                                   "status": "ok", "hub": {"protocol": 4, "profile": "dev",
+                                   "port": self.server.server_port}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Stub) as server:
+            server.timeout = 3
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            with patch.object(relay, "REGISTRY_PORT", server.server_port), patch.dict(os.environ, {
+                    "HTTP_PROXY": "http://127.0.0.1:10808", "http_proxy": "http://127.0.0.1:10808",
+                    "NO_PROXY": "", "no_proxy": ""}):
+                relay.registry_health()
+            thread.join(timeout=4)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(seen, [("/health", "dev")])
+
+    def test_busy_or_foreign_hub_never_spawns(self):
+        for error in [ValueError("profile mismatch"), TimeoutError(), relay.urllib.error.HTTPError(
+                "http://127.0.0.1:52371/health", 503, "draining", {}, None)]:
+            with patch.object(relay, "registry_health", side_effect=error), patch.object(relay, "log"), \
+                 patch.object(relay.subprocess, "run") as run:
+                relay.ensure_registry()
+                run.assert_not_called()
+
+    def test_busy_transport_is_left_to_its_owner(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            with patch.object(relay, "BRIDGE_PORT", occupied.getsockname()[1]), \
+                    patch.object(relay.subprocess, "run") as run:
+                self.assertFalse(relay.bridge_port_free())
+                run.assert_not_called()
+
+    def test_window_job_never_becomes_a_hub_owner(self):
+        refused = relay.urllib.error.URLError(ConnectionRefusedError())
+        with patch.object(relay, "registry_health", side_effect=refused), patch.object(relay, "log"), \
+                patch.object(relay, "in_job", return_value=True), patch.object(relay.subprocess, "run") as run:
+            relay.ensure_registry()
+            run.assert_not_called()
+
+    def test_refusal_calls_cli_once_and_rechecks(self):
+        refused = relay.urllib.error.URLError(ConnectionRefusedError())
+        with patch.object(relay, "registry_health", side_effect=[refused, None]) as health, \
+             patch.object(relay, "in_job", return_value=False), \
+             patch("builtins.open", mock_open()), patch.object(relay.os.path, "isfile", return_value=True), \
+             patch.dict(os.environ, {"OAB_PORT": "4999", "OAB_DB": "wrong"}), \
+             patch.object(relay.subprocess, "run", return_value=MagicMock(returncode=0)) as run:
+            relay.ensure_registry()
+            self.assertEqual(health.call_count, 2)
+            self.assertEqual(run.call_count, 1)
+            args = run.call_args.args[0]
+            self.assertEqual(os.path.basename(args[0]), "oab.exe")
+            self.assertEqual(args[1:], ["up", "--profile", "dev", "--port", "52371", "--no-migrate"])
+            self.assertNotIn("OAB_DB", run.call_args.kwargs["env"])
+            self.assertNotIn("OAB_PORT", run.call_args.kwargs["env"])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows PowerShell only")
 class PowershellTests(unittest.TestCase):
     def test_absolute_powershell_runs_without_path(self):
         env = {k: v for k, v in os.environ.items() if k.upper() != "PATH"}

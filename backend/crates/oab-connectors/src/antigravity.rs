@@ -315,18 +315,15 @@ async fn ls_rpc_with_timeout(
     body: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::shared_local_client(false).map_err(|e| e.to_string())?;
     let endpoint = format!("{}/{LS_SERVICE}/{method}", url.trim_end_matches('/'));
-    let mut req = client.post(endpoint).json(&body);
+    let mut req = client.post(endpoint).timeout(timeout).json(&body);
     if !csrf.is_empty() {
         req = req.header("x-codeium-csrf-token", csrf);
     }
     let res = req.send().await.map_err(|e| e.to_string())?;
     let status = res.status();
-    let text = res.text().await.unwrap_or_default();
+    let text = res.text().await.map_err(|e| format!("{method} reply interrupted: {e}"))?;
     if !status.is_success() {
         let preview: String = text.chars().take(200).collect();
         return Err(format!("{method} → HTTP {status}: {preview}"));
@@ -392,9 +389,14 @@ pub async fn send_user_cascade_message(
     }
     body.insert("messageOrigin".into(), Value::String("AGENT_MESSAGE_ORIGIN_SDK_EXECUTABLE".into()));
     body.insert("deliveryStrategy".into(), Value::String("MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE".into()));
-    ls_rpc(url, csrf, "SendUserCascadeMessage", Value::Object(body))
-        .await
-        .map(|_| ())
+    let response = ls_rpc(url, csrf, "SendUserCascadeMessage", Value::Object(body)).await?;
+    if !response.is_object() || !response["error"].is_null() || response["ok"] == false
+        || response["success"] == false
+        || response.get("cascadeId").is_some_and(|id| id.as_str() != Some(cascade_id))
+    {
+        return Err("SendUserCascadeMessage did not confirm the original cascade".into());
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -525,11 +527,12 @@ impl HarnessConnector for AntigravityConnector {
                 Ok(()) => DeliveryOutcome {
                     ok: true,
                     kind: PipeOutcomeKind::Accepted,
-                    detail: "started a turn in the live Antigravity conversation".into(),
+                    detail: "Antigravity accepted the turn for delivery when idle".into(),
                 },
                 Err(e) => DeliveryOutcome {
                     ok: false,
-                    kind: PipeOutcomeKind::PreNative,
+                    // SendUserCascadeMessage can have mutated the LS before its reply failed.
+                    kind: PipeOutcomeKind::Unknown,
                     detail: format!("Antigravity language server: {e}"),
                 },
             }
@@ -765,7 +768,7 @@ impl HarnessConnector for AntigravityConnector {
         oab_bin: &Path,
         connectors_dir: Option<&Path>,
     ) -> Result<ConnectorSetupResponse> {
-        let identity = req.identity.as_deref().unwrap_or("global");
+        let identity = req.identity.as_deref();
         // Project-scoped setup (used by tests or workspace configs) never touches ~/.gemini/config!
         if let Some(proj) = req.project_path.as_deref().filter(|s| !s.trim().is_empty()) {
             let mcp_path = PathBuf::from(proj).join(".gemini").join("mcp_config.json");
@@ -795,21 +798,29 @@ impl HarnessConnector for AntigravityConnector {
         }
 
         if req.desktop != Some(true) {
-            let mut cmd = std::process::Command::new("agy");
-            cmd.args(["plugin", "install", &plugin_src.display().to_string()]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let status = cmd.status()?;
-            if !status.success() {
-                anyhow::bail!("`agy plugin install` failed (pass desktop=true for Antigravity Desktop 2.0)");
-            }
+            // Some CLI versions link the plugin source rather than copying
+            // it. Keep the rendered, profile-specific copy across setup runs.
+            let installed = publish_plugin(
+                &oab_sys::hub::profile_dir().join("plugins"),
+                &plugin_src, oab_bin, identity, req.backend_url.as_deref(),
+                |installed| {
+                    let mut cmd = std::process::Command::new("agy");
+                    cmd.args(["plugin", "install"]).arg(installed);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x08000000);
+                    }
+                    if !cmd.status()?.success() {
+                        anyhow::bail!("`agy plugin install` failed (pass desktop=true for Antigravity Desktop 2.0)");
+                    }
+                    Ok(())
+                },
+            )?;
             return Ok(ConnectorSetupResponse {
                 ok: true,
                 harness: "antigravity".into(),
-                written_paths: vec![],
+                written_paths: vec![installed.display().to_string()],
                 detail: "已通过 `agy plugin install` 安装插件".into(),
             });
         }
@@ -827,17 +838,16 @@ impl HarnessConnector for AntigravityConnector {
 
 #[cfg(test)]
 pub(crate) fn install_desktop(config_dir: &Path, source: &Path, bin: &Path, identity: &str) -> Result<ConnectorSetupResponse> {
-    install_desktop_with_url(config_dir, source, bin, identity, None)
+    install_desktop_with_url(config_dir, source, bin, Some(identity), None)
 }
 
 pub(crate) fn install_desktop_with_url(
     config_dir: &Path,
     source: &Path,
     bin: &Path,
-    identity: &str,
+    identity: Option<&str>,
     backend_url: Option<&str>,
 ) -> Result<ConnectorSetupResponse> {
-    crate::config_edit::check_identity(identity)?;
     let config_path = config_dir.join("config.json");
     let mut config = crate::config_edit::read_json_object(&config_path)?;
     let plugins = config.entry("plugins").or_insert_with(|| json!({})).as_object_mut()
@@ -846,9 +856,32 @@ pub(crate) fn install_desktop_with_url(
         .ok_or_else(|| anyhow::anyhow!("{}: `plugins.oab` is not an object", config_path.display()))?;
     entry.insert("enabled".into(), Value::Bool(true));
 
-    let parent = config_dir.join("plugins");
-    std::fs::create_dir_all(&parent)?;
-    let staging = tempfile::Builder::new().prefix(".oab-install-").tempdir_in(&parent)?;
+    let installed = publish_plugin(
+        &config_dir.join("plugins"), source, bin, identity, backend_url,
+        |_| crate::config_edit::write_json_object(&config_path, config),
+    )?;
+    Ok(ConnectorSetupResponse {
+        ok: true,
+        harness: "antigravity".into(),
+        written_paths: vec![installed.display().to_string(), config_path.display().to_string()],
+        detail: format!("已安装 Antigravity Desktop 插件到 {}", installed.display()),
+    })
+}
+
+fn publish_plugin(
+    parent: &Path, source: &Path, bin: &Path, identity: Option<&str>, backend_url: Option<&str>,
+    activate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    if let Some(identity) = identity { crate::config_edit::check_identity(identity)?; }
+    if let Some(url) = backend_url.map(str::trim).filter(|s| !s.is_empty()) {
+        // A command hook is a shell string, unlike the MCP argv array.
+        let parsed = reqwest::Url::parse(url)?;
+        anyhow::ensure!(matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+            && url.bytes().all(|b| b.is_ascii_alphanumeric() || b".:_-/[]".contains(&b)),
+            "Antigravity hooks require a plain HTTP(S) Hub URL");
+    }
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new().prefix(".oab-install-").tempdir_in(parent)?;
     let next = staging.path().join("new");
     let previous = staging.path().join("previous");
     let installed = parent.join("oab");
@@ -856,13 +889,20 @@ pub(crate) fn install_desktop_with_url(
     let args = crate::config_edit::mcp_start_args(identity, backend_url);
     let server = json!({"command": bin, "args": args});
     crate::config_edit::upsert_json_mcp_server(&next.join("mcp_config.json"), "open-agent-bridge", server)?;
+    let identity_arg = match identity {
+        Some(id) if id.starts_with('-') => format!(" --identity={id}"),
+        Some(id) => format!(" --identity {id}"),
+        None => String::new(),
+    };
+    let profile = oab_sys::hub::profile_name();
+    let profile_arg = if profile == "default" { String::new() } else { format!(" --profile={profile}") };
     let url_arg = backend_url
         .map(str::trim)
-        .filter(|u| !u.is_empty() && u.trim_end_matches('/') != oab_protocol::DEFAULT_BACKEND_URL)
+        .filter(|u| !u.is_empty() && (profile != "default" || u.trim_end_matches('/') != oab_protocol::DEFAULT_BACKEND_URL))
         .map(|u| format!(" --backend-url \"{u}\""))
         .unwrap_or_default();
     let hook = |sub: &str| json!([{"type":"command", "timeout":10,
-        "command": format!("\"{}\" antigravity {sub} --identity {identity}{url_arg}", bin.display())}]);
+        "command": format!("\"{}\" antigravity {sub}{identity_arg}{profile_arg}{url_arg}", bin.display())}]);
     let hooks = json!({"open-agent-bridge": {"SessionStart": hook("hook-session-start"), "Stop": hook("hook-stop")}});
     std::fs::write(next.join("hooks.json"), serde_json::to_string_pretty(&hooks)? + "\n")?;
 
@@ -872,7 +912,7 @@ pub(crate) fn install_desktop_with_url(
     let result = (|| -> Result<()> {
         std::fs::rename(&next, &installed)?;
         published = true;
-        crate::config_edit::write_json_object(&config_path, config)
+        activate(&installed)
     })();
     if let Err(error) = result {
         let restore = (|| -> std::io::Result<()> {
@@ -885,10 +925,5 @@ pub(crate) fn install_desktop_with_url(
         }
         return Err(error);
     }
-    Ok(ConnectorSetupResponse {
-        ok: true,
-        harness: "antigravity".into(),
-        written_paths: vec![installed.display().to_string(), config_path.display().to_string()],
-        detail: format!("已安装 Antigravity Desktop 插件到 {}", installed.display()),
-    })
+    Ok(installed)
 }

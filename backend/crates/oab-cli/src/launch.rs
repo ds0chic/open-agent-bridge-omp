@@ -253,6 +253,7 @@ async fn registrations(
 ) -> Result<Vec<RegistryEntry>> {
     let request = client
         .get(format!("{base}/agents"))
+        .timeout(Duration::from_secs(2))
         .query(&[("identity", scope)]);
     let request = if ws_only {
         request.query(&[("transport", "ws")])
@@ -283,7 +284,7 @@ pub(crate) async fn run(adapter: Adapter, scope: String, isolated: bool) -> Resu
     let cwd = std::env::current_dir()?.canonicalize()?;
     let dirs = executable_dirs(&cwd);
     let path = find_executable(adapter.id(), &dirs)?;
-    let base = loopback_base(&oab_protocol::default_backend_url())?;
+    let base = loopback_base(&crate::hub::backend_url(None)?)?;
     ensure!(!scope.trim().is_empty(), "OAB identity cannot be empty");
     let client = local_http_client()?;
     ensure!(
@@ -301,6 +302,7 @@ pub(crate) async fn run(adapter: Adapter, scope: String, isolated: bool) -> Resu
         command
             .env("PATH", &path_env)
             .env("OAB_BACKEND_URL", &base)
+            .env("OAB_PROFILE", oab_sys::hub::profile_name())
             .env("AGENT_BRIDGE_REGISTRY_URL", &base)
             .env("AGENT_BRIDGE_IDENTITY", &scope)
             .env_remove("GROK_SESSION_ID")
@@ -377,11 +379,7 @@ pub(crate) async fn run(adapter: Adapter, scope: String, isolated: bool) -> Resu
 }
 
 pub(crate) fn local_http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()?)
+    oab_connectors::local_http_client()
 }
 
 #[allow(clippy::too_many_arguments)]

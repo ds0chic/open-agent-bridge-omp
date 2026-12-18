@@ -11,12 +11,15 @@ use oab_protocol::api::{BridgeState, ConnectorSetupRequest, DiscoveredSession, P
 use oab_sys::proc_tree::ProcessSnapshot;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
+#[cfg(windows)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(windows)]
 use uuid::Uuid;
 
 #[cfg(windows)]
 #[tokio::test]
-async fn claude_omp_opencode_pipe_delivery_works() {
+async fn claude_opencode_pipe_delivery_works() {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let claude_pipe = format!(r"\\.\pipe\oab-conn-claude-{}", Uuid::new_v4());
@@ -35,7 +38,8 @@ async fn claude_omp_opencode_pipe_delivery_works() {
     assert!(res.ok);
     srv_task.await.unwrap();
 
-    for (cid, pipe_prefix) in [("omp", "oab-conn-omp-"), ("opencode", "oab-conn-oc-")] {
+    {
+        let pipe_prefix = "oab-conn-oc-";
         let pipe = format!(r"\\.\pipe\{pipe_prefix}{}", Uuid::new_v4());
         let srv = ServerOptions::new().first_pipe_instance(true).create(&pipe).unwrap();
         let t = tokio::spawn(async move {
@@ -44,15 +48,13 @@ async fn claude_omp_opencode_pipe_delivery_works() {
             let mut lines = BufReader::new(r).lines();
             let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req["type"], "user");
-            w.write_all(b"{\"type\":\"ack\",\"id\":\"m2\",\"ok\":true}\n").await.unwrap();
+            assert_eq!(req["sessionId"], "s-1");
+            let reply = json!({"type":"ack","id":"m2","sessionId":"s-1","ok":true});
+            w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             w.flush().await.unwrap();
         });
         let ep = DeliveryEndpoint::HostInboxPipe { owner: oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap(), pipe, session_id: "s-1".into() };
-        let r = if cid == "omp" {
-            OmpConnector.deliver_turn(&ep, "m2", "hi").await
-        } else {
-            OpenCodeConnector.deliver_turn(&ep, "m2", "hi").await
-        };
+        let r = OpenCodeConnector.deliver_turn(&ep, "m2", "hi").await;
         assert!(r.ok);
         t.await.unwrap();
     }
@@ -105,7 +107,9 @@ async fn antigravity_codex_and_grok_delivery_work() {
             let reply = match method {
                 "initialize" => json!({ "id": id, "result": {} }),
                 "thread/read" => json!({ "id": id, "result": { "thread": { "id": "t1", "status": { "type": "idle" } } } }),
-                _ => json!({ "id": id, "result": { "turnId": "1" } }),
+                _ => json!({ "id": id, "result": {
+                    "turn": { "id": "1", "status": "inProgress", "items": [], "error": null }
+                } }),
             };
             ws.send(tokio_tungstenite::tungstenite::Message::Text(reply.to_string().into())).await.unwrap();
             if method == "turn/start" { break; }
@@ -114,7 +118,7 @@ async fn antigravity_codex_and_grok_delivery_work() {
     let res_cdx = CodexConnector
         .deliver_turn(&DeliveryEndpoint::CodexWs { owner: oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap(), ws_url: format!("ws://{ws_addr}"), thread_id: "t1".into() }, "m4", "hi codex")
         .await;
-    assert!(res_cdx.ok);
+    assert!(res_cdx.ok && res_cdx.kind == PipeOutcomeKind::Accepted);
     ws_srv.await.unwrap();
 
     let script = "const rl = require('readline').createInterface({ input: process.stdin }); rl.on('line', l => { const m = JSON.parse(l); if (m.id) process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:m.id, result:{} })+'\\n'); });";
@@ -147,7 +151,8 @@ async fn recycled_pid_sidecars_and_selector_and_project_setup_work() {
     };
     let reg = ConnectorRegistry::new();
     assert!(reg.discover_all(&snap).await.is_empty());
-    assert_eq!(reg.gc_all(&snap).len(), 2);
+    assert_eq!(reg.gc_all(&snap).len(), 1);
+    assert!(run_dir.join("omp-session-14792.json").exists(), "V4 must not mutate old OMP state");
 
     // Project-scoped setup test (isolated to tempdir)
     let proj = dir.path().join("proj");
@@ -234,24 +239,10 @@ fn rc1_selector_resolves_only_exact_ids() {
     }
 }
 
-/// RC-3 (OPUS-15): without a native session id OMP heal fails instead of inventing
-/// `omp-pid-<pid>`.
-#[cfg(windows)]
+/// A PID (even one with a legacy endpoint) never creates an OMP route.
 #[tokio::test]
-async fn rc3_omp_heal_without_native_session_id_fails() {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let short = format!("oab-rc3-omp-{}", Uuid::new_v4());
-    let pipe = format!(r"\\.\pipe\{short}");
-    let srv = ServerOptions::new().first_pipe_instance(true).create(&pipe).unwrap();
-    let host = tokio::spawn(async move {
-        srv.connect().await.unwrap();
-        let (r, mut w) = tokio::io::split(srv);
-        let mut lines = BufReader::new(r).lines();
-        let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(req["type"], "rebind");
-        w.write_all(b"{\"type\":\"ack\",\"ok\":true}\n").await.unwrap();
-        w.flush().await.unwrap();
-    });
+async fn omp_never_mounts_a_surrogate_from_a_process_or_legacy_endpoint() {
+    let short = "unused-legacy-omp".to_string();
     let pid = std::process::id();
     let dir = tempfile::tempdir().unwrap();
     let snap = SystemSnapshot {
@@ -282,7 +273,7 @@ async fn rc3_omp_heal_without_native_session_id_fails() {
         bridge_state: BridgeState::DroppedRecoverable,
         healable: true,
         heal_reason: None,
-        endpoint_hint: Some(pipe.clone()),
+        endpoint_hint: Some("unused-legacy-omp".into()),
         sidecar_path: None,
         ws_connected: false,
         healthy: false,
@@ -290,11 +281,15 @@ async fn rc3_omp_heal_without_native_session_id_fails() {
         peer_display_name: None,
     };
     let plan = OmpConnector.heal(&target, &snap).await;
-    host.await.unwrap();
-    match plan {
-        crate::HealPlan::Failed { detail } => assert!(detail.contains("native session id"), "{detail}"),
-        other => panic!("OMP heal without a native session id must fail, got {other:?}"),
-    }
+    assert!(matches!(plan, crate::HealPlan::Failed { .. }));
+    assert!(OmpConnector.discover_local(&snap).await.is_empty());
+    let ep = DeliveryEndpoint::HostInboxPipe {
+        owner: oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap(),
+        pipe: "unused-legacy-omp".into(),
+        session_id: "old".into(),
+    };
+    let res = OmpConnector.deliver_turn(&ep, "m2", "hi").await;
+    assert!(!res.ok && res.kind == PipeOutcomeKind::PreNative);
 }
 
 // ---------------------------------------------------------------- RC-8 (tempdir only)
@@ -498,10 +493,10 @@ fn r4_ast_10_setup_persists_explicit_backend_url_and_identity() {
     OpenCodeConnector.setup(&req, bin, Some(&cdir)).unwrap();
 
     let omp_mcp: Value = serde_json::from_str(&std::fs::read_to_string(proj.join(".omp/mcp.json")).unwrap()).unwrap();
-    assert_eq!(
-        omp_mcp["mcpServers"]["open-agent-bridge"]["args"],
-        json!(["mcp", "start", "--identity", "team-r4", "--backend-url", custom_url])
-    );
+    let entry = &omp_mcp["mcpServers"]["open-agent-bridge"];
+    assert_eq!(entry["url"], format!("{custom_url}/mcp"));
+    assert_eq!(entry["headers"]["X-OAB-Identity"], "team-r4");
+    assert!(entry.get("command").is_none());
     let claude_mcp: Value = serde_json::from_str(&std::fs::read_to_string(proj.join(".mcp.json")).unwrap()).unwrap();
     assert_eq!(
         claude_mcp["mcpServers"]["open-agent-bridge"]["args"],
@@ -540,17 +535,22 @@ fn omp_setup_disables_the_native_duplicate_and_preserves_other_config() {
     let entry = &got["mcpServers"]["open-agent-bridge"];
     assert_eq!(entry["enabled"], json!(false));
     assert_eq!(entry["disabled"], json!(true));
-    assert_eq!(entry["args"], json!(["mcp", "start", "--identity", "team-a"]));
+    assert_eq!(entry["type"], "http");
+    assert_eq!(entry["url"], "http://127.0.0.1:4999/mcp");
+    assert_eq!(entry["headers"]["X-OAB-Identity"], "team-a");
+    assert_eq!(entry["headers"]["X-OAB-Profile"], "default");
+    for field in ["command", "args", "env"] {
+        assert!(entry.get(field).is_none(), "unexpected {field}: {entry}");
+    }
     assert_eq!(got["enabledServers"], old["enabledServers"]);
     assert_eq!(got["disabledServers"], old["disabledServers"]);
     assert_eq!(got["mcpServers"]["other"], old["mcpServers"]["other"]);
-    if cfg!(windows) {
-        assert_eq!(entry["env"]["OAB_OMP_PARENT_OWNER"], json!(bin.display().to_string()));
-    } else {
-        assert!(entry.get("env").is_none());
-    }
     OmpConnector.setup(&req, &bin, Some(&cdir)).unwrap();
     assert_eq!(std::fs::read(&conf).unwrap(), written);
+    let runtime_identity = ConnectorSetupRequest { identity: None, ..req };
+    OmpConnector.setup(&runtime_identity, &bin, Some(&cdir)).unwrap();
+    let updated: Value = serde_json::from_slice(&std::fs::read(&conf).unwrap()).unwrap();
+    assert!(updated["mcpServers"]["open-agent-bridge"]["headers"].get("X-OAB-Identity").is_none());
 }
 
 #[test]
@@ -708,8 +708,8 @@ async fn opencode_v2_multi_session_ping_and_discover() {
     assert_eq!(reply.sessions.len(), 2);
 
     // Prepare a second ping response for discover_local
-    let short_pipe2 = format!("open-agent-bridge-inbox-{pid}-testocv2b");
-    let full_pipe2 = format!(r"\\.\pipe\{short_pipe2}");
+    let full_pipe2 = crate::opencode::opencode_inbox_pipe(pid, Some(r"C:\proj\demo"));
+    let short_pipe2 = full_pipe2.strip_prefix(r"\\.\pipe\").unwrap().to_owned();
     let server2 = ServerOptions::new()
         .first_pipe_instance(true)
         .create(&full_pipe2)

@@ -1,5 +1,7 @@
 # Referencia del CLI — open-agent-bridge
 
+> **Referencia histórica de V1.** Para el CLI Rust usa `oab --help`, la [guía actual](../README.md) y [operaciones del Hub](hub-upgrade.md).
+
 Referencia completa de la interfaz de línea de comandos de `open-agent-bridge`: el hub local de comunicación entre agentes de IA (Claude Code, Codex, OpenCode, OMP, Antigravity) sobre MCP + WebSocket.
 
 > El binario se llama `open-agent-bridge`, con el alias corto **`oab`** (idénticos). En esta referencia se usa `oab`. En modo contributor (sin instalación global) el equivalente es `pnpm run dev -- <comando>`.

@@ -31,7 +31,7 @@ struct ClaudeNativeRecord {
 
 pub struct ClaudeConnector;
 
-fn claude_config_dir(env: &HashMap<String, String>) -> PathBuf {
+pub(crate) fn claude_config_dir(env: &HashMap<String, String>) -> PathBuf {
     env.get("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
@@ -90,7 +90,7 @@ impl HarnessConnector for ClaudeConnector {
                 "mcpServers": {
                     "open-agent-bridge": {
                         "command": "oab",
-                        "args": ["mcp", "start", "--identity", "global"]
+                        "args": ["mcp", "start"]
                     }
                 }
             }))
@@ -372,7 +372,7 @@ impl HarnessConnector for ClaudeConnector {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let identity = req.identity.as_deref().unwrap_or("global");
+        let identity = req.identity.as_deref();
         let mcp_path = project.join(".mcp.json");
         let args = crate::config_edit::mcp_start_args(identity, req.backend_url.as_deref());
         crate::config_edit::upsert_json_mcp_server(

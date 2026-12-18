@@ -408,7 +408,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut PanelState, action_tx: &UnboundedSe
                                             }
                                             if s.healable && dormant_state(s).is_none()
                                                 && ui
-                                                    .add(theme::ghost_pill(
+                                                    .add_enabled(state.supports("heal"), theme::ghost_pill(
                                                         theme::ic_job(
                                                             Icon::Zap,
                                                             "恢复",

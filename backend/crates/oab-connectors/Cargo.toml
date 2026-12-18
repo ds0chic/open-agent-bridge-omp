@@ -21,5 +21,11 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 toml_edit.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 uuid.workspace = true

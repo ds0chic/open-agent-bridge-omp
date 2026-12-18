@@ -1,5 +1,7 @@
 # A2A y API
 
+> **API histórica de V1.** Para las rutas y garantías de entrega del Hub actual, consulta el [contrato de la API](api-contract.md).
+
 ## Resumen
 
 El sistema usa JSON-RPC 2.0 sobre HTTP y WebSocket. El modelo base de mensajes y tareas vive en:

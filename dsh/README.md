@@ -3,7 +3,7 @@
 Cross-process messaging for **DeepSeek Harness** (DSH): MCP tools, WebSocket
 routing, delivery receipts and SQLite persistence.
 
-The DSH plugin connects to the Rust OAB V2 backend by default. It shares the backend and identity used by the other OAB clients. Each connected DSH process advertises its sessions over WebSocket. V2 delivers to an exact session on a live connection and records the native receipt in SQLite. Disconnected recipients are refused and reconnecting does not replay messages.
+The DSH plugin connects to the Rust OAB Hub by default. The existing settings value `v2` selects this API for both V2 and V4. It shares the backend and identity used by the other OAB clients. Each connected DSH process advertises its sessions over WebSocket. The Hub delivers to an exact loaded session on a live connection. Disconnected recipients are refused. V4 reconnects re-report pending receipts, not native messages.
 
 Choose `backend: standalone` for a separate DSH-only deployment. The included `dsh-bridge` CLI and stdio adapter target this Node service, which supports offline queuing and detailed DSH inbox transitions.
 
@@ -23,7 +23,8 @@ Settings (`Settings → Plugin configuration`) or environment variables:
 | :--- | :--- | :--- |
 | `backend` | `DSH_BRIDGE_BACKEND` | `v2` |
 | `registryUrl` | V2 checks `OAB_BACKEND_URL`, `AGENT_BRIDGE_REGISTRY_URL`, then `DSH_BRIDGE_URL`. Standalone uses `DSH_BRIDGE_URL`. | V2 `http://127.0.0.1:4999`, standalone `http://127.0.0.1:7517` |
-| `identity` | `DSH_BRIDGE_IDENTITY` | `global` |
+| `identity` | `DSH_BRIDGE_IDENTITY`, then `AGENT_BRIDGE_IDENTITY` | `global` |
+| `profile` | `OAB_PROFILE` (Rust Hub) | `default`. Named profiles require an explicit `registryUrl` or backend URL. |
 | `autoStart` | — | `true` for a local hub |
 | `autoResumeOffline` | — | `true` (resume an unloaded target before delivery) |
 
@@ -73,7 +74,9 @@ The host supplies the calling session through `exec.agent`. In V2, `expectsRespo
 
 ## Receipts
 
-V2 writes `displayed_to_client` after the native DSH call accepts the message. An actual reply adds `answered`. A delivery error adds `failed` for the matching attempt. Read markers are stored separately. The following states belong to the standalone service.
+V4 records `accepted` only after the host call accepts the message. This does not prove display, persistence or a reply. Ambiguous invocation outcomes are `unknown` and are not automatically resent. A repeated DSH tool call with the same `callId` carries the same client message key; a new call ID is a new intent. If the result was lost, check the original conversation before sending another message.
+
+Legacy V2 writes `displayed_to_client` after the native DSH call accepts the message. An actual reply adds `answered`. A delivery error adds `failed` for the matching attempt. Read markers are stored separately. The following states belong to the standalone service.
 
 | State | Meaning |
 | :--- | :--- |
@@ -93,7 +96,7 @@ answer was good.
 
 Server → client: `{type:"deliver", sessionId, message:{messageId, conversationId, fromAgentId, fromAgentName, content, kind, mode, identity, createdAt, meta}}`. V2 also includes `attemptCount` so a delayed receipt stays associated with its delivery attempt.
 
-Client → server: `hello` supplies the PID, identity, live session IDs, resumable catalog, names and projects. The plugin posts V2 receipts to `POST /channel/ack` and standalone receipts to `POST /channel/acks`.
+Client → server: `hello` supplies the PID, identity, live session IDs, resumable catalog, names and projects. V4 requires the current `welcome` to confirm a live session before a delivery, send, reply or ACK. The local HTTP requests use the socket’s session token, actor ID and profile. A catalog entry alone does not grant ownership. After observing V4, the plugin waits for upgrades to finish rather than starting a competing Hub. The plugin posts Rust Hub receipts to `POST /channel/ack` and standalone receipts to `POST /channel/acks`.
 
 ## Verify
 

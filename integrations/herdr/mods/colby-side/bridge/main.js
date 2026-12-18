@@ -73,7 +73,7 @@ export default class BridgeStatus {
     const relayDown = this.relay === "off" || this.relay === "down";
     return v_flex().id("bridge-details").size_full().p(12).gap(8).bg(t.popover).text_size(12).text_color(t.foreground)
       .child(div().font_semibold().child("Bridge"))
-      .when(snapshot?.down === true, el => el.child(div().text_color(t.blocked).child("无法读取 OAB registry (4999) 或 bridge 状态。")))
+      .when(snapshot?.down === true, el => el.child(div().text_color(t.blocked).child(snapshot.port ? "无法读取本机 OAB Hub（端口 " + snapshot.port + "）。" : "请检查 bridge-alerts.json 配置。")))
       .when(snapshot?.problems > 0, el => el.child(div().child(`${snapshot.problems} 项协作问题`)))
       .when(relayDown, el => el.child(h_flex().id("status-relay").h(26).px(8).items_center().rounded(7).bg(t.raised)
         .text_color(t.blocked).hover(s => s.bg(t.hover)).cursor_pointer().tooltip(this.relayError ?? "重新连接远程中继")

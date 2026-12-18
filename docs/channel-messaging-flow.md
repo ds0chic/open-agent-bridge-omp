@@ -1,5 +1,7 @@
 # Channel messaging flow
 
+> **V1 archive.** These paths and state names describe the TypeScript implementation. Use the [current delivery contract](api-contract.md) for routing and receipt semantics.
+
 How a message travels from the LLM's tool call through the MCP adapter, the registry, and into another agent's inbox.
 
 This document covers the end-to-end path of `message_client_session` (and its sibling `reply`) — the tools an agent uses to push a message into another agent's channel inbox via `open-agent-bridge`.

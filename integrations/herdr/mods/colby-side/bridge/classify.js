@@ -17,7 +17,7 @@ export const DEFAULT_RULES = {
   launchers: {
     omp: { argv: ["omp"], system: "--append-system-prompt", prompt: true },
     claude: { argv: ["oab", "claude"], system: "--append-system-prompt", prompt: true },
-    codex: { argv: ["oab", "codex", "start"] },
+    codex: { argv: ["oab", "wrap", "codex"], prompt: true },
   },
 };
 
@@ -69,6 +69,27 @@ export function mergeRules(raw) {
   return { ...DEFAULT_RULES, ...raw, notify: { ...DEFAULT_RULES.notify, ...raw?.notify } };
 }
 
+// A missing config is the legacy default. A broken custom config must never
+// switch polling or role cards to another user's/default Hub.
+export function hubEndpoint(config) {
+  const profile = config.profile === undefined ? "default" : config.profile;
+  if (typeof profile !== "string" || !/^[a-zA-Z0-9_-]{1,32}$/.test(profile) || /^(con|prn|aux|nul|(?:com|lpt)[1-9])$/i.test(profile)) throw new Error("Invalid OAB profile");
+  if (config.oabPort !== undefined && config.port !== undefined && config.port !== config.oabPort) throw new Error("Conflicting OAB ports");
+  const port = config.oabPort !== undefined ? config.oabPort : config.port !== undefined ? config.port :
+    profile.toLowerCase() === "default" ? 4999 : null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid OAB port");
+  return { base: "http://127.0.0.1:" + port, port, profile: profile.toLowerCase() };
+}
+
+function segment(id) {
+  if (typeof id !== "string" || !id || id === "." || id === ".." || /[\x00-\x1f\x7f]/.test(id)) throw new Error("Invalid message path");
+  return encodeURIComponent(id);
+}
+
+export function statusPath(conv) {
+  return "/channel/messages/" + segment(conv.conversationId) + "/" + segment(conv.lastMessage.messageId) + "/status";
+}
+
 export const time = (value) => (typeof value === "number" ? value : Date.parse(value) || 0);
 
 // `status` is GET /channel/messages/:conv/:msg/status, the registry's own classification.
@@ -76,11 +97,23 @@ export const time = (value) => (typeof value === "number" ? value : Date.parse(v
 export function classify(conv, status, now, rules) {
   const age = now - time(conv.lastMessage.createdAt);
   if (status.state === "failed") return "failed";
+  // The list row carries the expiry bit; the per-message status read is newer.
+  // Neither a later insertion/reply nor an uncertain failed ACK is a timeout.
+  if (status.state === "unknown" && status.lastAckState === "failed") return "unknown";
+  const sameAttempt = status.attemptCount == null || status.attemptCount === (conv.lastMessage.attemptCount ?? 1);
+  const expired = sameAttempt && conv.expired === true && !["answered", "native_inserted", "displayed", "displayed_to_client"].includes(status.state);
+  if (expired || conv.status === "expired" || status.state === "expired") return "expired";
   if (status.state === "unknown") {
     if (age < rules.stuckAfterSeconds * 1000) return "delivering";
     return status.lastAckState === "delivered_to_bridge" ? "stuck" : "unknown";
   }
-  if (conv.status === "expired") return "expired";
+  if (status.state === "answered") return "ok";
+  // accepted only means the receiver owns a queued item. Neither this nor a
+  // successful bridge write proves insertion into a session, display or reply.
+  if (["queued", "dispatched", "delivered_to_bridge", "accepted"].includes(status.state)) {
+    return age >= rules.stuckAfterSeconds * 1000 ? "stuck" : "delivering";
+  }
+  if (!["native_inserted", "displayed", "displayed_to_client", "delivered"].includes(status.state)) return "unknown";
   if (!conv.lastMessage.expectsResponse) return "ok";
   return age >= rules.waitingAfterMinutes * 60000 ? "late" : "waiting";
 }
@@ -185,13 +218,29 @@ export function pendingCards(topology, agents, files = new Map()) {
 
 // The first message makes the new session claim its role with a one-off token, so the
 // role is tied to exactly that session and never matched by folder or name.
-export function spawnArgs(role, launcher, card, space) {
+export function spawnArgs(role, launcher, card, space, profile = "default") {
   const { nonce, folder, task } = role.spawn;
   const slug = role.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 26);
   const first = `先调用 open-agent-bridge 的 session_info，参数 name="${role.name}"，remarks="bind:${nonce}"。然后开始工作。\n\n${task || "等待上游分配任务。"}`;
   const argv = [...launcher.argv];
-  if (launcher.system) argv.push(`${launcher.system}=${card}`);
-  if (launcher.prompt) argv.push(first);
+  const codex = argv.length === 3 && /(?:^|[\\/])oab(?:\.exe)?$/i.test(argv[0]) &&
+    ((argv[1] === "wrap" && argv[2] === "codex") || (argv[1] === "codex" && argv[2] === "start"));
+  if (codex) {
+    // hc sets --cwd. For relative or omitted folders the wrapper resolves its
+    // absolute working directory, not a second copy of a relative folder.
+    argv.splice(1, 2, "wrap", "codex");
+    if (folder && /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(folder)) argv.push("--project", folder);
+    if (role.name.startsWith("-")) argv.push("--name=" + role.name);
+    else argv.push("--name", role.name);
+    if (profile.startsWith("-")) argv.push("--profile=" + profile);
+    else argv.push("--profile", profile);
+    // Pass the claim prompt to the underlying Codex
+    // client, not to clap's wrapper. The role card arrives only after binding.
+    if (launcher.prompt !== false) argv.push("--", first);
+  } else {
+    if (launcher.system) argv.push(`${launcher.system}=${card}`);
+    if (launcher.prompt) argv.push(first);
+  }
   return ["run", "--bg", "--json", "--no-parent", "--name", `${slug || "role"}-${nonce.slice(0, 4)}`, ...(folder ? ["--cwd", folder] : []), ...(space ? ["--label", `herdr.space=${space}`] : []), "--", ...argv];
 }
 

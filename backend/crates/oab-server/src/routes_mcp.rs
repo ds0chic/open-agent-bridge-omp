@@ -1,4 +1,7 @@
-use crate::state::{AgentQuery, AppState};
+use crate::state::{registry::SessionBinding,submissions::client_key};
+use oab_protocol::mcp::HEADER_CLIENT_MESSAGE_ID;
+use oab_store::ClientRequest;
+use crate::state::{AgentQuery, AppState, Submission};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -7,8 +10,9 @@ use axum::{Json, Router};
 use oab_connectors::selector::{format_candidate, resolve_target};
 use oab_protocol::api::{
     ConnectorSetupRequest, DiscoveredSession, MetadataUpdateRequest, ReplyRequest,
-    SendRequest,
+    DshMode, SendRequest,
 };
+use oab_protocol::compat::{is_unknown_failure, ChannelDeliveryState};
 use oab_protocol::mcp::{
     decode_header_utf8, mcp_tool_definitions, JsonRpcRequest, HEADER_AGENT_ID, HEADER_AGENT_NAME,
     HEADER_AGENT_NAME_ENCODED,
@@ -44,10 +48,14 @@ async fn handle_mcp_post(
     Json(payload): Json<Value>,
 ) -> Response {
     let may_wake = crate::local_wake_allowed(addr, &headers);
-    let caller_id = headers
-        .get(HEADER_AGENT_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let auth=match state.authenticate(&headers).await {
+        Ok(auth)=>auth,
+        Err(code)=>return (code,Json(json!({"error":"invalid session credentials"}))).into_response(),
+    };
+    let caller_id=auth.as_ref().map(|(id,_)|id.clone()).or_else(||{
+        headers.get(HEADER_AGENT_ID).and_then(|v|v.to_str().ok()).map(str::to_owned)
+    }).or_else(||headers.get(oab_protocol::mcp::HEADER_AGENT_ID_ENCODED)
+        .and_then(|v|v.to_str().ok()).and_then(decode_header_utf8));
     let caller_name = headers
         .get(HEADER_AGENT_NAME_ENCODED)
         .and_then(|v| v.to_str().ok())
@@ -59,14 +67,18 @@ async fn handle_mcp_post(
                 .map(str::to_string)
         });
 
+    let caller=Caller{headers:&headers,auth:auth.as_ref(),id:caller_id.as_deref(),name:caller_name.as_deref(),may_wake};
     if let Some(arr) = payload.as_array() {
+        if arr.len()>1 && headers.contains_key(HEADER_CLIENT_MESSAGE_ID) {
+            return (StatusCode::BAD_REQUEST,Json(json!({"error":"use a per-request _meta.clientMessageId in a batch"}))).into_response();
+        }
         let mut responses = Vec::new();
         if arr.len() > 64 {
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "batch exceeds 64 requests" }))).into_response();
         }
         for item in arr {
             if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(item.clone()) {
-                if let Some(resp) = handle_single_rpc(&state, req, caller_id.as_deref(), caller_name.as_deref(), may_wake).await {
+                if let Some(resp) = handle_single_rpc(&state, req, &caller).await {
                     responses.push(resp);
                 }
             }
@@ -92,18 +104,24 @@ async fn handle_mcp_post(
         }
     };
 
-    match handle_single_rpc(&state, req, caller_id.as_deref(), caller_name.as_deref(), may_wake).await {
+    match handle_single_rpc(&state, req, &caller).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
+struct Caller<'a> {
+    headers:&'a HeaderMap,
+    auth:Option<&'a (String,SessionBinding)>,
+    id:Option<&'a str>,
+    name:Option<&'a str>,
+    may_wake:bool,
+}
+
 async fn handle_single_rpc(
     state: &Arc<AppState>,
     req: JsonRpcRequest,
-    caller_id: Option<&str>,
-    caller_name: Option<&str>,
-    may_wake: bool,
+    caller:&Caller<'_>,
 ) -> Option<Value> {
     match req.method.as_str() {
         "initialize" => req.id.map(|id_val| {
@@ -144,10 +162,10 @@ async fn handle_single_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = if name == "wake_session" && (!may_wake || req.id.is_none()) {
+            let result = if name == "wake_session" && (!caller.may_wake || req.id.is_none()) {
                 err_text("Wake requires a direct local request with a reply id.")
             } else {
-                execute_mcp_tool(state, name, args, caller_id, caller_name).await
+                scoped_call(state,name,args,caller,req.params.get("_meta").and_then(|v|v.get("clientMessageId"))).await
             };
             req.id.map(|id_val| {
                 json!({
@@ -167,6 +185,39 @@ async fn handle_single_rpc(
     }
 }
 
+async fn scoped_call(state:&Arc<AppState>,name:&str,mut args:Value,caller:&Caller<'_>,meta:Option<&Value>)->Value {
+    let Some(object)=args.as_object_mut() else {return err_text("arguments must be an object.")};
+    let mut actor=caller.id.map(str::to_owned);
+    if let Some(value)=object.get("fromAgentId") {
+        let Some(id)=value.as_str() else {return err_text("Invalid fromAgentId.")};
+        let same_session=caller.auth.is_some_and(|(_,p)|p.session==id && !id.is_empty());
+        if actor.as_deref().is_some_and(|v|v!=id) && !same_session {
+            return err_text("fromAgentId does not match the caller.");
+        }
+        if actor.is_none() && name!="message_client_session" {actor=Some(id.to_owned());}
+    }
+    let mut identity=match object.get("identity") {
+        None=>None,Some(Value::String(v))=>Some(v.clone()),_=>return err_text("Invalid identity."),
+    };
+    if state.bind_actor(caller.auth,&mut actor,&mut identity).await.is_err() {
+        return err_text("Session, actor or identity mismatch.");
+    }
+    let identity=identity.unwrap_or_else(||"global".into());
+    if caller.auth.is_some(){object.insert("identity".into(),json!(identity));}
+    let key=match client_key(caller.headers,meta){
+        Ok(k)=>k, Err(_)=>return err_text("Invalid or conflicting clientMessageId."),
+    };
+    let request=key.filter(|_|matches!(name,"send"|"message_client_session"|"reply"))
+        .map(|client_message_id| ClientRequest{identity,client_message_id,
+            actor_id:actor.clone().unwrap_or_else(||"oab-http-mcp".into()),
+            intent:json!({"tool":name,"arguments":args})});
+    let bound=caller.auth.map(|(aid,_)|aid.as_str());
+    let display_name=if let Some(aid)=bound {
+        state.registry.read().await.agents.get(aid).map(|entry|entry.registration.name.clone())
+    } else {None};
+    execute_tool(state,name,args,actor.as_deref(),display_name.as_deref().or(caller.name),request,bound).await
+}
+
 fn ok_text(text: impl Into<String>) -> Value {
     json!({
         "content": [{ "type": "text", "text": text.into() }]
@@ -178,6 +229,49 @@ fn ok_json_text(summary: &str, data: Value) -> Value {
         "{summary}\n\n{}",
         serde_json::to_string_pretty(&data).unwrap_or_default()
     ))
+}
+
+async fn submission_result(state: &AppState, submission: Submission) -> Value {
+    let summary = match &submission {
+        Submission::Direct { body, state: dispatch } => {
+            let id = body["message"]["messageId"].as_str().unwrap_or("(not returned)");
+            if *dispatch == ChannelDeliveryState::Failed {
+                // The immediate state uses the legacy Failed enum for both
+                // outcomes. Only a decisive stored ACK resolves uncertainty.
+                let ack = match serde_json::from_value(body["message"].clone()) {
+                    Ok(msg)=>state.stored_ack_for_attempt(&msg).await.ok().flatten(),
+                    Err(_)=>None,
+                };
+                match ack {
+                    Some(ack) if ack.state == ChannelDeliveryState::Failed && !is_unknown_failure(&ack) =>
+                        format!("Delivery failed for message {id}. Check its status before any manual resend."),
+                    Some(ack) if matches!(ack.state, ChannelDeliveryState::NativeInserted
+                        | ChannelDeliveryState::DisplayedToClient | ChannelDeliveryState::Answered) =>
+                        format!("An acknowledgement is recorded for message {id}. Check its delivery status."),
+                    _ => format!("Delivery outcome unknown for message {id}. Check its original status; do not retry automatically."),
+                }
+            } else {
+                format!("Message {id} recorded. Check its receipt for delivery.")
+            }
+        }
+        Submission::Broadcast { deliveries, failed } => {
+            let count = deliveries.len();
+            if *failed == 0 {
+                format!("{count} broadcast copies recorded. Check their receipts for delivery.")
+            } else {
+                format!("{count} broadcast copies recorded; {failed} dispatches did not confirm delivery. Check their IDs; do not repeat the broadcast.")
+            }
+        }
+    };
+    ok_json_text(&summary, submission.into_json(false))
+}
+
+fn submission_error(code: StatusCode, reason: String) -> Value {
+    if code.is_server_error() {
+        err_text(format!("{reason}. Check the original conversation; do not retry automatically."))
+    } else {
+        err_text(reason)
+    }
 }
 
 fn err_text(text: impl Into<String>) -> Value {
@@ -194,6 +288,13 @@ pub async fn execute_mcp_tool(
     caller_id: Option<&str>,
     caller_name: Option<&str>,
 ) -> Value {
+    execute_tool(state,name,args,caller_id,caller_name,None,None).await
+}
+
+async fn execute_tool(
+    state:&Arc<AppState>,name:&str,args:Value,caller_id:Option<&str>,caller_name:Option<&str>,
+    request:Option<ClientRequest>,bound:Option<&str>,
+)->Value {
     let identity = args
         .get("identity")
         .and_then(|v| v.as_str())
@@ -387,6 +488,10 @@ pub async fn execute_mcp_tool(
             };
             let broadcast = args.get("broadcast").and_then(|v| v.as_bool());
             let target = args.get("target").and_then(|v| v.as_str()).map(str::to_string);
+            let mode = match args.get("mode").cloned().map(serde_json::from_value::<DshMode>).transpose() {
+                Ok(mode) => mode,
+                Err(_) => return err_text("Invalid DSH mode: expected followup, steer, or inject."),
+            };
             let req = SendRequest {
                 target,
                 session_id: args.get("sessionId").and_then(|v| v.as_str()).map(str::to_string),
@@ -406,15 +511,22 @@ pub async fn execute_mcp_tool(
                     .map(str::to_string),
                 identity: Some(identity.to_string()),
                 expects_response: args.get("expectsResponse").and_then(|v| v.as_bool()),
-                mode: None,
+                mode,
                 auto_heal: args.get("autoHeal").and_then(|v| v.as_bool()),
             };
-            match state.send_v2(req).await {
-                Ok(val) => ok_json_text("Sent message(s)", val),
-                Err((_, msg)) => err_text(msg),
+            match state.submit_send_with_policy(req,request,mode.is_some()).await {
+                Ok(result) => submission_result(state, result).await,
+                Err((code, reason)) => submission_error(code, reason),
             }
         }
         "message_client_session" => {
+            // A project lookup can change or become ambiguous after a lost
+            // reply. Return the actual original result before resolving it.
+            match state.replay_submission(request.as_ref(),false).await {
+                Ok(Some(saved))=>return submission_result(state,saved).await,
+                Ok(None)=>{},
+                Err((code,reason))=>return submission_error(code,reason),
+            }
             let Some(message) = args.get("message").and_then(|v| v.as_str()) else {
                 return err_text("`message` is required.");
             };
@@ -447,9 +559,9 @@ pub async fn execute_mcp_tool(
                 mode: None,
                 auto_heal: args.get("autoHeal").and_then(|v| v.as_bool()),
             };
-            match state.send_v2(req).await {
-                Ok(val) => ok_json_text("Sent client session message", val),
-                Err((_, msg)) => err_text(msg),
+            match state.submit_send_once(req,request).await {
+                Ok(result) => submission_result(state, result).await,
+                Err((code, reason)) => submission_error(code, reason),
             }
         }
         "reply" => {
@@ -475,12 +587,13 @@ pub async fn execute_mcp_tool(
                 to: args.get("to").and_then(|v| v.as_str()).map(str::to_string),
                 identity: Some(identity.to_string()),
             };
-            match state.reply_v2(req).await {
-                Ok(val) => ok_json_text("Replied", val),
-                Err((_, msg)) => err_text(msg),
+            match state.submit_reply_once(req,request).await {
+                Ok(result) => submission_result(state, result).await,
+                Err((code, reason)) => submission_error(code, reason),
             }
         }
         "heal_session" => {
+            if state.registered_only() {return err_text("heal is unavailable on this profile.");}
             let target = args.get("target").and_then(|v| v.as_str());
             let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(target.is_none());
             let gc = args.get("gc").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -595,7 +708,7 @@ pub async fn execute_mcp_tool(
                 }
             }
             if let Some(cid) = caller_id {
-                let bound_entry = state.agents.read().await.get(cid).and_then(|e| {
+                let bound_entry = state.registry.read().await.agents.get(cid).and_then(|e| {
                     (e.registration.identity.as_deref().unwrap_or("global") == identity)
                         .then_some(e.registration.clone())
                 });
@@ -635,8 +748,16 @@ pub async fn execute_mcp_tool(
                     .get("includeSuppressed")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                return match state.conversation_in(conv_id, Some(identity), inc_sup) {
-                    Ok(Some(snap)) => ok_text(serde_json::to_string_pretty(&snap).unwrap_or_default()),
+                return match state.conversation_in(conv_id, Some(identity), inc_sup).await {
+                    Ok(Some(mut snap)) => {
+                        if let Some(aid)=bound {
+                            snap.messages.retain(|m|m.from_agent_id==aid || m.to_agent_id.as_deref().is_none_or(|to|to==aid));
+                            if snap.messages.is_empty(){return err_text(format!("Conversation {conv_id} not found."));}
+                            let allowed=std::collections::HashSet::<_>::from_iter(snap.messages.iter().map(|m|m.message_id.as_str()));
+                            snap.acknowledgements.retain(|a|allowed.contains(a.message_id.as_str()));
+                        }
+                        ok_text(serde_json::to_string_pretty(&snap).unwrap_or_default())
+                    },
                     Ok(None) => err_text(format!("Conversation {conv_id} not found.")),
                     Err(e) => err_text(e.to_string()),
                 };
@@ -651,7 +772,7 @@ pub async fn execute_mcp_tool(
                 .unwrap_or(false);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).min(200) as u32;
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX.into()) as u32;
-            match state.store.conversation_page(Some(identity), None, pending_only, inc_sup, limit, offset) {
+            match state.page(Some(identity), bound, pending_only, inc_sup, limit, offset).await {
                 Ok(list) => ok_text(serde_json::to_string_pretty(&list).unwrap_or_default()),
                 Err(e) => err_text(e.to_string()),
             }
@@ -662,7 +783,7 @@ pub async fn execute_mcp_tool(
                 let Some(conv_id) = args.get("conversationId").and_then(|v| v.as_str()) else {
                     return err_text("`conversationId` is required when `revive=true`.");
                 };
-                return match state.set_conversation_archived(conv_id, Some(identity), false) {
+                return match state.set_conversation_archived(conv_id, Some(identity), false).await {
                     Ok(true) => ok_text(format!("Revived conversation {conv_id}.")),
                     Ok(false) => err_text(format!("Conversation {conv_id} was not archived.")),
                     Err(e) => err_text(e.to_string()),
@@ -670,13 +791,13 @@ pub async fn execute_mcp_tool(
             }
 
             if args.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let list = match state.conversations_in(Some(identity), false, false) {
+                let list = match state.conversations_in(Some(identity), false, false).await {
                     Ok(list) => list,
                     Err(e) => return err_text(e.to_string()),
                 };
                 let mut count = 0usize;
                 for c in list {
-                    match state.set_conversation_archived(&c.conversation_id, Some(identity), true) {
+                    match state.set_conversation_archived(&c.conversation_id, Some(identity), true).await {
                         Ok(true) => count += 1,
                         Ok(false) => {}
                         Err(e) => return err_text(format!("Cleared {count} conversation(s), then failed: {e}")),
@@ -688,7 +809,7 @@ pub async fn execute_mcp_tool(
             let Some(conv_id) = args.get("conversationId").and_then(|v| v.as_str()) else {
                 return err_text("Provide `conversationId` or `all=true`.");
             };
-            match state.set_conversation_archived(conv_id, Some(identity), true) {
+            match state.set_conversation_archived(conv_id, Some(identity), true).await {
                 Ok(true) => ok_text(format!("Archived conversation {conv_id}.")),
                 Ok(false) => err_text(format!("Conversation {conv_id} not found.")),
                 Err(e) => err_text(e.to_string()),
@@ -700,7 +821,7 @@ pub async fn execute_mcp_tool(
             };
             let conv_id = match args.get("conversationId").and_then(|v| v.as_str()) {
                 Some(c) => c.to_string(),
-                None => match state.store.get_message(msg_id) {
+                None => match state.message(msg_id).await {
                     Ok(Some(m)) => m.conversation_id,
                     Ok(None) => return err_text(format!("Message {msg_id} not found.")),
                     Err(e) => return err_text(e.to_string()),
@@ -718,15 +839,22 @@ pub async fn execute_mcp_tool(
             };
             let conv_id = match args.get("conversationId").and_then(|v| v.as_str()) {
                 Some(c) => c.to_string(),
-                None => match state.store.get_message(msg_id) {
+                None => match state.message(msg_id).await {
                     Ok(Some(m)) => m.conversation_id,
                     Ok(None) => return err_text(format!("Message {msg_id} not found.")),
                     Err(e) => return err_text(e.to_string()),
                 },
             };
             match state.resend(&conv_id, msg_id, Some(identity)).await {
-                Ok(msg) => ok_json_text("Resent message", json!(msg)),
-                Err((_, detail)) => err_text(detail["error"].as_str().unwrap_or("Resend failed")),
+                Ok(msg) => ok_json_text("Resend attempt recorded. Check the original status for delivery.", json!(msg)),
+                Err((_, detail)) => {
+                    let message = detail["error"].as_str().unwrap_or("Resend failed");
+                    if let Some(attempt) = detail["attemptCount"].as_u64() {
+                        err_text(format!("{message} Original message {msg_id}, attempt {attempt}; do not retry automatically."))
+                    } else {
+                        err_text(message)
+                    }
+                }
             }
         }
         "manage_connectors" => {
@@ -785,7 +913,7 @@ pub async fn execute_mcp_tool(
                 "# Open Agent Bridge V2 Guide\n\n\
                 ## 1. Two Planes (Why OAB is NOT just a plain MCP server)\n\
                 - **Tool Plane (`POST {}` or `oab mcp start`)**: Gives agents tools (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`). Pure HTTP MCP works backend-only for orchestrators & scripts.\n\
-                - **Wake & Session-Binding Plane (`HarnessConnector`)**: Standard MCP is request/response only; an idle coding agent sleeps between turns. Each Harness needs its own local connector (`claude` child env pipe, `omp`/`opencode` host extension pipe, `antigravity` hook+CSRF attach, `codex` app-server WS wrapper, `grok` ACP leader, `dsh` WS plugin) to wake the sleeping LLM and bind exact OS PID + native session ID.\n\n\
+                - **Wake & Session-Binding Plane (`HarnessConnector`)**: Standard MCP is request/response only; an idle coding agent sleeps between turns. Each Harness needs its own local connector (`claude` child env pipe, `omp` direct WebSocket, `opencode` host extension pipe, `antigravity` hook+CSRF attach, `codex` app-server WS wrapper, `grok` ACP leader, `dsh` WS plugin) to wake the sleeping LLM and bind exact OS PID + native session ID.\n\n\
                 ## 2. Exact Addressing & Tailscale Cross-Device Mesh\n\
                 `send`, `message_client_session`, `heal_session` and `manage_session` take only the full `agentId` or the full native session id (`sessionId`) from `find_sessions`/`list_agents`. For remote Tailscale peer devices (inspected via `list_peers` or `find_sessions(includePeers=true)`), address remote sessions as `<peerId>::<agentId>`. Remote agents reply back automatically with `reply(message=...)`.\n\n\
                 ## 3. 100% UI Parity\n\
@@ -795,4 +923,40 @@ pub async fn execute_mcp_tool(
         }
         other => err_text(format!("Unknown tool: {other}")),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn submission_text_distinguishes_receipts_without_changing_the_body() {
+    use oab_protocol::compat::{ChannelAck, ChannelMessage, RefusalProof, PRE_NATIVE_FAILURE};
+    use oab_store::{now_ms, BridgeStore};
+    use tokio::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BridgeStore::open(dir.path().join("receipt.sqlite")).unwrap());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let state = AppState::new_isolated(store, tx, dir.path().to_owned());
+    let msg: ChannelMessage = serde_json::from_value(json!({
+        "conversationId":"test", "messageId":"original", "fromAgentId":"a",
+        "toAgentId":"b", "createdAt":now_ms(), "content":"test", "attemptCount":1,
+    })).unwrap();
+    state.store.create_message(msg.clone()).unwrap();
+    let body = json!({"ok":true,"targetAgentId":"b","message":msg});
+    let check = async |expected: &str| {
+        let result = submission_result(&state, Submission::Direct {
+            body: body.clone(), state: ChannelDeliveryState::Failed,
+        }).await;
+        let (summary, trailing_json) = result["content"][0]["text"].as_str().unwrap().split_once("\n\n").unwrap();
+        assert!(summary.starts_with(expected) && summary.contains("original"));
+        assert_eq!(serde_json::from_str::<Value>(trailing_json).unwrap(), body);
+        assert!(result.get("isError").is_none());
+    };
+    check("Delivery outcome unknown").await;
+    state.record_and_broadcast_ack(ChannelAck {
+        refusal: Some(RefusalProof::NotQueued(1)),
+        conversation_id:"test".into(), message_id:"original".into(),
+        state:ChannelDeliveryState::Failed, actor_type:"bridge".into(), actor_id:"b".into(),
+        timestamp:now_ms(), detail:Some(format!("{PRE_NATIVE_FAILURE} fixture")), attempt_count:Some(1),
+    }).await.unwrap();
+    check("Delivery failed").await;
 }

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install the V2 bridge on an idle loopback endpoint, or restore an installation checkpoint.
+  Enroll the default profile during a maintenance window with the previous Hub stopped.
 #>
 [CmdletBinding()]
 param([switch]$Build, [switch]$BackendOnly, [switch]$LaunchPanel, [string]$Rollback)
@@ -38,7 +38,9 @@ function Invoke-Oab([string[]]$Arguments) {
 # An administrator stops the previous installation using its own lifecycle command.
 $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
 if ($listeners.Port -contains 4999) { throw 'Port 4999 is occupied. Stop its owner before cutover or rollback.' }
-if ($Rollback) { Restore-Checkpoint (Resolve-Path -LiteralPath $Rollback); return }
+if ($Rollback) {
+    throw 'A package checkpoint does not restore SQLite. Stop the Hub and follow backend/crates/oab-store/MIGRATION.md before restoring a legacy package offline.'
+}
 if ($Build -or !(Test-Path (Join-Path $DistBin 'oab-server.exe'))) {
     $script = if ($BackendOnly) { 'build-backend.ps1' } else { 'build-all.ps1' }
     & (Join-Path $PSScriptRoot $script)
@@ -49,6 +51,9 @@ foreach ($bin in $bins) { if (!(Test-Path (Join-Path $DistBin $bin) -PathType Le
 $server = Join-Path $DistBin 'oab-server.exe'
 $version = (& $server --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $version -notmatch '^oab-server 2\.') { throw "Unexpected backend version: $version" }
+$check = (& $server --check-config --profile default --port 4999 | Out-String) | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $check.product -ne 'open-agent-bridge' -or $check.profile -ne 'default' -or
+    $check.protocol -ne 4 -or $check.schema -ne 4 -or $check.port -ne 4999) { throw 'Expected a compatible V4 Hub and default profile' }
 $previousVersion = $null
 $previousServer = Join-Path $InstallBin 'oab-server.exe'
 if (Test-Path -LiteralPath $previousServer) {
@@ -63,19 +68,24 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
     if ($present[$i]) { Copy-Item -LiteralPath $paths[$i] -Destination (Join-Path $dir "$i") -Recurse }
 }
 @{ format = 1; userPath = $userPath; present = $present; destinations = $paths; previousVersion = $previousVersion } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'state.json')
-Write-Output "Checkpoint $dir. To restore, stop V2 and run cutover.ps1 -Rollback '$dir'."
+Write-Output "Package checkpoint $dir does not include the database. See backend/crates/oab-store/MIGRATION.md."
+$enrolling = $false
 try {
     New-Item -ItemType Directory -Force -Path $InstallBin, $InstallConn | Out-Null
     foreach ($bin in $bins) { Copy-Item -Force (Join-Path $DistBin $bin) $InstallBin }
     Copy-Item -Recurse -Force (Join-Path $DistConn '*') $InstallConn
     [Environment]::SetEnvironmentVariable('Path', (@($InstallBin) + @(($userPath -split ';') | Where-Object { $_ -and $_ -ne $InstallBin }) -join ';'), 'User')
-    Invoke-Oab @('setup', 'antigravity', '--desktop', '--backend-url', $base)
-    Invoke-Oab @('setup', 'omp', '--backend-url', $base)
-    Invoke-Oab @('up', '--backend-url', $base, '--port', '4999')
+    Invoke-Oab @('--profile', 'default', 'setup', 'antigravity', '--desktop', '--backend-url', $base)
+    Invoke-Oab @('--profile', 'default', 'setup', 'omp', '--backend-url', $base)
+    # From here, failure or a closed port does NOT imply the schema rolled back.
+    $enrolling = $true
+    Invoke-Oab @('--profile', 'default', 'up', '--backend-url', $base, '--port', '4999')
 } catch {
     $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-    if ($listeners.Port -notcontains 4999) { Restore-Checkpoint $dir }
+    if ($enrolling) {
+        Write-Warning 'Enrollment attempted. Keep the V4 binaries in place. Check the committed schema and use the documented offline restore if a downgrade is needed.'
+    } elseif ($listeners.Port -notcontains 4999) { Restore-Checkpoint $dir }
     throw
 }
-Invoke-Oab @('doctor', '--backend-url', $base)
-if ($LaunchPanel) { Invoke-Oab @('panel', '--backend-url', $base) }
+Invoke-Oab @('--profile', 'default', 'doctor', '--backend-url', $base)
+if ($LaunchPanel) { Invoke-Oab @('--profile', 'default', 'panel', '--backend-url', $base) }

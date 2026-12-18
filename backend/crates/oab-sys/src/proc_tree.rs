@@ -3,6 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub fn session_runtime_dir() -> PathBuf {
+    if crate::hub::profile_name() != crate::hub::DEFAULT_PROFILE {
+        return crate::hub::profile_dir().join("run");
+    }
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("open-agent-bridge");
@@ -22,6 +25,14 @@ pub fn session_runtime_dir() -> PathBuf {
 }
 
 pub fn state_dir() -> PathBuf {
+    if crate::hub::profile_name() == crate::hub::DEFAULT_PROFILE {
+        base_state_dir()
+    } else {
+        crate::hub::profile_dir().join("state")
+    }
+}
+
+pub fn base_state_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("AGENT_BRIDGE_STATE_DIR") {
         if !override_dir.trim().is_empty() {
             return PathBuf::from(override_dir);
@@ -30,10 +41,6 @@ pub fn state_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".open-agent-bridge")
-}
-
-pub fn default_db_path() -> PathBuf {
-    state_dir().join("registry-v2.sqlite")
 }
 
 /// The `connectors/` directory that ships with this build, found beside the executable or
@@ -289,25 +296,6 @@ fn capture_platform_snapshot() -> ProcessSnapshot {
     ProcessSnapshot { by_pid }
 }
 
-/// The OMP bootstrap only resolves its own direct parent, without building an
-/// executable-name map or accepting a PID supplied by the caller.
-#[cfg(windows)]
-pub fn direct_parent_owner() -> Option<ProcessOwner> {
-    let me = std::process::id();
-    let pid = find_windows_process_entry(|entry| {
-        (entry.th32ProcessID == me).then_some(entry.th32ParentProcessID)
-    })?;
-    if pid == 0 || pid == me {
-        return None;
-    }
-    let parent = ProcessOwner::capture(pid)?;
-    let parent_started = parent.proc_start.parse::<u64>().ok()?;
-    let self_started = process_creation_token(me)?.parse::<u64>().ok()?;
-    // A recycled PID created after this child is not its original parent.
-    (parent_started != 0 && parent_started <= self_started && parent.is_current(pid))
-        .then_some(parent)
-}
-
 #[cfg(not(windows))]
 fn capture_platform_snapshot() -> ProcessSnapshot {
     let mut by_pid = HashMap::new();
@@ -399,7 +387,9 @@ pub fn process_creation_token(pid: u32) -> Option<String> {
 #[cfg(target_os="linux")]
 pub fn process_creation_token(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19).map(str::to_owned)
+    let mut fields=stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") { return None; }
+    fields.nth(18).map(str::to_owned)
 }
 
 #[cfg(all(unix, not(target_os="linux")))]

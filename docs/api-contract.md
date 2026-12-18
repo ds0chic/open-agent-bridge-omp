@@ -1,6 +1,6 @@
-# Open Agent Bridge V2 API & Parity Contract
+# Open Agent Bridge API & Delivery Contract
 
-All `oab-panel` UI buttons call `backend` HTTP `/api/v1/*` routes and map **1:1** to Agent-callable tools on both Streamable HTTP MCP (`POST /mcp`) and stdio MCP (`oab mcp start`).
+The examples use the default port. For a [named profile](hub-upgrade.md), substitute its port on every client. HTTP and stdio MCP share the tool surface, not the Hub's local administration privileges. Check `tools/list` and the selected Hub's capabilities before enabling an operation.
 
 ## 1. Endpoints & Services
 
@@ -8,11 +8,11 @@ All `oab-panel` UI buttons call `backend` HTTP `/api/v1/*` routes and map **1:1*
 | :--- | :--- | :--- | :--- |
 | Backend REST API | HTTP JSON | `http://127.0.0.1:4999/api/v1/*` | Decoupled panel, CLI, automation |
 | Streamable HTTP MCP | JSON-RPC 2.0 | `http://127.0.0.1:4999/mcp` | Pure backend-only MCP access (see `tools/list`) |
-| Realtime Event Stream | WebSocket | `ws://127.0.0.1:4999/api/v1/ws` & `/ws` | Panel updates, OAB `identify`, DSH `hello/catalog/deliver` |
+| Realtime Event Stream | WebSocket | `ws://127.0.0.1:4999/api/v1/ws` & `/ws` | Panel updates, OAB `identify`, OMP `hello/session.update`, DSH `hello/catalog/deliver` |
 | Tailscale Peer Mesh | HTTP JSON | `http://<tailscale-ip>:4999/api/v1/peer/*` | Zero-trust peer discovery, cross-device delivery, reply & status |
 | V1 / Herdr Compat | HTTP JSON | `/health`, `/agents*`, `/channel/*`, `/client-session-metadata` | Legacy Herdr & V1 client compatibility |
 
-## 2. Frontend <-> Backend <-> Agent 1:1 Parity Matrix
+## 2. Panel, REST and MCP operations
 
 | Panel Control (`oab-panel`) | Backend REST Endpoint | MCP Tool Equivalent (`POST /mcp` & stdio) |
 | :--- | :--- | :--- |
@@ -52,9 +52,23 @@ is terminal-only, never an agent tool.
 `GET /api/v1/status?identity=…&includeSessions=true` adds a `sessions` array to the
 normal status object, using the same local discovery as the counters. It is the
 unfiltered local list, including dropped sessions, not a peer scan. The default
-status response and `hub_status` are unchanged. The panel falls back to the
-separate sessions request only if an older hub omits the field; `[]` is a real
-empty result.
+status response does not require that list. The panel coalesces updates
+with a 150 ms debounce. `[]` is an empty list; a maintenance response is
+not. Controls depend on the current snapshot and advertised capabilities.
+
+## V4 sessions and request retries
+
+OMP sends `hello` on `/ws` with `protocolVersion: 4`, `client: omp`, profile, identity, native `sessionId` and increasing `sessionEpoch`. `hello_ok` returns the bound agent ID and session token. Use `session.update` for changes. A higher epoch replaces the old connection (close code 4001). The Hub pings every 15 seconds and expects a matching Pong within 10 seconds. DSH registers its own live catalog.
+
+For session-bound HTTP calls send `X-OAB-Agent-Id` and `X-OAB-Session-Token` together, without a browser `Origin`. For non-ASCII IDs use `X-OAB-Agent-Id-Encoded` (percent-encoded UTF-8) **instead of** the plain ID. The Hub checks the current owner and actor scope; `X-OAB-Profile`, if supplied, must match. Legacy anonymous calls cannot claim a live registered V4 actor. Never log session or delivery tokens.
+
+For a direct send or reply, keep **one key per user intent** across transport retries:
+
+- REST `POST /api/v1/send` or `/api/v1/reply`: `X-OAB-Client-Message-Id` or JSON `clientMessageId`.
+- MCP `send`, `message_client_session` or `reply`: that header for a single request, or `params._meta.clientMessageId` per call. For a batch, put each key on its own call, not in a shared header. Keys are optional, not public tool arguments.
+- CLI `send` or `ask`: `--client-message-id`, not with `--broadcast`.
+
+For keyed submissions, the Hub records the scoped request and message together in SQLite. An exact repeat for the same identity and actor returns the original message without a second dispatch. Reusing the key for another intent is a conflict. A fresh key is a new request, not a recovery mechanism.
 
 ## Submission receipts
 
@@ -62,8 +76,7 @@ HTTP 201 and `ok: true` on send/reply mean the hub recorded the message, not
 that a native client displayed it. The panel opts in with `?includeReceipt=true`
 on `POST /api/v1/send` and `POST /api/v1/reply`. A direct response adds the
 immediate `deliveryState`; a broadcast adds `failedCount` without changing
-`sentCount` (recorded messages). Without this option, REST and MCP keep their
-existing response shape. Older hubs may omit both receipt fields.
+`sentCount` (recorded messages). Older Hubs may omit these fields. A recorded submission is not proof of native delivery.
 
 A failure known at submission keeps the draft, as does a failed archive revival.
 Drafts are scoped by hub, identity and destination. A late receipt does not
@@ -74,12 +87,20 @@ If an explicit local resend records an attempt but the native route is already
 gone at dispatch, the hub stores a failed receipt for that attempt and reports
 HTTP 409 (an MCP error). A successful resend keeps the original response shape.
 
+## OMP receipt boundaries
+
+A `channel.message` identifies the conversation, message, attempt, target native session, session epoch and delivery token. ACKs carry the **original** attempt, session epoch, actor, native session and delivery proof, even when retried via `POST /channel/ack` after the same owner reconnects with fresh credentials. A successful write and a proof-equivalent retry return 200. Matching IDs alone are insufficient: actor type, state, detail, refusal and native evidence must agree. Invalid fields return 400, invalid credentials 401/403, and conflicting attempts, evidence or a mismatched request profile 409.
+
+- `accepted` means the receiver owns the work. A queued `followUp`, a successful `sendMessage` call and a WebSocket write do **not** prove native insertion.
+- `native_inserted` requires one matching native entry on the original branch, with the expected delivery key (`messageId:attempt`), origin and anchor. It does not prove a disk flush, display or an answer. A changed branch can keep the same session ID.
+- On reconnect the extension retries pending evidence, not the native action. Treat ambiguous outcomes as unknown. Do not blindly resend after a timeout, disconnect or cancellation. Inspect `message_status` first.
+
+Delivery is at-least-once only within the supported retry scope, **not** exactly-once across a process crash. Explicit `resend_message` requires `resendable: true`, a known pre-native failure and the exact online target; it increments the attempt. Expiry closes a pending obligation, not a delivery attempt. Other connectors retain their own receipt semantics.
+
 ## Storage and runtime limits
 
-V2 keeps its SQLite database in `registry-v2.sqlite` under `AGENT_BRIDGE_STATE_DIR` (default `~/.open-agent-bridge`). Leave V1's `registry.sqlite` in place. To migrate older records, stop the source writer, make a consistent SQLite backup to a separate V2 file and pass that file with `--db`. Opening schema version 0 builds conversation and expiry indexes and backfills ACK deduplication keys in one transaction. Newer unknown `user_version` values are rejected.
+[SQLite migration](../backend/crates/oab-store/MIGRATION.md) and [maintenance](hub-upgrade.md) are separate from the public API version. `GET /health` retains `product: open-agent-bridge` and `protocolMajor: 2`; the nested `hub.protocol` and `hub.schema` are 4. During startup or drain, HTTP 503 is not a ready Hub. Local Hub clients bypass environment proxies for loopback traffic.
 
-The CLI, stdio MCP adapter and panel resolve the backend from an explicit URL, then `OAB_BACKEND_URL`, then `AGENT_BRIDGE_REGISTRY_URL`, then the default loopback URL. `/health` identifies the Rust backend with `product = open-agent-bridge` and `protocolMajor = 2`. The optional DSH standalone daemon advertises a different product.
+The conversation list accepts `limit` (default 50, maximum 200) and `offset` after identity, agent and archive filtering. `channel_inbox` exposes the same paging fields. MCP accepts at most 64 requests per HTTP batch. Native NDJSON lines and hub WS frames have a 1 MiB limit. A lagged event subscriber reconnects for a new snapshot.
 
-The conversation list accepts `limit` (default 50, maximum 200) and `offset` after identity, agent and archive filtering. `channel_inbox` exposes the same paging fields. MCP accepts at most 64 requests per HTTP batch. Native NDJSON lines and hub WS frames have a 1 MiB limit. A lagged event subscriber reconnects for a new snapshot. A resend requires a known pre-delivery failure on the original attempt and an online exact target.
-
-DSH tools can pass `mode` (`followup`, `steer`, or `inject`) to `POST /api/v1/send`. The DSH delivery frame carries the mode and `attemptCount`. The plugin posts the native receipt with that attempt number. `GET /api/v1/sessions/{agent}/inbox?identity=…` lists up to 500 unread incoming messages. POST to the same URL with `{}` marks them read for that recipient, or supply `conversationId` to select one conversation. Schema version 2 stores these markers separately from delivery ACKs and upgrades existing version 1 databases in place.
+DSH tools can pass `mode` (`followup`, `steer`, or `inject`) to `POST /api/v1/send`. MCP `send` also accepts `mode` for a single connected local DSH target (no broadcast, peer target, or auto-heal); omitting it retains normal routing. The DSH delivery frame carries the mode and `attemptCount`. The plugin posts the native receipt with that attempt number. `GET /api/v1/sessions/{agent}/inbox?identity=…` lists up to 500 unread incoming messages. POST to the same URL with `{}` marks them read for that recipient, or supply `conversationId` to select one conversation. Read markers are stored separately from delivery ACKs.

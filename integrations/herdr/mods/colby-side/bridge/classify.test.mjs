@@ -11,11 +11,27 @@ test("a fresh unknown is still in flight; only an old one is a problem", () => {
   assert.equal(classify(conv(30), status, NOW, R), "delivering");
   assert.equal(classify(conv(300), status, NOW, R), "stuck");
   assert.equal(classify(conv(300), { state: "unknown" }, NOW, R), "unknown");
+  assert.equal(classify(conv(1), { state: "unknown", lastAckState: "failed" }, NOW, R), "unknown");
 });
 
 test("failed outranks an expired conversation", () => {
   assert.equal(classify(conv(10, { status: "expired" }), { state: "failed" }, NOW, R), "failed");
   assert.equal(classify(conv(10, { status: "expired" }), { state: "delivered" }, NOW, R), "expired");
+});
+
+test("registry expiry bit applies to pending states, not fresh terminal evidence", () => {
+  const row = conv(300, { expired: true, status: "queued" });
+  for (const state of ["queued", "dispatched", "accepted", "unknown"]) {
+    assert.equal(classify(row, { state }, NOW, R), "expired", state);
+  }
+  assert.equal(classify(conv(5, { expired: true }, { attemptCount: 1 }),
+    { state: "queued", attemptCount: 2 }, NOW, R), "delivering", "later retry refreshed the deadline");
+  assert.equal(classify(row, { state: "failed" }, NOW, R), "failed");
+  assert.equal(classify(row, { state: "unknown", lastAckState: "failed" }, NOW, R), "unknown");
+  for (const state of ["native_inserted", "displayed", "answered"]) {
+    assert.equal(classify(row, { state }, NOW, R), "ok", state);
+  }
+  assert.equal(classify(conv(300, { expired: false }), { state: "queued" }, NOW, R), "stuck");
 });
 
 test("a reply is only awaited when the sender asked for one", () => {
@@ -371,4 +387,39 @@ test("a role keeps its session unless all four conditions hold", () => {
 test("two gone roles cannot claim the same new session", () => {
   const roles = [{ name: "r1", session: "o1", terminal: "t1" }, { name: "r2", session: "o2", terminal: "t1" }];
   assert.deepEqual(follow(roles, [live("new", "n")], { new: "t1" }).map((f) => f.name), ["r1"]);
+});
+
+test("V4 queued and accepted are not insertion, display or answer", () => {
+  for (const state of ["queued", "dispatched", "delivered_to_bridge", "accepted"]) {
+    assert.equal(classify(conv(5), { state }, NOW, R), "delivering");
+    assert.equal(classify(conv(180), { state }, NOW, R), "stuck");
+  }
+  assert.equal(classify(conv(5), { state: "native_inserted" }, NOW, R), "ok");
+  const question = conv(5, {}, { expectsResponse: true });
+  assert.equal(classify(question, { state: "native_inserted" }, NOW, R), "waiting");
+  assert.equal(classify(question, { state: "answered" }, NOW, R), "ok");
+});
+
+test("both legacy and new Codex launchers pass one wrapper, project and claim prompt", () => {
+  const role = { name: "worker", spawn: { nonce: "n123", folder: "C:/a b" } };
+  for (const launcher of [R.launchers.codex, { argv: ["C:/bin/oab.exe", "codex", "start"] }]) {
+    const args = spawnArgs(role, launcher, "card", null, "dev");
+    assert.equal(args[args.indexOf("--cwd") + 1], "C:/a b");
+    assert.deepEqual(args.slice(args.indexOf("--") + 2, -1), ["wrap", "codex", "--project", "C:/a b", "--name", "worker", "--profile", "dev", "--"]);
+    assert.match(args.at(-1), /bind:n123/);
+  }
+});
+
+test("a relative Codex project is resolved once by hc's cwd, not nested twice", () => {
+  const role = { name: "review", spawn: { nonce: "n123", folder: "subdir" } };
+  const args = spawnArgs(role, R.launchers.codex, "card", null);
+  assert.equal(args.filter(arg => arg === "subdir").length, 1);
+  assert.equal(args.includes("--project"), false);
+  assert.equal(args[args.indexOf("--profile") + 1], "default");
+});
+
+test("leading hyphens in names and profiles are values, not extra switches", () => {
+  const args = spawnArgs({ name: "-worker", spawn: { nonce: "n123" } }, R.launchers.codex, "card", null, "-dev");
+  assert.ok(args.includes("--name=-worker"));
+  assert.ok(args.includes("--profile=-dev"));
 });

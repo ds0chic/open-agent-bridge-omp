@@ -54,11 +54,15 @@ async function request(directory, frame) {
 
 async function testDir(t, label) {
   const root = await mkdtemp(join(tmpdir(), "oc-"));
-  const original = process.env.XDG_RUNTIME_DIR;
+  const original = ["XDG_RUNTIME_DIR", "AGENT_BRIDGE_STATE_DIR", "OAB_PROFILE"].map((key) => [key, process.env[key]]);
   process.env.XDG_RUNTIME_DIR = root;
+  process.env.AGENT_BRIDGE_STATE_DIR = root;
+  process.env.OAB_PROFILE = "default";
   t.after(async () => {
-    if (original === undefined) delete process.env.XDG_RUNTIME_DIR;
-    else process.env.XDG_RUNTIME_DIR = original;
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(root, { recursive: true, force: true });
   });
   return join(root, label);
@@ -177,4 +181,118 @@ test("OpenCode 1.x ignores history, rejects delivery before activity, and evicts
   } finally {
     await pluginHooks.dispose();
   }
+});
+
+async function syntheticInbox(t, label, promptAsync) {
+  const directory = await testDir(t, label);
+  const hooks = await plugin.server({
+    directory,
+    client: { session: {
+      get: async ({ path: { id } }) => ({ data: { id, directory } }),
+      promptAsync,
+    } },
+  });
+  for (const sessionID of ["A", "B"]) await hooks["chat.message"]({ sessionID });
+  return { directory, hooks };
+}
+
+test("OpenCode deduplicates a pending and settled delivery per session and attempt", async (t) => {
+  const calls = [];
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const { directory, hooks } = await syntheticInbox(t, "dedupe", async ({ path: { id } }) => {
+    calls.push(id);
+    if (id === "A") await blocked;
+  });
+  try {
+    const a = { ...frameTo("A"), id: "m:1" };
+    const first = request(directory, a);
+    const duplicate = request(directory, a);
+    assert.deepEqual(await request(directory, { ...a, sessionId: "B" }),
+      { type: "ack", ok: true, id: "m:1", sessionId: "B" });
+    assert.deepEqual(calls, ["A", "B"]);
+    assert.equal((await request(directory, { ...a, message: { content: "conflict" } })).type, "unknown");
+    release();
+    const accepted = { type: "ack", id: "m:1", sessionId: "A", ok: true };
+    assert.deepEqual(await first, accepted);
+    assert.deepEqual(await duplicate, accepted);
+    assert.deepEqual(await request(directory, a), accepted);
+    assert.equal((await request(directory, { ...a, message: { content: "conflict" } })).type, "unknown");
+    assert.deepEqual(calls, ["A", "B"]);
+    assert.equal((await request(directory, { ...a, id: "m:2" })).type, "ack");
+    assert.deepEqual(calls, ["A", "B", "A"]);
+  } finally {
+    release();
+    await hooks.dispose();
+  }
+});
+
+test("OpenCode: an ambiguous callback failure is never a pre-native refusal or a second injection", async (t) => {
+  let calls = 0;
+  const { directory, hooks } = await syntheticInbox(t, "callback", async ({ path: { id } }) => {
+    calls++;
+    if (id === "A") throw new Error("simulated callback response loss");
+    return { error: "simulated SDK error" };
+  });
+  try {
+    for (const id of ["A", "B"]) {
+      const first = await request(directory, frameTo(id));
+      assert.equal(first.type, "unknown");
+      assert.equal(first.ok, false);
+      assert.equal(first.phase, undefined);
+      assert.equal(first.sessionId, id);
+      assert.deepEqual(await request(directory, frameTo(id)), first);
+    }
+    assert.equal(calls, 2);
+    assert.deepEqual(await request(directory, frameTo("not-open")), {
+      type: "rejected", code: "binding_not_current", phase: "pre_native",
+      id: "test-not-open", sessionId: "not-open", ok: false,
+    });
+    assert.equal(calls, 2);
+  } finally {
+    await hooks.dispose();
+  }
+});
+
+test("OpenCode bounds outstanding callbacks without blocking pings or refusing duplicates", async (t) => {
+  let calls = 0;
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const { directory, hooks } = await syntheticInbox(t, "busy", async () => {
+    calls++;
+    await blocked;
+  });
+  try {
+    const event = (i) => ({ ...frameTo("A"), id: "delivery-" + i });
+    const requests = Array.from({ length: 16 }, (_, i) => request(directory, event(i)));
+    const duplicate = request(directory, event(1));
+    const busy = await request(directory, event(16));
+    assert.equal(busy.code, "inbox_busy");
+    assert.equal(busy.phase, "pre_native");
+    assert.equal((await request(directory, { type: "ping" })).type, "pong");
+    assert.equal(calls, 16);
+    release();
+    for (const ack of await Promise.all([...requests, duplicate])) assert.equal(ack.type, "ack");
+    assert.equal(calls, 16);
+  } finally {
+    release();
+    await hooks.dispose();
+  }
+});
+
+test("OpenCode named profiles use the normalized, separate Rust inbox namespace", async (t) => {
+  const directory = await testDir(t, "scope");
+  process.env.OAB_PROFILE = "-Blue";
+  const hooks = await plugin.server({ directory, client: { session: {} } });
+  const hash = createHash("sha256").update(directory).digest("hex").slice(0, 12);
+  const scoped = process.platform === "win32"
+    ? "\\\\.\\pipe\\open-agent-bridge-profile--blue-inbox-" + process.pid + "-" + hash
+    : join(process.env.AGENT_BRIDGE_STATE_DIR, "profiles", "-blue", "run", "inbox-" + process.pid + "-" + hash + ".sock");
+  try {
+    assert.equal(typeof listeners.get(scoped), "function");
+    assert.equal(listeners.has(inbox(directory)), false);
+  } finally {
+    await hooks.dispose();
+  }
+  assert.equal(listeners.has(scoped), false);
 });

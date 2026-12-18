@@ -3,7 +3,6 @@ use oab_connectors::{ConnectorRegistry, SystemSnapshot};
 use oab_protocol::api::{ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, LifecycleState};
 use oab_sys::proc_tree::find_connectors_dir;
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub fn sibling_bin(name: &str) -> PathBuf {
     let exe_name = if cfg!(windows) {
@@ -23,7 +22,7 @@ pub fn sibling_bin(name: &str) -> PathBuf {
 pub fn cmd_setup(
     harness: &str,
     project: Option<PathBuf>,
-    identity: &str,
+    identity: Option<&str>,
     desktop: bool,
     backend_url: &str,
 ) -> Result<()> {
@@ -32,7 +31,7 @@ pub fn cmd_setup(
     let connectors_dir = find_connectors_dir();
     let req = ConnectorSetupRequest {
         project_path: project.map(|p| p.display().to_string()),
-        identity: Some(identity.to_string()),
+        identity: identity.map(str::to_owned),
         desktop: Some(desktop),
         backend_url: Some(backend_url.to_string()),
     };
@@ -90,9 +89,9 @@ fn report_setup_all(results: Vec<(&str, Result<ConnectorSetupResponse>)>) -> Res
     Ok(())
 }
 
-pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
+pub async fn cmd_doctor(backend_url: &str, identity: &str) -> Result<()> {
     let base = backend_url.trim_end_matches('/');
-    println!("open-agent-bridge V2 Doctor");
+    println!("open-agent-bridge Doctor");
     println!("────────────────────────────────────────");
     let exe = std::env::current_exe()?;
     println!("✓ CLI Binary:    {}", exe.display());
@@ -115,11 +114,9 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
         println!("! Connectors dir not found beside executable");
     }
 
-    let client = crate::hub_http_builder(base)
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client = crate::http_client(base)?;
     let status_res = client.get(format!("{base}/api/v1/status"))
-        .query(&[("includeSessions", "true")]).send().await;
+        .query(&[("includeSessions", "true"), ("identity", identity)]).send().await;
     let mut hub_sessions: Option<Vec<DiscoveredSession>> = None;
     let backend_ok = match status_res {
         Ok(r) if r.status().is_success() => {
@@ -139,7 +136,17 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
             }
             true
         }
-        _ => {
+        Ok(response) => {
+            let status = response.status();
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                let body: serde_json::Value = response.json().await.unwrap_or_default();
+                if body["code"].as_str() == Some("hub_draining") {
+                    anyhow::bail!("Backend in maintenance at {base} (starting or draining); retry shortly");
+                }
+            }
+            anyhow::bail!("Backend status unavailable at {base} (HTTP {status})");
+        }
+        Err(_) => {
             println!("✗ Backend offline at {base} (start headless with `oab up` or `oab-server`)");
             false
         }
@@ -162,6 +169,9 @@ pub async fn cmd_doctor(backend_url: &str) -> Result<()> {
 
     let (discovered, source) = match hub_sessions {
         Some(sessions) => (sessions, "Hub session snapshot"),
+        None if identity != "global" || oab_sys::hub::profile_name() != oab_sys::hub::DEFAULT_PROFILE => {
+            anyhow::bail!("Hub session snapshot unavailable for identity {identity} at {base}; local discovery cannot verify this scope");
+        }
         None => {
             // Preserve the legacy/offline doctor result without pretending an
             // unregistered process is online in the configured Hub.

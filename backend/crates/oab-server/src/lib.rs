@@ -1,3 +1,5 @@
+mod drain;
+pub mod admin;
 pub mod routes_api;
 pub mod routes_compat;
 pub mod routes_mcp;
@@ -7,9 +9,10 @@ pub mod tailscale;
 pub mod ws_hub;
 
 use anyhow::Result;
-use axum::extract::Request;
+use drain::Kind;
+use axum::extract::{Request, State};
 use axum::http::header::{HOST, ORIGIN};
-use axum::http::{StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -25,8 +28,39 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(routes_api::router())
         .merge(routes_mcp::router())
         .merge(ws_hub::router())
+        .layer(middleware::from_fn_with_state(state.clone(), admission))
+        .merge(admin::router())
         .layer(middleware::from_fn(local_callers_only))
         .with_state(state)
+}
+
+async fn admission(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut profiles = req.headers().get_all("x-oab-profile").iter();
+    if profiles.next().is_some_and(|v| !v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case(state.profile())))
+        || profiles.next().is_some() {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error":"wrong Hub profile"}))).into_response();
+    }
+    let Some(drain) = state.drain.get() else { return next.run(req).await };
+    if req.method() == Method::GET && req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let kind = if req.method() == Method::POST && req.uri().path() == "/channel/ack" {
+        Kind::Receipt
+    } else {
+        Kind::Work
+    };
+    let Some(_permit) = drain.enter(kind) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "1")],
+            Json(serde_json::json!({"error": "Hub maintenance", "code": "hub_draining"})),
+        ).into_response();
+    };
+    next.run(req).await
 }
 
 /// `Host` names a literal IP address or `localhost`. A DNS-rebinding page reaches the
@@ -92,8 +126,18 @@ fn local_wake_allowed(addr: CallerAddress, headers: &axum::http::HeaderMap) -> b
 
 pub async fn sweep_expired_once(state: &AppState) -> Result<()> {
     state.lifecycle_invalidations().await;
-    for ack in state.store.expire_due(now_ms())? {
-        state.publish_ack(&ack)?;
+    // Expiry is a projection change, never a client failure or a receipt.
+    let identities = state.db(|store| {
+        let mut ids = std::collections::HashSet::new();
+        for ack in store.expire_due(now_ms())? {
+            if let Some(message) = store.get_message(&ack.message_id)? {
+                ids.insert(message.identity.unwrap_or_else(|| "global".into()));
+            }
+        }
+        Ok(ids)
+    }).await?;
+    for identity in identities {
+        state.publish(&identity, Some(vec![]), "channel.expired", serde_json::Value::Null);
     }
     Ok(())
 }
@@ -103,6 +147,13 @@ pub fn spawn_expiry_sweep(state: Arc<AppState>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             ticker.tick().await;
+            let _permit = match state.drain.get() {
+                Some(drain) => match drain.enter(Kind::Work) {
+                    Some(permit) => Some(permit),
+                    None => continue,
+                },
+                None => None,
+            };
             if let Err(e) = sweep_expired_once(&state).await {
                 tracing::error!("expiry sweep failed: {e:#}");
             }
@@ -110,20 +161,31 @@ pub fn spawn_expiry_sweep(state: Arc<AppState>) {
     });
 }
 
-pub async fn serve(state: Arc<AppState>, mut shutdown_rx: mpsc::UnboundedReceiver<()>, addr: SocketAddr) -> Result<()> {
+pub async fn serve(state: Arc<AppState>, shutdown_rx: mpsc::UnboundedReceiver<()>, addr: SocketAddr) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_listener(state, shutdown_rx, listener).await
+}
+
+pub async fn serve_listener(
+    state: Arc<AppState>,
+    mut shutdown_rx: mpsc::UnboundedReceiver<()>,
+    listener: tokio::net::TcpListener,
+) -> Result<()> {
     let bound = listener.local_addr()?;
     state.set_backend_base_url(format!("http://127.0.0.1:{}", bound.port())).await;
     tracing::info!("oab-server listening on http://{bound} (HTTP MCP: http://{bound}/mcp)");
     spawn_expiry_sweep(Arc::clone(&state));
-    state.tailscale.spawn_background_loop(Arc::clone(&state));
+    // Provisional candidates start their peer loop only on activation.
+    if state.drain.get().is_none() {
+        state.tailscale.spawn_background_loop(Arc::clone(&state));
+    }
     let shutdown_state = Arc::clone(&state);
     let app = router(state);
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = shutdown_rx.recv() => {},
-                _ = tokio::signal::ctrl_c() => {},
+                _ = tokio::signal::ctrl_c() => admin::interrupt(&shutdown_state).await,
             }
             shutdown_state.tailscale.shutdown().await;
         })

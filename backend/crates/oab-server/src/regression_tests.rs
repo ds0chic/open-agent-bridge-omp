@@ -3,6 +3,7 @@
 //! never calls discovery, heal or gc on the host machine.
 
 mod lifecycle;
+mod v4;
 
 use crate::router;
 use crate::state::AppState;
@@ -331,7 +332,7 @@ mod rc3 {
         let aid = "client-claude-code-rc3hb";
         let sidecar = write_claude_sidecar(dir.path(), "sess-HB", &pipe);
         mount_claude(&state, aid, "sess-HB", &pipe, &sidecar).await;
-        state.agents.write().await.get_mut(aid).unwrap().last_heartbeat = oab_store::now_ms() - 61_000;
+        state.registry.write().await.agents.get_mut(aid).unwrap().last_heartbeat = oab_store::now_ms() - 61_000;
 
         let row = agent_row(&c, &base, aid).await.unwrap();
         assert_eq!(row["healthy"], true);
@@ -366,7 +367,7 @@ mod rc3 {
             .unwrap();
         assert!(r.status().is_success());
         let mut ws = identify(&base, "client-claude-code-rc3real").await;
-        assert!(state.surrogates.read().await.is_empty());
+        assert!(state.registry.read().await.surrogates.is_empty());
         assert!(agent_row(&c, &base, "client-claude-rc3surr").await.is_none());
 
         let r = c
@@ -386,7 +387,7 @@ mod rc3 {
         let sidecar2 = write_claude_sidecar(dir.path(), sid2, &pipe);
         mount_claude(&state, "client-claude-code-rc3same", sid2, &pipe, &sidecar2).await;
         register(&c, &base, "client-claude-code-rc3same", "claude", sid2, ID).await;
-        assert!(state.surrogates.read().await.is_empty());
+        assert!(state.registry.read().await.surrogates.is_empty());
     }
 }
 
@@ -439,7 +440,7 @@ async fn rc2_offline_target_fails_explicitly_without_heal() {
     let res = mcp(&c, &base, "message_client_session", json!({ "sessionId": sid, "message": "rc2", "identity": ID })).await;
     assert_eq!(res["isError"], true);
     assert_eq!(stored_conversations(&state), 0);
-    assert!(state.surrogates.read().await.is_empty());
+    assert!(state.registry.read().await.surrogates.is_empty());
 }
 
 /// RC-2: `autoHeal=true` is honoured only as an explicit opt-in; in an isolated hub with
@@ -607,7 +608,7 @@ async fn rc5_foreign_sessions_are_invisible_and_unhealable() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 409);
     }
-    assert!(state.surrogates.read().await.is_empty());
+    assert!(state.registry.read().await.surrogates.is_empty());
     assert_eq!(stored_conversations(&state), 0);
 }
 
@@ -1027,7 +1028,7 @@ async fn rc4_forged_ack_is_refused() {
     };
     for actor in [json!("rc4-forger"), Value::Null] {
         let (code, body) = post_status(&c, format!("{base}/channel/ack"), forged(actor.clone())).await;
-        assert_eq!(code, 403, "forged ack by {actor} accepted: {body}");
+        assert_eq!(code, if actor.is_null(){400}else{409}, "forged ack by {actor} accepted: {body}");
     }
     let status: Value = c
         .get(format!("{base}/channel/messages/{conv}/{mid}/status"))
@@ -1045,8 +1046,9 @@ async fn rc4_forged_ack_is_refused() {
     // The target itself still acknowledges.
     let ok = json!({ "conversationId": conv, "messageId": mid, "state": "displayed_to_client",
                      "actorId": "client-claude-rc4ack", "actorType": "client" });
-    let (code, body) = post_status(&c, format!("{base}/channel/ack"), ok).await;
-    assert_eq!(code, 201, "{body}");
+    let (code, body) = post_status(&c, format!("{base}/channel/ack"), ok.clone()).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(post_status(&c,format!("{base}/channel/ack"),ok).await,(code,body));
 }
 
 /// RC-4 (AST-03): a DSH connection may acknowledge only messages for sessions it owns.
@@ -1178,6 +1180,81 @@ async fn dsh_hello(base: &str, sid: &str) -> Ws {
     ws
 }
 
+/// Check the public streamable-HTTP MCP tool against a local, in-process
+/// DSH fixture. A supplied mode must reach the wire, not just tools/list.
+#[tokio::test]
+async fn mcp_send_dsh_modes_reach_the_local_recipient() {
+    let (base, _state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let sid = "dsh-mode-test";
+    let mut ws = dsh_hello(&base, sid).await;
+    async fn next(ws: &mut Ws, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = ws.next().await {
+                if let WsMsg::Text(text) = frame.unwrap() {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if value["type"] == kind { return value; }
+                }
+            }
+            panic!("fixture socket closed before {kind}")
+        }).await.expect("timed out waiting for local fixture")
+    }
+    next(&mut ws, "welcome").await;
+    for mode in [None, Some("followup"), Some("steer"), Some("inject")] {
+        let mut args = json!({"sessionId":sid,"identity":ID,"message":"mode fixture","expectsResponse":false});
+        if let Some(mode) = mode { args["mode"] = json!(mode); }
+        let result = mcp(&c, &base, "send", args).await;
+        assert_ne!(result["isError"], true, "{result}");
+        let frame = next(&mut ws, "deliver").await;
+        assert_eq!(frame["sessionId"], sid);
+        assert_eq!(frame["message"]["mode"], mode.unwrap_or("followup"));
+        assert_eq!(frame["message"]["meta"].get("dshOnly").and_then(Value::as_bool), mode.map(|_| true));
+    }
+
+    // A keyed retry (e.g. a lost response) is a lookup, even after the
+    // recipient unregisters. Do not require it to be live a second time.
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(oab_protocol::mcp::HEADER_CLIENT_MESSAGE_ID, "mcp-dsh-mode-retry".parse().unwrap());
+    let keyed = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let args = json!({"sessionId":sid,"identity":ID,"message":"retry fixture","mode":"steer","expectsResponse":false});
+    let sent = mcp(&keyed, &base, "send", args.clone()).await;
+    assert_ne!(sent["isError"], true, "{sent}");
+    let first = next(&mut ws, "deliver").await;
+    ws.send(WsMsg::Text(json!({"type":"hello","identity":ID,"sessions":[]}).to_string().into())).await.unwrap();
+    next(&mut ws, "welcome").await;
+    let replay = mcp(&keyed, &base, "send", args).await;
+    assert_ne!(replay["isError"], true, "{replay}");
+    let text = mcp_text(&replay);
+    let body: Value = serde_json::from_str(text.split_once("\n\n").unwrap().1).unwrap();
+    assert!(first["message"]["messageId"].is_string());
+    assert_eq!(body["message"]["messageId"], first["message"]["messageId"]);
+}
+
+#[tokio::test]
+async fn mcp_send_refuses_unsupported_mode_without_writing_messages() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let other = "local-standard-fixture";
+    register(&c, &base, other, "legacy", "plain-sid", ID).await;
+    let _live_other = identify(&base, other).await;
+    for (args, reason) in [
+        (json!({"mode":"later","target":other}), "Invalid DSH mode"),
+        (json!({"mode":null,"target":other}), "Invalid DSH mode"),
+        (json!({"mode":"steer","broadcast":true}), "Explicit MCP mode"),
+        (json!({"mode":"followup","target":"peer::target"}), "Explicit MCP mode"),
+        (json!({"mode":"inject","target":"missing","autoHeal":true}), "Explicit MCP mode"),
+        (json!({"mode":"followup","target":other}), "connected local DSH"),
+    ] {
+        let mut args = args;
+        args["identity"] = json!(ID);
+        args["message"] = json!("mode fixture");
+        let result = mcp(&c, &base, "send", args).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(mcp_text(&result).contains(reason), "{result}");
+    }
+    assert_eq!(stored_conversations(&state), 0);
+}
+
 /// RC-7 (OPUS-13): a DSH connection's first hello does not replay messages stored for
 /// its sessions while it was away.
 #[tokio::test]
@@ -1217,10 +1294,10 @@ async fn rc7_offline_dsh_session_is_refused_and_not_stored() {
     assert_eq!(stored_conversations(&state), before);
 }
 
-/// RC-7 (OPUS-10, audit D7): an expired message gets exactly one terminal `failed` ack and
-/// leaves the pending list; a message the client already displayed is not expired.
+/// RC-7: expiry closes a pending question without creating a public failed receipt.
+/// A message the client already displayed is not expired.
 #[tokio::test]
-async fn rc7_expired_message_gets_one_terminal_failed_ack() {
+async fn rc7_expiry_is_private_and_never_a_failed_receipt() {
     use oab_protocol::compat::{ChannelAck, ChannelDeliveryState};
     let (_base, state, _d) = server().await;
     let past = Some(oab_store::now_ms() - 1_000);
@@ -1229,6 +1306,7 @@ async fn rc7_expired_message_gets_one_terminal_failed_ack() {
     state
         .store
         .add_ack(ChannelAck {
+            refusal: None,
             conversation_id: "rc7-conv-shown".into(),
             message_id: "rc7-shown-1".into(),
             state: ChannelDeliveryState::DisplayedToClient,
@@ -1249,10 +1327,10 @@ async fn rc7_expired_message_gets_one_terminal_failed_ack() {
         .iter()
         .filter(|a| a.state == ChannelDeliveryState::Failed)
         .collect();
-    assert_eq!(failed.len(), 1, "expected one terminal ack: {:?}", snap.acknowledgements);
-    assert_eq!(failed[0].actor_id, "registry");
-    assert_eq!(failed[0].attempt_count, Some(1));
-    assert!(failed[0].detail.as_deref().unwrap_or("").contains("Expired without reply"));
+    assert!(failed.is_empty(),"expiry must not look like native failure: {failed:?}");
+    let status=state.store.message_receipts("rc7-conv-exp","rc7-exp-1",Some(ID)).unwrap().unwrap().status(false,None);
+    assert_eq!(status.state,"queued");
+    assert!(!status.resendable);
     let pending: Vec<String> = state
         .store
         .list_conversations(true)
@@ -1501,7 +1579,7 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
 
     let (base, state, _dir) = server().await;
     let c = reqwest::Client::new();
-    let short = format!("oab-r4-omp-{}", uuid::Uuid::new_v4());
+    let short = format!("oab-r4-opencode-{}", uuid::Uuid::new_v4());
     let pipe = format!(r"\\.\pipe\{short}");
     let native_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls_sink = Arc::clone(&native_calls);
@@ -1518,9 +1596,9 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
                 let v: Value = serde_json::from_str(&line).unwrap_or_default();
                 if v["type"] == "user" {
                     calls_sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let id = v["id"].as_str().unwrap_or("");
+                    let reply = json!({"type":"ack","id":v["id"],"sessionId":v["sessionId"],"ok":true});
                     let _ = w
-                        .write_all(format!("{{\"type\":\"ack\",\"id\":\"{id}\",\"ok\":true}}\n").as_bytes())
+                        .write_all(format!("{reply}\n").as_bytes())
                         .await;
                     let _ = w.flush().await;
                 }
@@ -1530,12 +1608,12 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
 
     let pid = std::process::id();
     let owner = oab_sys::proc_tree::ProcessOwner::capture(pid).unwrap();
-    let aid = "surrogate-omp-r4";
-    let sid = "omp-sess-r4";
+    let aid = "surrogate-opencode-r4";
+    let sid = "opencode-sess-r4";
     // The isolated Hub uses an injected read-only host snapshot. The actual
     // user-turn path below still exercises the disposable Windows named pipe.
     state.test_inbox.lock().unwrap().insert(pipe.clone(),
-        serde_json::from_value(json!({"sessionId":sid})).unwrap());
+        serde_json::from_value(json!({"sessionId":sid,"sessions":[{"sessionId":sid}]})).unwrap());
     let endpoint = oab_connectors::DeliveryEndpoint::HostInboxPipe {
         owner,
         pipe: pipe.clone(),
@@ -1546,7 +1624,7 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
             aid,
             crate::state::SurrogateTarget {
                 mount_id: uuid::Uuid::new_v4(),
-                harness: "omp".into(),
+                harness: "opencode".into(),
                 endpoint,
                 pid,
                 identity: ID.into(),
@@ -1554,7 +1632,7 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
                 sidecar_path: None,
             },
             "C:\\proj",
-            Some("omp-r4".into()),
+            Some("opencode-r4".into()),
         )
         .await
         .unwrap();
@@ -1579,13 +1657,13 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(native_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Case 2: Pre-native ACK succeeds, post-native `displayed_to_client` ACK fails -> 1 native call, status stays unknown & non-resendable
+    // Case 2: Pre-native ACK succeeds, post-native `accepted` ACK fails -> 1 native call, only dispatch is known; status remains non-resendable
     state
         .store
         .exec_raw_batch(
             "DROP TRIGGER fail_pre_ack;
              CREATE TRIGGER fail_post_ack BEFORE INSERT ON channel_acks
-             WHEN json_extract(NEW.payload_json, '$.state') = 'displayed_to_client'
+             WHEN json_extract(NEW.payload_json, '$.state') = 'accepted'
              BEGIN SELECT RAISE(ABORT, 'simulated post-native ack failure'); END;",
         )
         .unwrap();
@@ -1610,7 +1688,7 @@ async fn r4_opus_14_surrogate_pre_native_ack_failure_and_post_native_unknown_sta
         .json()
         .await
         .unwrap();
-    assert_eq!(st["state"], "unknown", "{st}");
+    assert_eq!(st["state"], "dispatched", "{st}");
     assert_eq!(st["resendable"], false, "{st}");
 }
 
@@ -1680,6 +1758,7 @@ async fn r4_opus_04_and_r3_04_dsh_catalog_not_woken_and_removed_sessions_drop_ro
     state.store.create_message(m).unwrap();
     state
         .record_and_broadcast_ack(oab_protocol::compat::ChannelAck {
+            refusal: Some(oab_protocol::compat::RefusalProof::NotQueued(1)),
             conversation_id: "conv-dsh-r304".into(),
             message_id: "msg-dsh-r304".into(),
             state: oab_protocol::compat::ChannelDeliveryState::Failed,
@@ -1691,7 +1770,7 @@ async fn r4_opus_04_and_r3_04_dsh_catalog_not_woken_and_removed_sessions_drop_ro
                 oab_protocol::compat::PRE_NATIVE_FAILURE
             )),
             attempt_count: Some(1),
-        })
+        }).await
         .unwrap();
 
     ws.send(WsMsg::Text(

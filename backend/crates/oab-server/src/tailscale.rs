@@ -576,13 +576,6 @@ impl TailscaleManager {
             .collect();
         raw_peers.sort_by(|a, b| a.id.cmp(&b.id));
 
-        let suffix = raw
-            .magic_dns_suffix
-            .as_deref()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-
         struct PendingProbe {
             node: PeerNode,
             target_ip: Option<IpAddr>,
@@ -593,10 +586,7 @@ impl TailscaleManager {
         for rp in raw_peers {
             let mut pid = canonical_peer_id(&rp.dns_name, &rp.id)
                 .unwrap_or_else(|| format!("node-{}", rp.user_id.unsigned_abs()));
-            let clean_dns = rp.dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
-            let external_tailnet =
-                !suffix.is_empty() && !clean_dns.is_empty() && !clean_dns.ends_with(&suffix);
-            if assigned_ids.contains(&pid) || (external_tailnet && assigned_ids.contains(&pid)) {
+            if assigned_ids.contains(&pid) {
                 let tail: String = rp
                     .id
                     .chars()
@@ -762,8 +752,10 @@ impl TailscaleManager {
                                     Some("Remote oab-server rejected authorization".into());
                             } else {
                                 node.bridge_state = PeerBridgeState::TailscaleOnlineNoOab;
-                                node.detail =
-                                    Some("Port 4999 returned non-OAB HTTP 403".into());
+                                node.detail = Some(format!(
+                                    "{} returned non-OAB HTTP 403",
+                                    resp.url().origin().ascii_serialization()
+                                ));
                             }
                         }
                         Ok(resp) => {

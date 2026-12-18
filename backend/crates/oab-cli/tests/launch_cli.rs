@@ -49,30 +49,19 @@ fn non_terminal_launch_stops_before_contacting_hub_or_starting_an_adapter() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("interactively in a local terminal"));
 }
 
-#[cfg(windows)]
 #[test]
-fn omp_owner_helper_returns_the_current_test_process_generation() {
+fn omp_cli_advertises_install_extension_and_rejects_parent_owner() {
     let cli = env!("CARGO_BIN_EXE_oab");
-    let output = Command::new(cli)
+    let help = Command::new(cli).args(["omp", "--help"]).output().unwrap();
+    assert!(help.status.success(), "{:?}", help.stderr);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("install-extension"));
+
+    let obsolete = Command::new(cli)
         .args(["omp", "parent-owner"])
         .output()
         .unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let owner = oab_sys::proc_tree::ProcessOwner::capture(std::process::id()).unwrap();
-    assert!(owner.is_current(owner.pid));
-    assert_eq!(
-        value,
-        serde_json::json!({"pid": owner.pid, "procStart": owner.proc_start})
-    );
-
-    // The internal operation accepts no alternate PID or path.
-    let extra = Command::new(cli)
-        .args(["omp", "parent-owner", "0"])
-        .output()
-        .unwrap();
-    assert!(!extra.status.success());
-    assert!(extra.stdout.is_empty());
+    assert_eq!(obsolete.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&obsolete.stderr).contains("parent-owner"));
 }
 
 #[cfg(target_os = "linux")]
@@ -162,12 +151,16 @@ fn fake_codex_app_server() {
             );
             assert_eq!(
                 commands.len(),
-                4,
+                5,
                 "no broader app-server environment override"
             );
             assert_eq!(
                 commands["mcp_servers.open-agent-bridge.env.AGENT_BRIDGE_IDENTITY"],
                 "test"
+            );
+            assert_eq!(
+                commands["mcp_servers.open-agent-bridge.env.OAB_PROFILE"],
+                "default"
             );
             for key in ["OAB_BACKEND_URL", "AGENT_BRIDGE_STATE_DIR"] {
                 assert_eq!(
@@ -417,6 +410,13 @@ sleep 1
     });
 
     let mut launch_cmd = Command::new("/usr/bin/script");
+    if adapter == "codex" {
+        // Keep the operator's profile and adapter settings out of the fixture.
+        launch_cmd
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("OAB_PROFILE", "default");
+    }
     match codex_mode {
         MockCodex::FailSave => {
             launch_cmd.env("OAB_TEST_FAIL_CODEX_SAVE", "1");

@@ -1,5 +1,7 @@
 # Project Map
 
+> **Mapa histórico de V1 (TypeScript/Vue).** Para el árbol Rust actual, consulta la [arquitectura](docs/architecture.md) y la [guía de uso](README.md).
+
 Memoria operativa rápida para cargar contexto del repo sin releer toda la documentación.
 
 ## Qué es

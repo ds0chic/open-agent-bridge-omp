@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "oab-cli"
-version = "2.1.0"
+version = "2.2.0-dev.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -982,6 +982,7 @@ dependencies = [
  "futures-util",
  "oab-connectors",
  "oab-protocol",
+ "oab-store",
  "oab-sys",
  "reqwest",
  "serde",
@@ -997,13 +998,14 @@ dependencies = [
 
 [[package]]
 name = "oab-connectors"
-version = "2.1.0"
+version = "2.2.0-dev.1"
 dependencies = [
  "anyhow",
  "chrono",
  "dirs",
  "futures-util",
  "hex",
+ "libc",
  "oab-protocol",
  "oab-sys",
  "reqwest",
@@ -1015,21 +1017,20 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "toml_edit",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "oab-protocol"
-version = "2.1.0"
+version = "2.2.0-dev.1"
 dependencies = [
- "chrono",
  "serde",
  "serde_json",
- "uuid",
 ]
 
 [[package]]
 name = "oab-server"
-version = "2.1.0"
+version = "2.2.0-dev.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1050,30 +1051,35 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "oab-store"
-version = "2.1.0"
+version = "2.2.0-dev.1"
 dependencies = [
  "anyhow",
  "chrono",
  "oab-protocol",
+ "oab-sys",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
 ]
 
 [[package]]
 name = "oab-sys"
-version = "2.1.0"
+version = "2.2.0-dev.1"
 dependencies = [
+ "anyhow",
  "dirs",
  "oab-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "uuid",

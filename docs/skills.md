@@ -1,5 +1,7 @@
 # Skills
 
+> **Archivo de V1.** Este registro de skills pertenecía al agente TypeScript. Para herramientas e integraciones actuales, consulta los [conectores](harness-connectors.md) y el [contrato de la API](api-contract.md).
+
 ## Resumen
 
 Las skills builtin se registran en `createDefaultRegistry()` y representan las capacidades operativas por defecto de un agente.

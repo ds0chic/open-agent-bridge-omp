@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build headless OAB V2 Backend ONLY (zero GUI dependencies) into dist\
+  Build headless OAB Backend ONLY (zero GUI dependencies) into dist\
 #>
 [CmdletBinding()]
 param(
@@ -34,5 +34,15 @@ foreach ($bin in @("oab-server.exe", "oab.exe", "open-agent-bridge.exe")) {
   Copy-Item -Force $src (Join-Path $DistBin $bin)
 }
 
-Copy-Item -Recurse -Force (Join-Path $RepoRoot "connectors\*") $DistConn
+$ConnectorRoot = Join-Path $RepoRoot "connectors"
+Get-ChildItem -LiteralPath $ConnectorRoot -Recurse -File -Force | ForEach-Object {
+  $dest = Join-Path $DistConn ($_.FullName.Substring($ConnectorRoot.Length + 1))
+  if ($_.Name -like "*.test.mjs") {
+    # An incremental build may still contain this exact source test from an older package.
+    if (Test-Path -LiteralPath $dest -PathType Leaf) { Remove-Item -LiteralPath $dest -Force }
+  } else {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+  }
+}
 Write-Host "[build-backend] OK -> $DistBin (backend-only)" -ForegroundColor Green

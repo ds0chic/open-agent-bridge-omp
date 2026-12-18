@@ -116,14 +116,16 @@ pub fn render_app(
                     });
 
                 // Local Hub Status Ghost Pill + Popup (colored live dot + quiet muted text)
-                let hub_offline = !state.ws_connected
-                    && (state.status.is_none() || state.connection_error.is_some());
-                let hub_dot_col = if state.ws_connected {
-                    p.success
-                } else if !hub_offline {
-                    p.warning
-                } else {
+                let maintenance = state.in_maintenance();
+                let hub_offline = !maintenance && state.connection_error.is_some();
+                let hub_dot_col = if maintenance {
+                    p.info
+                } else if hub_offline {
                     p.danger
+                } else if state.hub_ready() {
+                    p.success
+                } else {
+                    p.warning
                 };
                 let mut hub_job = egui::text::LayoutJob::default();
                 let mut dot_fmt =
@@ -132,20 +134,26 @@ pub fn render_app(
                 hub_job.append("● ", 0.0, dot_fmt);
                 let mut txt_fmt = egui::TextFormat::simple(
                     egui::FontId::proportional(12.5),
-                    if hub_offline { p.danger } else { p.ink_muted },
+                    if maintenance { p.info } else if hub_offline { p.danger } else { p.ink_muted },
                 );
                 txt_fmt.valign = egui::Align::Center;
                 hub_job.append(
-                    if state.ws_connected {
-                        "本机 Hub "
-                    } else if !hub_offline {
-                        "重连中 "
-                    } else {
+                    if maintenance {
+                        "Hub 维护中 "
+                    } else if hub_offline {
                         "Hub 离线 "
+                    } else if state.hub_ready() {
+                        "本机 Hub "
+                    } else {
+                        "连接中 "
                     },
                     0.0,
                     txt_fmt,
                 );
+                if let Some(id) = state.live_hub_id() {
+                    hub_job.append(&format!("{id} "), 0.0,
+                        egui::TextFormat::simple(egui::FontId::monospace(12.0), p.ink_muted));
+                }
                 let mut chev_fmt =
                     egui::TextFormat::simple(theme::lucide_font(11.5), p.ink_dim);
                 chev_fmt.valign = egui::Align::Center;
@@ -155,7 +163,7 @@ pub fn render_app(
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .width(370.0)
                     .show(|ui| {
-                        ui.strong("本机 Hub 连接与状态");
+                        ui.strong(format!("本机 Hub 连接与状态 · {}", oab_sys::hub::profile_name()));
                         ui.label(
                             egui::RichText::new(format!("命名空间 (identity): {}", state.identity))
                                 .small()
@@ -184,8 +192,16 @@ pub fn render_app(
                             if do_switch {
                                 let next_url = crate::api_client::normalize_backend_url(&state.backend_url_draft);
                                 if !next_url.is_empty() {
-                                    state.switch_backend(next_url.clone());
-                                    let _ = action_tx.send(UiAction::SwitchBackend(next_url));
+                                    match oab_sys::hub::resolve_backend(Some(next_url), None) {
+                                        Ok(url) if url == state.backend_url => {
+                                            let _ = action_tx.send(state.refresh_action());
+                                        }
+                                        Ok(url) => {
+                                            state.switch_backend(url.clone());
+                                            let _ = action_tx.send(UiAction::SwitchBackend(url));
+                                        }
+                                        Err(e) => state.push_toast(true, format!("Hub 地址与当前配置不符：{e}")),
+                                    }
                                 }
                             }
                         });
@@ -204,6 +220,10 @@ pub fn render_app(
                                 .small()
                                 .color(p.ink_muted),
                             );
+                            if let Some(sha) = st.hub_sha256.as_deref() {
+                                ui.label(egui::RichText::new(format!("最近快照 · Hub SHA-256: {sha}"))
+                                    .monospace().small().color(p.ink_muted));
+                            }
                             if st.counts.sleeping != 0 || st.counts.deep_sleep != 0 {
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -560,7 +580,8 @@ pub fn render_app(
 
                     // GC Icon
                     if ui
-                        .add(
+                        .add_enabled(
+                            state.supports("gc"),
                             theme::ghost_pill(
                                 theme::ic_rich(Icon::BrushCleaning, 13.5, p.ink_muted),
                                 false,
@@ -568,6 +589,7 @@ pub fn render_app(
                             )
                             .min_size(egui::vec2(28.0, 26.0)),
                         )
+                        .on_disabled_hover_text("当前 Hub 未开放清理功能")
                         .on_hover_text(parity_tooltip(
                             "清理陈旧残留 (GC) · POST /api/v1/gc",
                             "heal_session(gc=true)",
@@ -599,7 +621,8 @@ pub fn render_app(
                         .min_size(egui::vec2(28.0, 26.0))
                     };
                     if ui
-                        .add(heal_btn)
+                        .add_enabled(state.supports("heal"), heal_btn)
+                        .on_disabled_hover_text("当前 Hub 未开放恢复功能")
                         .on_hover_text(parity_tooltip(
                             "一键恢复掉线会话 · POST /api/v1/heal {all:true}",
                             "heal_session(all=true)",
@@ -615,17 +638,17 @@ pub fn render_app(
         });
     theme::paint_rect_bottom_hairline(ui, top_bar_resp.response.rect, &p);
 
-    // 2. Persistent Disconnect Banner when Hub is offline
-    let show_offline_banner =
-        state.connection_error.is_some() || (!state.ws_connected && state.status.is_none());
-    if show_offline_banner {
-        let banner_resp = egui::Panel::top("oab_disconnect_banner")
+    // Never turn a planned maintenance response into a disconnect alarm.
+    if state.in_maintenance() || state.connection_error.is_some() {
+        let maintenance = state.in_maintenance();
+        let color = if maintenance { p.info } else { p.danger };
+        let banner_resp = egui::Panel::top("oab_connection_banner")
             .frame(
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgba_unmultiplied(
-                        p.danger.r(),
-                        p.danger.g(),
-                        p.danger.b(),
+                        color.r(),
+                        color.g(),
+                        color.b(),
                         28,
                     ))
                     .inner_margin(egui::Margin::symmetric(14, 7)),
@@ -633,25 +656,29 @@ pub fn render_app(
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let detail = state
-                        .connection_error
-                        .as_deref()
-                        .unwrap_or("正在连接本机 Hub 服务...");
-                    ui.label(theme::ic_job(
-                        Icon::TriangleAlert,
-                        &format!("后端未同步 {} · {detail}", state.backend_url),
-                        13.0,
-                        p.danger,
-                    ));
-                    if ui
-                        .add(theme::subtle_button(
-                            theme::ic_job(Icon::RefreshCw, "立即重试", 12.5, p.ink),
-                            &p,
-                        ))
-                        .clicked()
-                    {
-                        let _ = action_tx
-                            .send(UiAction::SwitchBackend(state.backend_url.clone()));
+                    if maintenance {
+                        ui.label(theme::ic_job(
+                            Icon::RefreshCw,
+                            "Hub 维护/重启中。草稿已保留，恢复后自动刷新，不会自动重发。",
+                            13.0,
+                            color,
+                        ));
+                    } else if let Some(detail) = &state.connection_error {
+                        ui.label(theme::ic_job(
+                            Icon::TriangleAlert,
+                            &format!("后端未同步 {} · {detail}", state.backend_url),
+                            13.0,
+                            color,
+                        ));
+                        if ui
+                            .add(theme::subtle_button(
+                                theme::ic_job(Icon::RefreshCw, "立即重试", 12.5, p.ink),
+                                &p,
+                            ))
+                            .clicked()
+                        {
+                            let _ = action_tx.send(state.refresh_action());
+                        }
                     }
                 });
             });

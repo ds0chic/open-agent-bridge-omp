@@ -14,7 +14,8 @@ async function fixture(t, topology, agents, hooks = {}) {
   t.after(() => fs.rm(home, { recursive: true, force: true }));
   const file = `${home}/bridge-topology.json`;
   await fs.writeFile(file, JSON.stringify(topology));
-  const state = { agents, posts: [], reads: 0, conflicts: 0, live: [] };
+  const state = { agents, posts: [], urls: [], profiles: [], reads: 0, conflicts: 0, live: [] };
+  state.configure = text => fs.writeFile(`${home}/bridge-alerts.json`, text);
   state.read = async () => JSON.parse(await fs.readFile(file, "utf8"));
   state.write = async value => fs.writeFile(file, JSON.stringify(value));
   const host = {
@@ -35,9 +36,18 @@ async function fixture(t, topology, agents, hooks = {}) {
     },
   };
   const fetch = async (url, options) => {
+    state.urls.push(url);
+    state.profiles.push(options?.headers?.["X-OAB-Profile"]);
     const path = new URL(url).pathname;
+    if (path === "/health") return { ok: true, json: async () => ({
+      product: "open-agent-bridge", protocolMajor: 2, status: "ok", hub: { protocol: 4, profile: "dev", port: 52371 }
+    }) };
     if (path === "/agents") return state.registryDown ? { ok: false, status: 503 } : { ok: true, json: async () => state.agents };
-    if (path === "/channel/conversations") return { ok: true, json: async () => [] };
+    if (path === "/channel/conversations") return { ok: true, json: async () => state.conversations ?? [] };
+    if (path.endsWith("/status")) {
+      await hooks.status?.(path);
+      return { ok: true, json: async () => ({ state: "accepted" }) };
+    }
     assert.equal(path, "/channel/messages");
     const card = JSON.parse(options.body); state.posts.push(card);
     await hooks.afterSend?.(state, card);
@@ -142,4 +152,74 @@ test("an unavailable registry counts as a footer problem even without conversati
   await state.poll();
   assert.equal(state.snapshot.down, true);
   assert.equal(bridgeProblemCount(state.snapshot, "connected"), 1);
+});
+
+test("configured loopback port applies to status and role cards; IDs are one segment each", async t => {
+  const state = await fixture(t, { roles: [{ name: "r", session: "s", sendCard: 1 }], routes: [] }, [agent("s")]);
+  await state.configure('\ufeff{"oabPort":52371,"profile":"DeV"}');
+  state.conversations = [{ conversationId: "c/一", lastMessage: {
+    messageId: "m?#%", fromAgentId: "from", toAgentId: "to", createdAt: Date.now(),
+  } }];
+  await state.poll();
+  assert.equal(state.snapshot.profile, "dev");
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.urls.length, 5);
+  assert.deepEqual(state.profiles, Array(5).fill("dev"));
+  assert.ok(state.urls.every(url => url.startsWith("http://127.0.0.1:52371/")));
+  assert.ok(state.urls[3].endsWith("/channel/messages/c%2F%E4%B8%80/m%3F%23%25/status"));
+  assert.equal(state.snapshot.edges[0].state, "delivering");
+});
+
+test("status reads overlap at most four at a time; a failed batch is drained without later work", async t => {
+  let active = 0, peak = 0, completed = 0, failing = false;
+  const state = await fixture(t, { roles: [], routes: [] }, [], { status: async path => {
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      if (failing && path.includes("/m1/")) throw new Error("offline");
+      await new Promise(resolve => setImmediate(resolve));
+    } finally { active--; completed++; }
+  } });
+  const at = Date.now();
+  state.conversations = Array.from({ length: 83 }, (_, i) => ({ conversationId: "c" + i,
+    lastMessage: { messageId: "m" + i, fromAgentId: "a", toAgentId: "b", createdAt: at - i } }));
+  await state.poll();
+  assert.equal(peak, 4);
+  assert.equal(completed, 80);
+  assert.deepEqual(Array.from(state.snapshot.edges, e => e.id), state.conversations.slice(0, 80).map(c => c.conversationId));
+  failing = true; completed = 0;
+  await state.poll();
+  assert.equal(completed, 4);
+  assert.equal(active, 0);
+  assert.equal(state.snapshot.down, true);
+  assert.equal(state.snapshot.edges.length, 0);
+});
+
+test("malformed custom endpoint never falls back to the default", async t => {
+  const state = await fixture(t, { roles: [], routes: [] }, []);
+  for (const text of ['{"port":-1}', '{"oabPort":"1234/other"}', '{"profile":"dev"}', '{"profile":null}',
+    '{"oabPort":null}', '{"oabPort":52371,"port":4999}', '{']) {
+    await state.configure(text);
+    await state.poll();
+    assert.equal(state.snapshot.down, true);
+    assert.deepEqual(state.urls, []);
+  }
+});
+
+test("a reused port owned by a different Hub profile cannot receive a role card", async t => {
+  const state = await fixture(t, { roles: [{ name: "r", session: "s", sendCard: 1 }], routes: [] }, [agent("s")]);
+  await state.configure('{"oabPort":52371,"profile":"other"}');
+  await state.poll();
+  assert.equal(state.snapshot.down, true);
+  assert.deepEqual(state.urls, ["http://127.0.0.1:52371/health"]);
+  assert.deepEqual(state.posts, []);
+});
+
+test("a default profile's legacy custom port stays intact", async t => {
+  const state = await fixture(t, { roles: [], routes: [] }, []);
+  await state.configure('{"port":52374}');
+  await state.poll();
+  assert.equal(state.snapshot.port, 52374);
+  assert.deepEqual(state.profiles, ["default", "default"]);
+  assert.ok(state.urls.every(url => url.startsWith("http://127.0.0.1:52374/")));
 });

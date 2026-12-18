@@ -4,10 +4,13 @@ pub mod mcp;
 
 pub const DEFAULT_BACKEND_URL: &str = "http://127.0.0.1:4999";
 
-pub fn default_backend_url() -> String {
+pub fn configured_backend_url() -> Option<String> {
     ["OAB_BACKEND_URL", "AGENT_BRIDGE_REGISTRY_URL"].into_iter()
         .filter_map(|key| std::env::var(key).ok()).find(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BACKEND_URL.into())
+}
+
+pub fn default_backend_url() -> String {
+    configured_backend_url().unwrap_or_else(|| DEFAULT_BACKEND_URL.into())
 }
 
 pub fn version() -> &'static str {

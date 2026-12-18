@@ -8,7 +8,7 @@
       "name": "oab",
       "source": {
         "source": "local",
-        "path": "./plugins/open-agent-bridge"
+        "path": "./connectors/claude-code"
       },
       "policy": {
         "installation": "AVAILABLE"

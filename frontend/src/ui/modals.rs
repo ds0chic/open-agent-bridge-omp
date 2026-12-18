@@ -16,6 +16,7 @@ pub fn render_active_modal(
     }
 
     let p = theme::palette(state.dark_mode);
+    let can_gc = state.supports("gc");
     let mut do_confirm = false;
     let mut do_cancel = false;
 
@@ -207,7 +208,7 @@ pub fn render_active_modal(
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add(theme::ic_primary_button(
+                            .add_enabled(can_gc, theme::ic_primary_button(
                                 Icon::BrushCleaning,
                                 "执行清理",
                                 &p,

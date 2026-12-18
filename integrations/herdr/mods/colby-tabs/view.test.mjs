@@ -81,5 +81,6 @@ test("全部关闭 asks first, and the confirm runs colby-tabs.close-all", async
   assert.equal(overlays.length, 1);
   assert.equal(overlays[0].mod, "confirm");
   assert.equal(overlays[0].modal, true);
+  assert.match(overlays[0].props.detail, /Hub 不会被关闭/);
   assert.equal(JSON.stringify(overlays[0].props.command), JSON.stringify({ name: "colby-tabs.close-all" })); // object from the vm realm
 });

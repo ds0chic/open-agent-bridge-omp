@@ -1,5 +1,7 @@
 # Dashboard
 
+> **Archivo de V1 (Vue).** Para el panel de escritorio actual en Rust, consulta la [guía de uso](../README.md) y la [arquitectura](architecture.md).
+
 ## Resumen
 
 El dashboard es una SPA Vue 3 para observar agentes conectados, ver eventos de tareas y enviar mensajes simples a un agente.

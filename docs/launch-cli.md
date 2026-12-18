@@ -1,6 +1,6 @@
 # Local CLI launch and wake
 
-`oab launch <adapter>` is a **local operator command**. Run it in a real terminal at the trusted project root with the matching connector already configured and a healthy local OAB V2 Hub. It opens one new interactive CLI, not an old transcript. It is not exposed via MCP, REST, the desktop Panel, or the peer mesh. It won't send a prompt, bypass provider permissions, invoke setup, select a model, or request credentials. Native login and trust prompts remain interactive. Do not run the command from an automated task or project you do not trust.
+`oab launch <adapter>` is a **local operator command**. Run it in a real terminal at the trusted project root with the matching connector already configured and a healthy local [V4 Hub](hub-upgrade.md). It opens one new interactive CLI, not an old transcript. It is not exposed via MCP, REST, the desktop Panel, or the peer mesh. It won't send a prompt, bypass provider permissions, invoke setup, select a model, or request credentials. Native login and trust prompts remain interactive. Do not run the command from an automated task or project you do not trust.
 
 For `launch`, `list`, `status`, `discover`, `wake`, `send`, `ask`, and `heal`, an explicit `--identity` wins over `AGENT_BRIDGE_IDENTITY`; otherwise the namespace is `global`. Lists do not implicitly enumerate other namespaces.
 

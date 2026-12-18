@@ -1,5 +1,7 @@
 # Desarrollo
 
+> **Desarrollo histórico de V1.** Para compilar el Hub y el panel en Rust, consulta la [guía actual](../README.md) y el [mapa de código](architecture.md).
+
 ## Requisitos
 
 - Node.js `>=22`
