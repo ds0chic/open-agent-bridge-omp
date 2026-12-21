@@ -1,0 +1,134 @@
+[
+  {
+    "path": "rune/LICENSE",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:LICENSE",
+    "bytes": 1064,
+    "sha256": "b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021"
+  },
+  {
+    "path": "rune/THIRD_PARTY_NOTICES.md",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:THIRD_PARTY_NOTICES.md",
+    "bytes": 7104,
+    "sha256": "69d456bfbaa658332aa83a20f9a3916782a937bbd19c121b5f72931e145b3e3e"
+  },
+  {
+    "path": "rune/crates/rune-a11y/THIRD_PARTY_NOTICES.md",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-a11y/THIRD_PARTY_NOTICES.md",
+    "bytes": 1332,
+    "sha256": "9d913071222ef70d1c88f162256ff5b0e487eca5cfa70672f06ade2931828966"
+  },
+  {
+    "path": "rune/crates/rune-brotli/LICENSE-BSD-3-CLAUSE",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-brotli/LICENSE-BSD-3-CLAUSE",
+    "bytes": 1483,
+    "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+  },
+  {
+    "path": "rune/crates/rune-brotli/LICENSE-MIT",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-brotli/LICENSE-MIT",
+    "bytes": 1187,
+    "sha256": "d0438edb285d1204fcd99611ee97cc3d5302f0056ca7809b71bf4997cc8bcd44"
+  },
+  {
+    "path": "rune/crates/rune-highlights/vendor/LICENSE.md",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-highlights/vendor/LICENSE.md",
+    "bytes": 10899,
+    "sha256": "13d92be18d5ceac526f33cc96b6902a14d168f3e1d4b16be738f0fa70da7fe98"
+  },
+  {
+    "path": "rune/crates/rune-kit-core/assets/math/FONT_NOTICE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-kit-core/assets/math/FONT_NOTICE.txt",
+    "bytes": 439,
+    "sha256": "752ba9eff7a281f5ad789528ea078b46149b10e72296625108c26a94695ad03e"
+  },
+  {
+    "path": "rune/crates/rune-kit-core/assets/math/OFL.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-kit-core/assets/math/OFL.txt",
+    "bytes": 4069,
+    "sha256": "f19c674290e5dc79f02e8efe16139ab56a06a7128876f5b1579ffd0db5bc897e"
+  },
+  {
+    "path": "rune/crates/rune-svg/LICENSE-BSD-3-CLAUSE",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-svg/LICENSE-BSD-3-CLAUSE",
+    "bytes": 1762,
+    "sha256": "5fb1e4a535731721f4ce7d0518479f928a154abb12147a958e372055bd1639d9"
+  },
+  {
+    "path": "rune/crates/rune-text-fonts/assets/IBMPlexMono-LICENSE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-text-fonts/assets/IBMPlexMono-LICENSE.txt",
+    "bytes": 4456,
+    "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+  },
+  {
+    "path": "rune/crates/rune-text-fonts/assets/Inter-LICENSE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-text-fonts/assets/Inter-LICENSE.txt",
+    "bytes": 4380,
+    "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+  },
+  {
+    "path": "rune/crates/rune-win32/LICENSE-MIT",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune-win32/LICENSE-MIT",
+    "bytes": 1141,
+    "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+  },
+  {
+    "path": "rune/crates/rune/assets/IBMPlexMono-LICENSE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune/assets/IBMPlexMono-LICENSE.txt",
+    "bytes": 4456,
+    "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+  },
+  {
+    "path": "rune/crates/rune/assets/Inter-LICENSE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:crates/rune/assets/Inter-LICENSE.txt",
+    "bytes": 4380,
+    "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+  },
+  {
+    "path": "rune/themes/opencode/assets/fonts/IBMPlexMono-LICENSE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:themes/opencode/assets/fonts/IBMPlexMono-LICENSE.txt",
+    "bytes": 4456,
+    "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+  },
+  {
+    "path": "rune/themes/opencode/assets/fonts/Inter-LICENSE.txt",
+    "source": "anomalyco/rune@2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b:themes/opencode/assets/fonts/Inter-LICENSE.txt",
+    "bytes": 4380,
+    "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+  },
+  {
+    "path": "crates/libsqlite3-sys-0.30.1/sqlcipher/LICENSE",
+    "source": "locked crates.io archive SHA256 2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149:sqlcipher/LICENSE",
+    "bytes": 1467,
+    "sha256": "ea4fcb309f14a22065e1ea45362d494d320012249ed865fe9c7c0946db754131"
+  },
+  {
+    "path": "crates/regex-syntax-0.8.12/src/unicode_tables/LICENSE-UNICODE",
+    "source": "locked crates.io archive SHA256 d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6:src/unicode_tables/LICENSE-UNICODE",
+    "bytes": 2847,
+    "sha256": "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+  },
+  {
+    "path": "crates/ring-0.17.14/third_party/fiat/LICENSE",
+    "source": "locked crates.io archive SHA256 a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7:third_party/fiat/LICENSE",
+    "bytes": 638,
+    "sha256": "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f"
+  },
+  {
+    "path": "crates/ring-0.17.14/src/polyfill/once_cell/LICENSE-APACHE",
+    "source": "locked crates.io archive SHA256 a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7:src/polyfill/once_cell/LICENSE-APACHE",
+    "bytes": 10847,
+    "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+  },
+  {
+    "path": "crates/ring-0.17.14/src/polyfill/once_cell/LICENSE-MIT",
+    "source": "locked crates.io archive SHA256 a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7:src/polyfill/once_cell/LICENSE-MIT",
+    "bytes": 1022,
+    "sha256": "6ee2ed6c77710de911761acd5fc1ad1da00f476beb1a7ef27e78c2d1858deafc"
+  },
+  {
+    "path": "crates/tracing-core-0.1.36/src/spin/LICENSE",
+    "source": "locked crates.io archive SHA256 db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a:src/spin/LICENSE",
+    "bytes": 1085,
+    "sha256": "58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79"
+  }
+]
