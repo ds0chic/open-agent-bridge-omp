@@ -506,8 +506,8 @@ impl BridgeRuntime {
             Ok(envelope) => envelope,
             Err(reason) => return mcp_caller_error(reason),
         };
-        // The session and idempotency key must both exist before we may
-        // replay a lost reply. Never retry resend_message or arbitrary tools.
+        // Only retry confirmed unadmitted submissions (e.g. 503 hub_draining or 401/403)
+        // once when the idempotency key exists; never replay uncertain outcomes.
         let retryable =
             caller_id.is_some() && envelope["params"]["_meta"]["clientMessageId"].is_string();
         let mut uncertain = false;
@@ -580,7 +580,7 @@ impl BridgeRuntime {
                     "Backend /mcp unavailable."
                 }
             };
-            if !retryable || attempts != 0 {
+            if uncertain || !retryable || attempts != 0 {
                 return if uncertain && submission(name) {
                     submission_unknown()
                 } else {

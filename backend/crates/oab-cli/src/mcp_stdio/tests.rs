@@ -313,8 +313,14 @@ async fn non_primary_caller_must_resolve_exactly() {
 }
 
 #[tokio::test]
-async fn lost_submission_reply_keeps_exact_key_actor_and_body_on_new_connection() {
-    for tool in ["send", "reply", "message_client_session"] {
+async fn unadmitted_submission_retries_once_preserving_exact_key_actor_and_body() {
+    let cases = [
+        ("send", "401 Unauthorized", json!({"error":"expired"})),
+        ("reply", "401 Unauthorized", json!({"error":"expired"})),
+        ("message_client_session", "401 Unauthorized", json!({"error":"expired"})),
+        ("send", "503 Service Unavailable", json!({"code":"hub_draining"})),
+    ];
+    for (tool, status_line, reject_body) in cases {
         let server = mock().await;
         let rt = runtime(&server);
         let original = activate(&rt, 7, "token-old").bindings.clone();
@@ -335,7 +341,7 @@ async fn lost_submission_reply_keeps_exact_key_actor_and_body_on_new_connection(
             assert!(!first
                 .headers
                 .contains_key(oab_protocol::mcp::HEADER_AGENT_NAME));
-            let body = first.body;
+            let body = first.body.clone();
             let key = body["params"]["_meta"]["clientMessageId"].as_str().unwrap();
             if tool == "reply" {
                 assert_eq!(key, "from-caller");
@@ -346,7 +352,7 @@ async fn lost_submission_reply_keeps_exact_key_actor_and_body_on_new_connection(
                 body["params"]["arguments"],
                 json!({"text":"sample","identity":"test-ns"})
             );
-            drop(first.stream);
+            first.reply(status_line, &reject_body).await;
             activate(&rt, 8, "token-new");
             let second = Request::take(&server, "POST /mcp").await;
             assert_eq!(second.headers[HEADER_SESSION_TOKEN], "token-new");
@@ -365,6 +371,39 @@ async fn lost_submission_reply_keeps_exact_key_actor_and_body_on_new_connection(
         .await
         .unwrap();
         assert_eq!(result["isError"], false);
+    }
+}
+
+#[tokio::test]
+async fn uncertain_submission_never_retries_after_drop_or_500() {
+    for send_500 in [false, true] {
+        for tool in ["send", "reply", "message_client_session"] {
+            let server = mock().await;
+            let rt = runtime(&server);
+            let original = activate(&rt, 7, "token-old").bindings.clone();
+            let params = json!({"name":tool,"arguments":{"fromAgentId":"a","text":"sample"}});
+            let responder = async {
+                let first = Request::take(&server, "POST /mcp").await;
+                if send_500 {
+                    first
+                        .reply("500 Internal Server Error", &json!({"error":"boom"}))
+                        .await;
+                } else {
+                    drop(first.stream);
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(rt.forward_tool(&params, original), responder)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, submission_unknown());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), server.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }
 

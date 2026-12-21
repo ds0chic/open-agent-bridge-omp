@@ -1,7 +1,7 @@
 use oab_sys::proc_tree::ProcessOwner;
 use crate::{
     build_stable_client_agent_id, BoxFuture, BoundSession, DeliveryEndpoint, DeliveryOutcome,
-    HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
+    EndpointPresence, HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
 };
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -94,28 +94,28 @@ fn loaded_thread_status(status: &Value) -> Result<LoadedThreadStatus, String> {
     }
 }
 
-async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<LoadedThreadStatus, String> {
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_millis(700),
-        tokio_tungstenite::connect_async(ws_url),
-    )
-    .await
-    .map_err(|_| "codex WS connect timeout".to_string())?
-    .map_err(|e| format!("codex WS connect error: {e}"))?;
+const CODEX_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-    tokio::time::timeout(Duration::from_millis(800), initialize_codex_ws(&mut ws))
-        .await.map_err(|_| "codex initialize timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    let read_req = json!({
-        "id": 2,
-        "method": "thread/read",
-        "params": { "threadId": thread_id }
-    });
-    ws.send(Message::Text(read_req.to_string().into()))
-        .await
-        .map_err(|e| e.to_string())?;
+async fn codex_probe_thread_with_deadline(
+    ws_url: &str,
+    thread_id: &str,
+    total_timeout: Duration,
+) -> Result<LoadedThreadStatus, String> {
+    let probe = async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .map_err(|e| format!("codex WS connect error: {e}"))?;
 
-    let fut = async {
+        initialize_codex_ws(&mut ws).await.map_err(|e| e.to_string())?;
+        let read_req = json!({
+            "id": 2,
+            "method": "thread/read",
+            "params": { "threadId": thread_id }
+        });
+        ws.send(Message::Text(read_req.to_string().into()))
+            .await
+            .map_err(|e| e.to_string())?;
+
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(txt) = msg else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
@@ -123,16 +123,22 @@ async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<LoadedThrea
                 if let Some(err) = v.get("error") {
                     return Err(err.to_string());
                 }
-                if v["result"]["thread"]["id"].as_str() != Some(thread_id) { return Err("Codex returned a different thread".into()); }
+                if v["result"]["thread"]["id"].as_str() != Some(thread_id) {
+                    return Err("Codex returned a different thread".into());
+                }
                 return loaded_thread_status(&v["result"]["thread"]["status"]);
             }
         }
         Err("codex WS closed before thread/read".into())
     };
 
-    tokio::time::timeout(Duration::from_millis(800), fut)
+    tokio::time::timeout(total_timeout, probe)
         .await
-        .map_err(|_| "codex thread/read timeout".to_string())?
+        .map_err(|_| "codex probe timeout".to_string())?
+}
+
+async fn codex_probe_thread(ws_url: &str, thread_id: &str) -> Result<LoadedThreadStatus, String> {
+    codex_probe_thread_with_deadline(ws_url, thread_id, CODEX_PROBE_TIMEOUT).await
 }
 
 /// Only known, owner-bound loopback app-server endpoints are eligible. Read
@@ -150,8 +156,10 @@ pub async fn mounted_thread_loaded(
         rec.owner == *owner && rec.session_id == thread_id && rec.endpoint.as_deref() == Some(ws_url)
     });
     if port == 0 || !still_bound() { return false; }
-    matches!(tokio::time::timeout(Duration::from_millis(600), codex_probe_thread(ws_url, thread_id)).await,
-        Ok(Ok(LoadedThreadStatus::Idle | LoadedThreadStatus::Active))) && still_bound()
+    matches!(
+        codex_probe_thread(ws_url, thread_id).await,
+        Ok(LoadedThreadStatus::Idle | LoadedThreadStatus::Active)
+    ) && still_bound()
 }
 
 async fn deliver_via_codex_ws(ws_url: &str, thread_id: &str, content: &str) -> DeliveryOutcome {
@@ -557,6 +565,36 @@ impl HarnessConnector for CodexConnector {
         Vec::new()
     }
 
+    fn probe_endpoint<'a>(
+        &'a self,
+        endpoint: &'a DeliveryEndpoint,
+        session_id: &'a str,
+        pid: u32,
+        sidecar: Option<&'a Path>,
+    ) -> BoxFuture<'a, EndpointPresence> {
+        Box::pin(async move {
+            let DeliveryEndpoint::CodexWs {
+                owner,
+                ws_url,
+                thread_id,
+            } = endpoint
+            else {
+                return EndpointPresence::Unknown;
+            };
+            if thread_id != session_id || !owner.is_current(pid) {
+                return EndpointPresence::Gone;
+            }
+            let Some(path) = sidecar else {
+                return EndpointPresence::Unknown;
+            };
+            if mounted_thread_loaded(owner, path, ws_url, thread_id).await {
+                EndpointPresence::Verified
+            } else {
+                EndpointPresence::Gone
+            }
+        })
+    }
+
     fn setup(
         &self,
         req: &ConnectorSetupRequest,
@@ -751,5 +789,44 @@ mod ordered_rpc_tests {
             assert_eq!(outcome.kind, PipeOutcomeKind::Unknown);
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn probe_budget_spans_slow_initialize_plus_thread_read() {
+        let (listener, url) = endpoint().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let init = receive_json(&mut ws).await;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            send_json(&mut ws, json!({"id":init["id"],"result":{}})).await;
+            assert_eq!(receive_json(&mut ws).await, json!({"method":"initialized"}));
+            let read = receive_json(&mut ws).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            send_json(&mut ws, json!({"id":read["id"],"result":{"thread":{"id":"exact-thread","status":{"type":"idle"}}}})).await;
+        });
+        assert_eq!(codex_probe_thread(&url, "exact-thread").await, Ok(LoadedThreadStatus::Idle));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_total_deadline_stops_multi_step_stall() {
+        let (listener, url) = endpoint().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let init = receive_json(&mut ws).await;
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let _ = ws.send(Message::Text(json!({"id":init["id"],"result":{}}).to_string().into())).await;
+            if let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+                let _read = ws.next().await;
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+        });
+        let err = codex_probe_thread_with_deadline(&url, "exact-thread", Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
+        server.await.unwrap();
     }
 }

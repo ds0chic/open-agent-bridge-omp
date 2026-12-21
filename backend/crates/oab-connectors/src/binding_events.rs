@@ -26,7 +26,13 @@ impl BindingEvents {
                 ctx.env.get("AGENT_BRIDGE_CODEX_WS_URL")?,
                 &state_dir(),
             ))),
-            "antigravity" | "opencode" => Some(Self {
+            "opencode" => Some(Self::file(
+                session_runtime_dir()
+                    .join("events")
+                    .join(format!("opencode-{}", ctx.host_pid))
+                    .join("notify"),
+            )),
+            "antigravity" => Some(Self {
                 directory: session_runtime_dir(),
                 file: None,
             }),
@@ -257,5 +263,27 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn opencode_events_watch_pid_scoped_notify_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let notify = dir.path().join("events").join("opencode-4242").join("notify");
+        let events = BindingEvents::file(notify.clone());
+
+        let first = events.arm().unwrap();
+        std::fs::create_dir_all(notify.parent().unwrap()).unwrap();
+        std::fs::write(&notify, b"1").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let second = events.arm().unwrap();
+        std::fs::write(&notify, b"2").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

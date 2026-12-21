@@ -21,6 +21,14 @@ impl HarnessConnector for DshConnector {
         "DeepSeek Harness (DSH)"
     }
 
+    fn requires_exact_addressing(&self) -> bool {
+        false
+    }
+
+    fn supports_surrogate(&self) -> bool {
+        false
+    }
+
     fn descriptor(&self) -> HarnessDescriptor {
         let dsh_dir = oab_sys::proc_tree::find_connectors_dir()
             .and_then(|c| c.parent().map(|r| r.join("dsh")));

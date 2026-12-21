@@ -4,7 +4,7 @@
  * directory-scoped live activity tracking, and multi-session coexistence.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -49,16 +49,34 @@ function runtime() {
   return { directory, pipePrefix };
 }
 
-function signalBindingChange() {
+const BINDING_NOTIFY_DEBOUNCE_MS = 120;
+let bindingNotifyTimer: ReturnType<typeof setTimeout> | undefined;
+
+function writeBindingNotify() {
   try {
-    const dir = runtime().directory;
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const marker = join(dir, "opencode-event-" + process.pid + "-" + randomUUID());
-    writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
-    rmSync(marker, { force: true });
+    const marker = join(runtime().directory, "events", `opencode-${process.pid}`, "notify");
+    mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+    writeFileSync(marker, `${Date.now()}\n`, { mode: 0o600 });
   } catch {
     // A tool call or a WS reconnect also resolves the exact host binding.
   }
+}
+
+function flushBindingChange() {
+  if (bindingNotifyTimer !== undefined) {
+    clearTimeout(bindingNotifyTimer);
+    bindingNotifyTimer = undefined;
+  }
+  writeBindingNotify();
+}
+
+function signalBindingChange() {
+  if (bindingNotifyTimer !== undefined) clearTimeout(bindingNotifyTimer);
+  bindingNotifyTimer = setTimeout(() => {
+    bindingNotifyTimer = undefined;
+    writeBindingNotify();
+  }, BINDING_NOTIFY_DEBOUNCE_MS);
+  bindingNotifyTimer.unref?.();
 }
 
 interface SessionMetadata {
@@ -357,12 +375,12 @@ function listenHostInbox(
     server.once("error", reject);
     server.listen(path, () => {
       if (!isPipe) chmodSync(path, 0o600);
-      signalBindingChange();
+      flushBindingChange();
       const close = () => {
         process.removeListener("exit", close);
         server.close();
         if (!isPipe) rmSync(path, { force: true });
-        signalBindingChange();
+        flushBindingChange();
       };
       process.once("exit", close);
       resolve(close);

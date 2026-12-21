@@ -281,6 +281,13 @@ impl SystemSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointPresence {
+    Verified,
+    Gone,
+    Unknown,
+}
+
 pub trait HarnessConnector: Send + Sync {
     fn id(&self) -> &'static str;
     fn display_name(&self) -> &'static str;
@@ -290,6 +297,15 @@ pub trait HarnessConnector: Send + Sync {
     /// host process / shared MCP bridge (e.g., Antigravity multi-cascade LS, OpenCode 2.x).
     fn supports_multi_session(&self) -> bool {
         false
+    }
+    /// Whether sessions from this harness are addressed strictly by client/session id
+    /// rather than coarse project/directory matching.
+    fn requires_exact_addressing(&self) -> bool {
+        true
+    }
+    /// Whether the Hub may mount a local surrogate in place of a direct WebSocket.
+    fn supports_surrogate(&self) -> bool {
+        true
     }
     fn resolve_host_session<'a>(&'a self, ctx: &'a HostContext) -> BoxFuture<'a, Option<BoundSession>>;
     /// Resolve all live sessions hosted by `ctx.host_pid` (primary / most-recently-active first).
@@ -323,6 +339,16 @@ pub trait HarnessConnector: Send + Sync {
         } else {
             Err(format!("process {pid} has exited"))
         }
+    }
+    /// Probe live native endpoint presence without holding registry locks.
+    fn probe_endpoint<'a>(
+        &'a self,
+        _endpoint: &'a DeliveryEndpoint,
+        _session_id: &'a str,
+        _pid: u32,
+        _sidecar: Option<&'a Path>,
+    ) -> BoxFuture<'a, EndpointPresence> {
+        Box::pin(async { EndpointPresence::Unknown })
     }
     fn setup(
         &self,

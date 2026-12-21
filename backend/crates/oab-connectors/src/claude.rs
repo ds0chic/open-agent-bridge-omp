@@ -1,6 +1,6 @@
 use crate::{
     build_stable_client_agent_id, BoxFuture, BoundSession, DeliveryEndpoint, DeliveryOutcome,
-    HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
+    EndpointPresence, HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
 };
 use anyhow::Result;
 use oab_protocol::api::{
@@ -358,6 +358,27 @@ impl HarnessConnector for ClaudeConnector {
             ));
         }
         Ok(())
+    }
+
+    // The Claude connector already verified owner + sidecar session id via check_surrogate.
+    fn probe_endpoint<'a>(
+        &'a self,
+        endpoint: &'a DeliveryEndpoint,
+        _session_id: &'a str,
+        pid: u32,
+        _sidecar: Option<&'a Path>,
+    ) -> BoxFuture<'a, EndpointPresence> {
+        let presence = match endpoint {
+            DeliveryEndpoint::ClaudePipe { owner, .. } => {
+                if owner.is_current(pid) {
+                    EndpointPresence::Verified
+                } else {
+                    EndpointPresence::Gone
+                }
+            }
+            _ => EndpointPresence::Unknown,
+        };
+        Box::pin(async move { presence })
     }
 
     fn setup(

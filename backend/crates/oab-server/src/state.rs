@@ -56,7 +56,9 @@ fn delivery_meta(session_id: Option<String>, mode: Option<oab_protocol::api::Dsh
 /// Harnesses whose sessions are bound to a native session id and must be
 /// addressed exactly (never by project or directory).
 pub fn is_exact_harness(client: &str) -> bool {
-    matches!(client, "claude" | "codex" | "omp" | "grok" | "antigravity")
+    oab_connectors::ConnectorRegistry::new()
+        .by_id(client)
+        .is_some_and(|c| c.requires_exact_addressing())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -513,7 +515,15 @@ impl AppState {
     pub async fn mount_surrogate(
         &self, agent_id: &str, surr: SurrogateTarget, project_path: &str, name: Option<String>,
     ) -> anyhow::Result<RegistryEntry> {
-        anyhow::ensure!(surr.harness != "omp", "OMP sessions reconnect directly");
+        let supports_surrogate = self
+            .connectors
+            .by_id(&surr.harness)
+            .is_some_and(|c| c.supports_surrogate());
+        anyhow::ensure!(
+            supports_surrogate,
+            "{} sessions do not support Hub surrogates (reconnect directly)",
+            surr.harness
+        );
         let reg = surrogate_registration(SurrogateRegistrationArgs {
             agent_id, harness: &surr.harness, session_id: &surr.session_id, project_path,
             pid: surr.pid, name, transport: endpoint_to_transport(&surr.endpoint), identity: &surr.identity,
@@ -1212,6 +1222,17 @@ impl AppState {
             let snap = self.capture_snapshot(live, identity);
             (self.connectors.discover_all(&snap).await, snap.live_agents)
         };
+        let missing_sids: Vec<String> = sessions
+            .iter()
+            .filter(|s| s.agent_id.is_none())
+            .filter_map(|s| s.native_session_id.clone())
+            .collect();
+        let owners_by_sid = if missing_sids.is_empty() {
+            HashMap::new()
+        } else {
+            self.db(move |s| s.session_identities_batch(&missing_sids))
+                .await?
+        };
         let mut out = Vec::new();
         let registered: HashMap<_, _> = live.iter()
             .map(|e| (e.registration.agent_id.as_str(), e)).collect();
@@ -1235,10 +1256,12 @@ impl AppState {
                 out.push(s);
                 continue;
             }
-            let owners = match &s.native_session_id {
-                Some(sid) => { let sid = sid.clone(); self.db(move |s| s.session_identities(&sid)).await? },
-                None => Vec::new(),
-            };
+            let owners = s
+                .native_session_id
+                .as_deref()
+                .and_then(|sid| owners_by_sid.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if owners.iter().any(|o| o == identity) {
                 out.push(s);
                 continue;
@@ -2100,15 +2123,16 @@ impl AppState {
             .cloned()
             .collect();
         if matches.iter().any(|e| {
-            e.registration
-                .session
-                .as_ref()
-                .is_some_and(|s| is_exact_harness(&s.client))
+            e.registration.session.as_ref().is_some_and(|s| {
+                self.connectors
+                    .by_id(&s.client)
+                    .is_some_and(|c| c.requires_exact_addressing())
+            })
         }) {
             return Err((
                 StatusCode::CONFLICT,
                 format!(
-                    "Project `{project}` contains a Claude/Codex/OMP/Grok/Antigravity session, which must be addressed exactly. Pass clientId or sessionId from list_agents; same-directory resolution is disabled."
+                    "Project `{project}` contains an exact-addressed session, which must be addressed exactly. Pass clientId or sessionId from list_agents; same-directory resolution is disabled."
                 ),
             ));
         }
@@ -2220,52 +2244,33 @@ impl AppState {
 
         // Still missing conv_id or reply_to? Auto-fill from single unambiguous pending inbound question
         if conv_id.is_none() || reply_to.is_none() {
-            let convs = self.page(Some(identity), None, true, false, u32::MAX, 0).await
+            let ns = identity.to_string();
+            let cid_filter = conv_id.clone();
+            let pending = self
+                .db(move |s| s.pending_inbound_messages(&ns, cid_filter.as_deref()))
+                .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let to_filter = req.to.as_deref().map(str::to_lowercase);
             let mut candidates: Vec<(String, ChannelMessage)> = Vec::new();
-            for c in &convs {
-                if let Some(cid) = conv_id.as_deref() {
-                    if c.conversation_id != cid {
-                        continue;
-                    }
-                }
-                let Some(snap) = self
-                    .conversation_in(&c.conversation_id, Some(identity), false).await
-                    .map_err(internal_error)?
-                else {
+            for m in pending {
+                if m.from_agent_id == sender_id {
                     continue;
-                };
-                let pending_ids: HashSet<&str> = c
-                    .pending_message_ids
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                for m in snap.messages {
-                    if !pending_ids.contains(m.message_id.as_str()) {
-                        continue;
-                    }
-                    if m.from_agent_id == sender_id {
-                        continue;
-                    }
-                    if req.from_agent_id.is_some()
-                        && m.to_agent_id.as_deref().is_some_and(|to| to != sender_id)
-                    {
-                        continue;
-                    }
-                    if let Some(ref f) = to_filter {
-                        let matches_sender = m.from_agent_id.to_lowercase().contains(f)
-                            || m.from_agent_name
-                                .as_deref()
-                                .is_some_and(|n| n.to_lowercase().contains(f));
-                        if !matches_sender {
-                            continue;
-                        }
-                    }
-                    candidates.push((c.conversation_id.clone(), m));
                 }
+                if req.from_agent_id.is_some()
+                    && m.to_agent_id.as_deref().is_some_and(|to| to != sender_id)
+                {
+                    continue;
+                }
+                if let Some(ref f) = to_filter {
+                    let matches_sender = m.from_agent_id.to_lowercase().contains(f)
+                        || m.from_agent_name
+                            .as_deref()
+                            .is_some_and(|n| n.to_lowercase().contains(f));
+                    if !matches_sender {
+                        continue;
+                    }
+                }
+                candidates.push((m.conversation_id.clone(), m));
             }
             match candidates.len() {
                 0 => {

@@ -24,7 +24,8 @@ use tokio::{
 use uuid::Uuid;
 
 const START: Duration = Duration::from_secs(20);
-const PROBE: Duration = Duration::from_millis(750);
+// Windows loopback TCP connect takes ~2s to return WSAECONNREFUSED on a closed port.
+const PROBE: Duration = Duration::from_secs(3);
 const LOG: &str = "hub.log";
 
 pub(super) fn backend_url(explicit: Option<String>) -> Result<String> {

@@ -10,6 +10,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 use std::fmt;
 
+pub const CLIENT_REQUEST_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientRequest {
     pub identity: String,
@@ -544,6 +546,42 @@ impl BridgeStore {
                 return Ok(None);
             }
             binding_for(conn, msg)
+        })
+    }
+
+    pub fn prune_expired_client_requests(&self, before_ms: i64) -> Result<usize> {
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let deleted = tx.execute(
+                "DELETE FROM oab_client_requests
+                 WHERE created_at < ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM channel_pending p
+                       WHERE p.message_id = oab_client_requests.message_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM oab_broadcast_rows b
+                       JOIN channel_pending p ON p.message_id = b.message_id
+                       WHERE b.root_id = oab_client_requests.message_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM channel_messages m
+                       WHERE m.message_id = oab_client_requests.message_id
+                         AND json_valid(m.payload_json)
+                         AND json_type(m.payload_json, '$._oabPeerReplyPending') = 'true'
+                   )",
+                [before_ms],
+            )?;
+            tx.execute(
+                "DELETE FROM oab_broadcast_rows
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM oab_client_requests r
+                     WHERE r.message_id = oab_broadcast_rows.root_id
+                 )",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(deleted)
         })
     }
 }

@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "oab-panel"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "oab-protocol"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "oab-sys"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "dirs",

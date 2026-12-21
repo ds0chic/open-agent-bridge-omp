@@ -8,7 +8,7 @@ mod message_status;
 pub use controls::ConversationControl;
 pub use message_status::{classify_message_status, compute_message_status, MessageReceipts};
 pub use migration::{schema_version, SCHEMA_VERSION};
-pub use requests::{ClientRequest, DeliveryBinding, RequestConflict};
+pub use requests::{ClientRequest, DeliveryBinding, RequestConflict, CLIENT_REQUEST_RETENTION_MS};
 use receipts::{ack_key, insert_receipt};
 
 use anyhow::{Context, Result};
@@ -483,6 +483,65 @@ impl BridgeStore {
                 .query_map(params![session_id], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             Ok(ids)
+        })
+    }
+
+    /// Batch lookup of registered identities per native `session_id` (chunked for SQLite parameter limits).
+    pub fn session_identities_batch(
+        &self,
+        session_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        use std::collections::{HashMap, HashSet};
+        let mut seen = HashSet::new();
+        let unique: Vec<&str> = session_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty() && seen.insert(*id))
+            .collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_conn(|conn| {
+            let mut out: HashMap<String, Vec<String>> = HashMap::new();
+            for chunk in unique.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT DISTINCT session_id, identity FROM client_sessions WHERE session_id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                while let Some(row) = rows.next()? {
+                    let sid: String = row.get(0)?;
+                    let identity: String = row.get(1)?;
+                    out.entry(sid).or_default().push(identity);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Pending inbound messages for an identity (and optional conversation) in FIFO order, excluding suppressed conversations.
+    pub fn pending_inbound_messages(
+        &self,
+        identity: &str,
+        conv_id: Option<&str>,
+    ) -> Result<Vec<ChannelMessage>> {
+        self.with_conn(|conn| {
+            payloads(
+                conn,
+                "SELECT m.message_id, m.payload_json
+                 FROM channel_pending p
+                 JOIN channel_messages m ON m.message_id = p.message_id
+                 JOIN channel_heads h ON h.conversation_id = p.conversation_id
+                 LEFT JOIN channel_suppressed_conversations s ON s.conversation_id = p.conversation_id
+                 WHERE h.identity = ?1
+                   AND s.conversation_id IS NULL
+                   AND (?2 IS NULL OR p.conversation_id = ?2)
+                 ORDER BY p.created_at ASC, p.message_id ASC",
+                params![identity, conv_id],
+            )
         })
     }
 
@@ -1265,5 +1324,255 @@ mod tests {
         let snap = store.get_conversation(&q.conversation_id).unwrap().unwrap();
         assert_eq!(snap.messages.len(), 2);
         assert!(snap.acknowledgements.iter().any(|a| a.message_id == "q-1" && a.state == ChannelDeliveryState::Answered));
+    }
+
+    #[test]
+    fn prune_expired_client_requests_preserves_pending_and_peer_reply_and_reaps_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("prune.sqlite")).unwrap();
+
+        let make_msg = |id: &str, conv: &str, from: &str, to: &str| -> ChannelMessage {
+            let mut m = rc7_message(id);
+            m.conversation_id = conv.into();
+            m.from_agent_id = from.into();
+            m.to_agent_id = Some(to.into());
+            m.identity = Some("team-p".into());
+            m.attempt_count = Some(1);
+            m
+        };
+        let make_req = |key: &str, actor: &str, op: &str| ClientRequest {
+            identity: "team-p".into(),
+            actor_id: actor.into(),
+            client_message_id: key.into(),
+            intent: serde_json::json!({ "op": op, "k": key }),
+        };
+
+        // 1. Old settled single request -> prunable
+        let q_settled = make_msg("q-settled", "c-settled", "a1", "a2");
+        store
+            .create_routed_message_once(q_settled.clone(), None, Some(&make_req("k-settled", "a1", "send")))
+            .unwrap();
+        let mut r_settled = make_msg("r-settled", "c-settled", "a2", "a1");
+        r_settled.reply_to = Some("q-settled".into());
+        r_settled.expects_response = Some(false);
+        let ack_settled = ChannelAck {
+            refusal: None,
+            conversation_id: "c-settled".into(),
+            message_id: "q-settled".into(),
+            state: ChannelDeliveryState::Answered,
+            actor_id: "a2".into(),
+            actor_type: "client".into(),
+            timestamp: 100,
+            detail: None,
+            attempt_count: Some(1),
+        };
+        store.create_routed_reply_once(r_settled, ack_settled, None, None).unwrap();
+
+        // 2. Old pending single request -> preserved
+        let q_pending = make_msg("q-pending", "c-pending", "a1", "a2");
+        store
+            .create_routed_message_once(q_pending, None, Some(&make_req("k-pending", "a1", "send")))
+            .unwrap();
+
+        // 3. Old settled broadcast request -> prunable (+ reaps oab_broadcast_rows)
+        let b_done = vec![
+            (make_msg("b-done-1", "c-bd-1", "a1", "a2"), ReceiptRoute::NativeOnly),
+            (make_msg("b-done-2", "c-bd-2", "a1", "a3"), ReceiptRoute::NativeOnly),
+        ];
+        store
+            .create_broadcast_once(b_done, &make_req("k-b-done", "a1", "broadcast"))
+            .unwrap();
+        for (mid, conv, actor) in [("b-done-1", "c-bd-1", "a2"), ("b-done-2", "c-bd-2", "a3")] {
+            store
+                .add_ack(ChannelAck {
+                    refusal: None,
+                    conversation_id: conv.into(),
+                    message_id: mid.into(),
+                    state: ChannelDeliveryState::Answered,
+                    actor_id: actor.into(),
+                    actor_type: "client".into(),
+                    timestamp: 100,
+                    detail: None,
+                    attempt_count: Some(1),
+                })
+                .unwrap();
+        }
+
+        // 4. Old partially-pending broadcast request -> preserved
+        let b_open = vec![
+            (make_msg("b-open-1", "c-bo-1", "a1", "a2"), ReceiptRoute::NativeOnly),
+            (make_msg("b-open-2", "c-bo-2", "a1", "a3"), ReceiptRoute::NativeOnly),
+        ];
+        store
+            .create_broadcast_once(b_open, &make_req("k-b-open", "a1", "broadcast"))
+            .unwrap();
+        store
+            .add_ack(ChannelAck {
+                refusal: None,
+                conversation_id: "c-bo-1".into(),
+                message_id: "b-open-1".into(),
+                state: ChannelDeliveryState::Answered,
+                actor_id: "a2".into(),
+                actor_type: "client".into(),
+                timestamp: 100,
+                detail: None,
+                attempt_count: Some(1),
+            })
+            .unwrap();
+
+        // 5. Old unconfirmed peer reply (_oabPeerReplyPending = true) -> preserved until confirmed
+        let q_peer = make_msg("q-peer", "c-peer", "remote", "a1");
+        store.create_message(q_peer.clone()).unwrap();
+        let mut r_peer = make_msg("r-peer", "c-peer", "a1", "remote");
+        r_peer.reply_to = Some("q-peer".into());
+        r_peer.expects_response = Some(false);
+        let peer_req = make_req("k-peer", "a1", "reply");
+        store
+            .create_pending_peer_reply_once(r_peer.clone(), "q-peer", Some(1), Some(&peer_req))
+            .unwrap();
+
+        // 6. Fresh settled request -> preserved because created_at >= before_ms
+        let q_fresh = make_msg("q-fresh", "c-fresh", "a1", "a2");
+        store
+            .create_routed_message_once(q_fresh, None, Some(&make_req("k-fresh", "a1", "send")))
+            .unwrap();
+        store
+            .add_ack(ChannelAck {
+                refusal: None,
+                conversation_id: "c-fresh".into(),
+                message_id: "q-fresh".into(),
+                state: ChannelDeliveryState::Answered,
+                actor_id: "a2".into(),
+                actor_type: "client".into(),
+                timestamp: 100,
+                detail: None,
+                attempt_count: Some(1),
+            })
+            .unwrap();
+
+        // Backdate everything except `k-fresh` before cutoff 10_000.
+        store
+            .exec_raw_batch(
+                "UPDATE oab_client_requests SET created_at = 1000 WHERE client_message_id != 'k-fresh';
+                 UPDATE oab_client_requests SET created_at = 20000 WHERE client_message_id = 'k-fresh';",
+            )
+            .unwrap();
+
+        let deleted = store.prune_expired_client_requests(10_000).unwrap();
+        assert_eq!(deleted, 2);
+
+        let (remaining_keys, done_broadcast_rows, open_broadcast_rows): (Vec<String>, i64, i64) =
+            store
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT client_message_id FROM oab_client_requests ORDER BY client_message_id",
+                    )?;
+                    let keys = stmt
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?;
+                    let done_rows: i64 = conn.query_row(
+                        "SELECT count(*) FROM oab_broadcast_rows WHERE root_id = 'b-done-1'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let open_rows: i64 = conn.query_row(
+                        "SELECT count(*) FROM oab_broadcast_rows WHERE root_id = 'b-open-1'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok((keys, done_rows, open_rows))
+                })
+                .unwrap();
+        assert_eq!(remaining_keys, vec!["k-b-open", "k-fresh", "k-peer", "k-pending"]);
+        assert_eq!(done_broadcast_rows, 0);
+        assert_eq!(open_broadcast_rows, 2);
+
+        // Confirm peer reply -> clears _oabPeerReplyPending -> now prunable
+        store.confirm_peer_reply(&r_peer.message_id).unwrap();
+        assert_eq!(store.prune_expired_client_requests(10_000).unwrap(), 1);
+    }
+
+    #[test]
+    fn batch_queries_match_single_queries_and_hit_expected_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::open(dir.path().join("batch-idx.sqlite")).unwrap();
+
+        // Batch session identities parity
+        store.upsert_client_session_metadata("claude", "alpha", "sid-1", None, None).unwrap();
+        store.upsert_client_session_metadata("codex", "beta", "sid-1", None, None).unwrap();
+        store.upsert_client_session_metadata("opencode", "alpha", "sid-2", None, None).unwrap();
+        let batched = store
+            .session_identities_batch(&[
+                "sid-1".into(),
+                "sid-2".into(),
+                "sid-1".into(),
+                "missing".into(),
+                "".into(),
+            ])
+            .unwrap();
+        let mut s1_batch = batched["sid-1"].clone();
+        s1_batch.sort();
+        let mut s1_single = store.session_identities("sid-1").unwrap();
+        s1_single.sort();
+        assert_eq!(s1_batch, s1_single);
+        assert_eq!(batched["sid-2"], store.session_identities("sid-2").unwrap());
+        assert!(!batched.contains_key("missing"));
+
+        // Batch pending_inbound_messages parity
+        for (id, conv, ns, ts) in [
+            ("m-1", "c-1", "alpha", 10),
+            ("m-2", "c-2", "alpha", 20),
+            ("m-sup", "c-sup", "alpha", 5),
+            ("m-other", "c-other", "beta", 15),
+        ] {
+            let mut msg = rc7_message(id);
+            msg.conversation_id = conv.into();
+            msg.identity = Some(ns.into());
+            msg.created_at = ts;
+            store.create_message(msg).unwrap();
+        }
+        store.suppress_conversation("c-sup").unwrap();
+
+        let alpha_all = store.pending_inbound_messages("alpha", None).unwrap();
+        assert_eq!(
+            alpha_all.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(),
+            vec!["m-1", "m-2"]
+        );
+        let alpha_c2 = store.pending_inbound_messages("alpha", Some("c-2")).unwrap();
+        assert_eq!(
+            alpha_c2.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(),
+            vec!["m-2"]
+        );
+
+        // EXPLAIN QUERY PLAN checks for index hits (no full table scans or temp B-trees)
+        let plans = store
+            .with_conn(|conn| {
+                let explain = |sql: &str| -> Result<Vec<String>> {
+                    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let details = stmt
+                        .query_map([], |row| row.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?;
+                    Ok(details)
+                };
+                Ok((
+                    explain("SELECT message_id, payload_json FROM channel_messages WHERE conversation_id = 'c-1' ORDER BY created_at, rowid")?,
+                    explain("DELETE FROM oab_client_requests WHERE created_at < 10000")?,
+                ))
+            })
+            .unwrap();
+        eprintln!("[EXPLAIN channel_messages] {:?}", plans.0);
+        eprintln!("[EXPLAIN oab_client_requests] {:?}", plans.1);
+        assert!(
+            plans.0.iter().any(|d| d.contains("USING INDEX")
+                && (d.contains("idx_messages_conv_created") || d.contains("idx_channel_messages_conversation"))),
+            "{:?}",
+            plans.0
+        );
+        assert!(!plans.0.iter().any(|d| d.contains("TEMP B-TREE")), "{:?}", plans.0);
+        assert!(
+            plans.1.iter().any(|d| d.contains("idx_client_requests_created_at")),
+            "{:?}",
+            plans.1
+        );
     }
 }

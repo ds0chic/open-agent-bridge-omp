@@ -1,7 +1,7 @@
 use oab_sys::proc_tree::ProcessOwner;
 use crate::{
     build_stable_client_agent_id, BoxFuture, BoundSession, DeliveryEndpoint, DeliveryOutcome,
-    HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
+    EndpointPresence, HarnessConnector, HealPlan, HostContext, PipeOutcomeKind, SystemSnapshot,
 };
 use anyhow::Result;
 use oab_protocol::api::{
@@ -203,6 +203,30 @@ fn discovery_endpoints(snap: &SystemSnapshot) -> Vec<(u32, String)> {
 
 fn directory_hash(hash: &str) -> bool {
     hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn host_inbox_presence(
+    pong: Option<&HostPingReply>,
+    owner: &ProcessOwner,
+    pid: u32,
+    endpoint_session_id: &str,
+    target_session_id: &str,
+) -> EndpointPresence {
+    if endpoint_session_id != target_session_id || !owner.is_current(pid) {
+        return EndpointPresence::Gone;
+    }
+    let Some(pong) = pong else {
+        return EndpointPresence::Unknown;
+    };
+    if !owner.is_current(pid) {
+        return EndpointPresence::Gone;
+    }
+    // The primary tab is not evidence that another tab is open.
+    if pong.sessions.iter().any(|s| s.session_id == endpoint_session_id) {
+        EndpointPresence::Verified
+    } else {
+        EndpointPresence::Gone
+    }
 }
 
 impl HarnessConnector for OpenCodeConnector {
@@ -464,8 +488,56 @@ impl HarnessConnector for OpenCodeConnector {
         })
     }
 
-    fn gc_stale(&self, _snap: &SystemSnapshot) -> Vec<String> {
-        Vec::new()
+    fn gc_stale(&self, snap: &SystemSnapshot) -> Vec<String> {
+        let events_dir = snap.runtime_dir.join("events");
+        let Ok(entries) = std::fs::read_dir(&events_dir) else {
+            return Vec::new();
+        };
+        let mut cleaned = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(pid) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| name.strip_prefix("opencode-"))
+                .and_then(|raw| raw.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if (pid == 0 || !snap.proc_snap.is_alive(pid))
+                && std::fs::remove_dir_all(&path).is_ok()
+            {
+                cleaned.push(path.display().to_string());
+            }
+        }
+        cleaned
+    }
+
+    fn probe_endpoint<'a>(
+        &'a self,
+        endpoint: &'a DeliveryEndpoint,
+        session_id: &'a str,
+        pid: u32,
+        _sidecar: Option<&'a Path>,
+    ) -> BoxFuture<'a, EndpointPresence> {
+        Box::pin(async move {
+            let DeliveryEndpoint::HostInboxPipe {
+                owner,
+                pipe,
+                session_id: endpoint_sid,
+            } = endpoint
+            else {
+                return EndpointPresence::Unknown;
+            };
+            if endpoint_sid != session_id || !owner.is_current(pid) {
+                return EndpointPresence::Gone;
+            }
+            let pong = ping_host_inbox(pipe, owner, Duration::from_millis(500)).await;
+            host_inbox_presence(pong.as_ref(), owner, pid, endpoint_sid, session_id)
+        })
     }
 
     fn setup(
@@ -579,5 +651,37 @@ mod profile_tests {
         assert_eq!(same_project(Some("C:\\A"),Some("c:/a")),cfg!(windows));
         assert!(directory_hash("a1B2c3D4E5f6"));
         assert!(!directory_hash("unrelated"));
+    }
+
+    #[test]
+    fn gc_stale_removes_dead_opencode_event_dirs_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("run");
+        let snap = SystemSnapshot::capture_with_dirs(
+            Vec::new(),
+            "test",
+            runtime_dir.clone(),
+            tmp.path().join("state"),
+            tmp.path().join("claude"),
+            tmp.path().join("grok"),
+        );
+        let dead_pid = (900_000..u32::MAX)
+            .find(|&pid| !snap.proc_snap.is_alive(pid))
+            .unwrap();
+        let dead_dir = runtime_dir.join("events").join(format!("opencode-{dead_pid}"));
+        let live_dir = runtime_dir
+            .join("events")
+            .join(format!("opencode-{}", std::process::id()));
+        let other_dir = runtime_dir.join("events").join("other-dir");
+        for dir in [&dead_dir, &live_dir, &other_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("notify"), b"1").unwrap();
+        }
+
+        let cleaned = OpenCodeConnector.gc_stale(&snap);
+        assert_eq!(cleaned, vec![dead_dir.display().to_string()]);
+        assert!(!dead_dir.exists());
+        assert!(live_dir.exists());
+        assert!(other_dir.exists());
     }
 }

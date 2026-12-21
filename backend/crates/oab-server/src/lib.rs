@@ -128,12 +128,16 @@ pub async fn sweep_expired_once(state: &AppState) -> Result<()> {
     state.lifecycle_invalidations().await;
     // Expiry is a projection change, never a client failure or a receipt.
     let identities = state.db(|store| {
+        let now = now_ms();
         let mut ids = std::collections::HashSet::new();
-        for ack in store.expire_due(now_ms())? {
+        for ack in store.expire_due(now)? {
             if let Some(message) = store.get_message(&ack.message_id)? {
                 ids.insert(message.identity.unwrap_or_else(|| "global".into()));
             }
         }
+        store.prune_expired_client_requests(
+            now.saturating_sub(oab_store::CLIENT_REQUEST_RETENTION_MS),
+        )?;
         Ok(ids)
     }).await?;
     for identity in identities {

@@ -1,16 +1,9 @@
 //! A mounted endpoint is not necessarily a live session. Only trust
 //! session-specific evidence; never start, attach, or read history here.
 use super::*;
-use oab_sys::pipe_io::{ping_host_inbox, HostPingReply};
-use oab_sys::proc_tree::ProcessOwner;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Presence {
-    Verified,
-    Gone,
-    Unknown,
-}
+pub(super) use oab_connectors::EndpointPresence as Presence;
 
 impl SurrogateTarget {
     pub(super) fn matches(&self, reg: &AgentRegistration) -> bool {
@@ -25,14 +18,6 @@ impl SurrogateTarget {
 }
 
 impl AppState {
-    async fn inbox_snapshot(&self, pipe: &str, owner: &ProcessOwner) -> Option<HostPingReply> {
-        #[cfg(test)]
-        if self.isolated_dirs.is_some() {
-            return self.test_inbox.lock().unwrap().get(pipe).cloned();
-        }
-        ping_host_inbox(pipe, owner, Duration::from_millis(500)).await
-    }
-
     /// Pin the complete mount, including the endpoint owner generation, while
     /// probing without the registry locks. A successor cannot inherit this proof.
     pub(super) async fn checked_mount(&self, aid: &str, m: &SurrogateTarget) -> Presence {
@@ -68,71 +53,39 @@ impl AppState {
                 (reg.agent_id, presence)
             })
             .buffer_unordered(8)
-            .take_until(tokio::time::sleep(Duration::from_millis(650)))
+            .take_until(tokio::time::sleep(Duration::from_millis(1800)))
             .collect()
             .await
     }
 
     // No registry/WS lock is held across sidecar I/O or a host ping.
     pub(super) async fn exact_presence(&self, m: &SurrogateTarget) -> Presence {
-        use Presence::*;
         if self.check_surrogate(m).is_err() {
-            return Gone;
+            return Presence::Gone;
         }
-        match (&*m.harness, &m.endpoint) {
-            // The Claude connector already verified the owner and current
-            // session ID in its per-process sidecar, not just process liveness.
-            ("claude", DeliveryEndpoint::ClaudePipe { owner, .. }) => {
-                if owner.is_current(m.pid) {
-                    Verified
-                } else {
-                    Gone
-                }
-            }
-            (
-                "opencode",
-                DeliveryEndpoint::HostInboxPipe {
+        #[cfg(test)]
+        if self.isolated_dirs.is_some() {
+            if let DeliveryEndpoint::HostInboxPipe {
+                owner,
+                pipe,
+                session_id,
+            } = &m.endpoint
+            {
+                let pong = self.test_inbox.lock().unwrap().get(pipe).cloned();
+                return oab_connectors::opencode::host_inbox_presence(
+                    pong.as_ref(),
                     owner,
-                    pipe,
+                    m.pid,
                     session_id,
-                },
-            ) => {
-                if session_id != &m.session_id || !owner.is_current(m.pid) {
-                    return Gone;
-                }
-                let Some(pong) = self.inbox_snapshot(pipe, owner).await else {
-                    return Unknown;
-                };
-                if !owner.is_current(m.pid) {
-                    return Gone;
-                }
-                // The primary tab is not evidence that another tab is open.
-                if pong.sessions.iter().any(|s| &s.session_id == session_id) { Verified } else { Gone }
+                    &m.session_id,
+                );
             }
-            (
-                "codex",
-                DeliveryEndpoint::CodexWs {
-                    owner,
-                    ws_url,
-                    thread_id,
-                },
-            ) => {
-                if thread_id != &m.session_id || !owner.is_current(m.pid) {
-                    return Gone;
-                }
-                let Some(path) = m.sidecar_path.as_deref() else {
-                    return Unknown;
-                };
-                if oab_connectors::codex::mounted_thread_loaded(owner, path, ws_url, thread_id)
-                    .await
-                {
-                    Verified
-                } else {
-                    Gone
-                }
-            }
-            // A PID, a saved thread, or a shared app-server alone is insufficient.
-            _ => Unknown,
         }
+        let Some(connector) = self.connectors.by_id(&m.harness) else {
+            return Presence::Unknown;
+        };
+        connector
+            .probe_endpoint(&m.endpoint, &m.session_id, m.pid, m.sidecar_path.as_deref())
+            .await
     }
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, on } from "node:events";
 import { writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
@@ -295,4 +295,41 @@ test("OpenCode named profiles use the normalized, separate Rust inbox namespace"
     await hooks.dispose();
   }
   assert.equal(listeners.has(scoped), false);
+});
+
+test("OpenCode debounces session notify writes into events/opencode-<pid>/notify without root churn", async (t) => {
+  const directory = await testDir(t, "notify-debounce");
+  const events = new EventEmitter();
+  const runtimeDir = join(process.env.XDG_RUNTIME_DIR, "open-agent-bridge");
+  const notifyPath = join(runtimeDir, "events", `opencode-${process.pid}`, "notify");
+  const clean = await plugin.setup({
+    location: { directory },
+    mcp: {},
+    event: {
+      subscribe: ({ signal }) => (async function* () {
+        for await (const [event] of on(events, "host", { signal })) yield event;
+      })(),
+    },
+    session: {
+      get: async ({ sessionID: id }) => ({ id, directory, title: `title-${id}` }),
+    },
+  });
+  try {
+    const initial = await readFile(notifyPath, "utf8");
+    const rootEntries = await readdir(runtimeDir);
+    assert.equal(rootEntries.some((name) => name.startsWith("opencode-event-")), false);
+
+    events.emit("host", liveStatus("S1"));
+    await new Promise((r) => setTimeout(r, 20));
+    events.emit("host", { type: "session.updated", data: { info: { id: "S1", directory, title: "v2" } } });
+    events.emit("host", { type: "session.updated", data: { info: { id: "S1", directory, title: "v3" } } });
+    // Still debouncing (<120ms): notify file must not have been overwritten yet.
+    assert.equal(await readFile(notifyPath, "utf8"), initial);
+
+    await new Promise((r) => setTimeout(r, 170));
+    assert.ok((await readdir(runtimeDir)).every((name) => !name.startsWith("opencode-event-")));
+    assert.notEqual(await readFile(notifyPath, "utf8"), initial);
+  } finally {
+    await clean();
+  }
 });

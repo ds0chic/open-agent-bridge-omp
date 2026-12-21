@@ -2081,3 +2081,70 @@ async fn mcp_post_decodes_encoded_utf8_caller_name() {
     let conv = state.store.get_conversation(conv_id).unwrap().unwrap();
     assert_eq!(conv.messages[0].from_agent_name.as_deref(), Some("Fastsh 项目优化分析"));
 }
+
+#[tokio::test]
+async fn stress_500_sequential_and_500_concurrent_db_writes_via_queue() {
+    let (_base, state, _d) = server().await;
+
+    let seq_start = std::time::Instant::now();
+    for i in 0..500_usize {
+        let sid = format!("stress-seq-{i}");
+        let ts = (i + 1) as i64;
+        state
+            .db(move |s| s.session_activity(ID, "claude", &sid, ts))
+            .await
+            .unwrap();
+    }
+    let seq_elapsed = seq_start.elapsed();
+
+    let conc_start = std::time::Instant::now();
+    let futs = (0..500_usize).map(|i| {
+        let state = Arc::clone(&state);
+        async move {
+            let sid = format!("stress-conc-{i}");
+            let ts = (i + 1) as i64;
+            state
+                .db(move |s| s.session_activity(ID, "codex", &sid, ts))
+                .await
+        }
+    });
+    for res in futures_util::future::join_all(futs).await {
+        res.unwrap();
+    }
+    let conc_elapsed = conc_start.elapsed();
+
+    // Realistic fire-and-forget burst through `DatabaseQueue::enqueue` (queue capacity 128)
+    for i in 0..64_usize {
+        let sid = format!("stress-enq-{i}");
+        let ts = (i + 1) as i64;
+        state
+            .enqueue(move |s| {
+                s.session_activity(ID, "opencode", &sid, ts)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let count: i64 = state
+        .db(|s| {
+            let mut total = 0_i64;
+            for (client, prefix, n) in [
+                ("claude", "stress-seq-", 500_usize),
+                ("codex", "stress-conc-", 500_usize),
+                ("opencode", "stress-enq-", 64_usize),
+            ] {
+                for i in 0..n {
+                    if s.session_clock(ID, client, &format!("{prefix}{i}"), 0)?.0 > 0 {
+                        total += 1;
+                    }
+                }
+            }
+            Ok(total)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1064);
+    eprintln!(
+        "[stress-db] 500 sequential={:?}, 500 concurrent={:?}, 64 queued verified",
+        seq_elapsed, conc_elapsed
+    );
+}

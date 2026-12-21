@@ -84,6 +84,10 @@ impl HarnessConnector for OmpConnector {
         lower == "omp" || lower.starts_with("omp-") || lower.contains("oh-my-pi")
     }
 
+    fn supports_surrogate(&self) -> bool {
+        false
+    }
+
     fn resolve_host_session<'a>(
         &'a self,
         _: &'a HostContext,
