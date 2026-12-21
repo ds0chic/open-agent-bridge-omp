@@ -251,6 +251,23 @@ mod tests {
     }
 
     #[test]
+    fn published_operation_map_matches_registered_tools() {
+        use std::collections::BTreeSet;
+        let docs = include_str!("../../../../docs/api-contract.md");
+        let section = docs.split("## 2. Panel, REST and MCP operations").nth(1).unwrap()
+            .split("\n## ").next().unwrap();
+        let documented: BTreeSet<_> = section.lines()
+            .filter_map(|row| {
+                let (_, column) = row.strip_suffix(" |")?.rsplit_once(" | ")?;
+                Some(column.strip_prefix('`')?.split_once('(')?.0)
+            })
+            .collect();
+        let definitions = mcp_tool_definitions();
+        let registered: BTreeSet<_> = definitions.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(documented, registered);
+    }
+
+    #[test]
     fn header_utf8_roundtrip_and_ascii_validation() {
         let cases = [
             "Fastsh 项目优化分析",

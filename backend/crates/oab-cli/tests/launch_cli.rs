@@ -700,3 +700,103 @@ fn list_text_marks_unbound_transport_without_changing_json() {
     assert_eq!(records[0]["sessionStatus"], "unbound");
     assert!(!String::from_utf8_lossy(&json_out.stdout).contains("not routable"));
 }
+
+/// Run the real binary with real terminal handles and a loopback-only fake Hub.
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_launch_releases_after_real_deadline_and_receipts_obey_terminal_mode() {
+    let result = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/interactive_cli.py"))
+        .arg(env!("CARGO_BIN_EXE_oab"))
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn setup_all_skips_undetected_hosts_but_not_present_broken_or_explicit_setups() {
+    use std::fs;
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("bin");
+    let project = d.path().join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&project).unwrap();
+    let run_in = |harness: &str, path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_oab"))
+            .current_dir(&project)
+            .env("PATH", path)
+            .env("HOME", d.path()).env("USERPROFILE", d.path())
+            .env("LOCALAPPDATA", d.path()).env("ProgramFiles", d.path())
+            .env("AGENT_BRIDGE_STATE_DIR", d.path().join("state"))
+            .args(["setup", harness, "--backend-url", "http://127.0.0.1:9048", "--project"])
+            .arg(&project)
+            .output().unwrap()
+    };
+    let run = |harness: &str| run_in(harness, &bin);
+    let cfg = project.join(".codex/config.toml");
+    let skipped = run("all");
+    assert!(skipped.status.success() && !cfg.exists());
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("[codex] skipped: host not detected"));
+    // The fixture is only inspected for presence; it is never invoked.
+    let nested = project.join("tools").join("bin");
+    fs::create_dir_all(&nested).unwrap();
+    let name = if cfg!(windows) { "codex.cmd" } else { "codex" };
+    let local = nested.join(name);
+    fs::write(&local, "").unwrap();
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let skipped = run_in("all", &nested);
+    assert!(skipped.status.success() && !cfg.exists());
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("[codex] skipped"));
+    #[cfg(unix)] {
+        let alias = d.path().join("bin-alias");
+        std::os::unix::fs::symlink(&nested, &alias).unwrap();
+        let skipped = run_in("all", &alias);
+        assert!(skipped.status.success() && !cfg.exists());
+        assert!(String::from_utf8_lossy(&skipped.stdout).contains("[codex] skipped"));
+    }
+    let explicit = run("codex");
+    assert!(explicit.status.success() && cfg.is_file());
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains("[codex] host not detected"));
+    let host = bin.join(name);
+    fs::write(&host, "").unwrap(); // Presence probe never needs to run this file.
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(&cfg, "[broken").unwrap();
+    for harness in ["all", "codex"] {
+        let result = run(harness);
+        assert!(!result.status.success());
+        assert_eq!(fs::read(&cfg).unwrap(), b"[broken");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("[codex] skipped"));
+    }
+    fs::write(&cfg, "").unwrap();
+    let works = run("all");
+    assert!(works.status.success());
+    assert!(String::from_utf8_lossy(&works.stdout).contains("✓ [codex]"));
+    assert!(fs::read_to_string(&cfg).unwrap().contains("open-agent-bridge"));
+}
+
+
+#[test]
+fn redirected_receipts_keep_exact_legacy_stdout_with_and_without_json() {
+    use serde_json::json;
+    for (args, response, legacy) in [
+        (vec!["wake", "client-local"], json!({"ok":true,"agentId":"client-local","changed":true}),
+            json!({"ok":true,"agentId":"client-local","changed":true})),
+        (vec!["send", "client-local", "hello"], json!({"ok":true,"message":{"messageId":"m1"},"deliveryState":"unknown"}),
+            json!({"ok":true,"message":{"messageId":"m1"}})),
+        (vec!["send", "--broadcast", "hello"], json!({"ok":true,"sentCount":1,"failedCount":1,"deliveries":[]}),
+            json!({"ok":true,"sentCount":1,"deliveries":[]})),
+    ] {
+        for force in [false, true] {
+            let mut args = args.clone();
+            if force { args.push("--json"); }
+            let (_, out) = run_against_local_stub(&args, response.clone());
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap()));
+        }
+    }
+}

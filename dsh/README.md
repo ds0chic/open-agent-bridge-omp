@@ -68,9 +68,9 @@ dsh-bridge receipts <messageId>
 | `bridge_inbox` | Unread conversations for the calling session, each with `replyWith`. |
 | `bridge_reply` | Answer an inbound message in its conversation. |
 | `bridge_receipts` | Full receipt trail for one message. |
-| `bridge_clear` | Mark conversations read (all, or one). |
+| `bridge_clear` | Mark displayed message IDs read (V2), or clear a conversation / inbox. |
 
-The host supplies the calling session through `exec.agent`. In V2, `expectsResponse` defaults to true. `bridge_clear` marks existing messages read for that recipient. Other recipients keep their own read state and new arrivals appear in the next inbox query.
+The host supplies the calling session through `exec.agent`. In V2, `expectsResponse` defaults to true. `bridge_clear` marks existing messages read for that recipient. Pass the displayed `messageIds` to leave later arrivals and messages outside the displayed page unread. Omit IDs only to clear the entire selected scope. Read is not a reply or delivery receipt.
 
 ## Receipts
 

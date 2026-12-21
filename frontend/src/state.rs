@@ -121,8 +121,19 @@ pub struct ToastEvent {
     pub message: String,
 }
 
+// Ordered by coverage: every conversation event may also change the status counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RefreshScope {
+    Presence,
+    Conversations,
+    #[default]
+    Full,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RefreshRequest {
+    pub scope: RefreshScope,
+    pub ws_epoch: u64,
     pub identity: String,
     pub offset: u32,
     pub pending_only: bool,
@@ -132,6 +143,15 @@ pub struct RefreshRequest {
 }
 
 impl RefreshRequest {
+    // Newer selection wins, but never drop a dirty domain or merge different scopes.
+    pub fn merge_previous(&mut self, old: &Self) {
+        if self.identity == old.identity && self.ws_epoch == old.ws_epoch {
+            self.scope = self.scope.max(old.scope);
+        } else {
+            self.scope = RefreshScope::Full;
+        }
+    }
+
     pub fn initial(identity: &str) -> Self {
         Self { identity: identity.into(), ..Self::default() }
     }
@@ -326,6 +346,7 @@ pub struct PanelState {
     pub identity: String,
     pub ws_connected: bool,
     awaiting_reconnect_snapshot: bool,
+    ws_epoch: u64,
     pub primary_view: PrimaryView,
 
     pub status: Option<ServerStatusResponse>,
@@ -407,6 +428,7 @@ impl PanelState {
             identity: "global".into(),
             ws_connected: false,
             awaiting_reconnect_snapshot: false,
+            ws_epoch: 0,
             primary_view: PrimaryView::Workspace,
             status: None,
             harnesses: Vec::new(),
@@ -458,6 +480,7 @@ impl PanelState {
     pub fn observe_ws(&mut self, connected: bool) {
         self.ws_connected = connected;
         if !connected {
+            self.ws_epoch += 1;
             self.awaiting_reconnect_snapshot = true;
         }
     }
@@ -508,6 +531,7 @@ impl PanelState {
         Some(delay)
     }
 
+    #[cfg(not(feature = "rune-ui"))]
     pub fn composer_id(draft_key: &str) -> egui::Id {
         egui::Id::unique(("workspace_composer", draft_key))
     }
@@ -518,7 +542,16 @@ impl PanelState {
     }
 
     pub fn refresh_action(&self) -> UiAction {
+        self.refresh_scoped(RefreshScope::Full)
+    }
+
+    pub fn refresh_scoped(&self, scope: RefreshScope) -> UiAction {
+        let scope = if self.awaiting_reconnect_snapshot || self.status.is_none() || self.in_maintenance()
+            || self.connection_error.is_some()
+        { RefreshScope::Full } else { scope };
         UiAction::RefreshAll(RefreshRequest {
+            scope,
+            ws_epoch: self.ws_epoch,
             identity: self.identity.clone(),
             offset: self.conversation_offset,
             pending_only: self.pending_only,
@@ -539,6 +572,7 @@ impl PanelState {
     pub fn switch_backend(&mut self, url: String) {
         let url = crate::api_client::normalize_backend_url(&url);
         self.backend_generation += 1;
+        self.ws_epoch = 0;
         self.maintenance = None;
         self.auto_heal_on_send = false;
         self.backend_url = url.clone();
@@ -960,6 +994,10 @@ impl PanelState {
     }
 
     pub fn confirm_modal(&mut self) -> Option<UiAction> {
+        // A rejected confirmation must not consume an edit or queue a write for recovery.
+        if self.in_maintenance() {
+            return None;
+        }
         let modal = std::mem::replace(&mut self.active_modal, ActiveModal::None);
         match modal {
             ActiveModal::None => None,
@@ -1002,8 +1040,19 @@ impl PanelState {
                 agent_conversations,
                 detail,
             } => {
-                if backend != self.backend_url || request.identity != self.identity {
+                if backend != self.backend_url || request.identity != self.identity || request.ws_epoch != self.ws_epoch {
                     return false;
+                }
+                if request.scope != RefreshScope::Full {
+                    if self.connection_error.is_some() {
+                        // A read queued before the failure succeeded. Probe all domains once;
+                        // invalidate the rest of that cohort so none can clear or retrigger recovery.
+                        self.ws_epoch += 1;
+                        return true;
+                    }
+                    if self.awaiting_reconnect_snapshot || self.in_maintenance() || self.status.is_none() {
+                        return false;
+                    }
                 }
                 self.connection_error = None;
                 self.maintenance = None;
@@ -1014,16 +1063,18 @@ impl PanelState {
                 if !self.supports("heal") {
                     self.auto_heal_on_send = false;
                 }
-                self.harnesses = harnesses;
+                if request.scope == RefreshScope::Full {
+                    self.harnesses = harnesses;
+                }
                 self.sessions = sessions;
-                if request.offset == self.conversation_offset
+                if request.scope >= RefreshScope::Conversations && request.offset == self.conversation_offset
                     && request.pending_only == self.pending_only
                     && request.include_suppressed == self.include_suppressed
                 {
                     self.remember_archive_flags(&conversations);
                     self.conversations = conversations;
                 }
-                if request.bound_agent_id == self.bound_agent_for_conversations {
+                if request.scope >= RefreshScope::Conversations && request.bound_agent_id == self.bound_agent_for_conversations {
                     match agent_conversations {
                         Some(Ok(list)) => self.set_agent_conversations(list),
                         Some(Err(error)) => self.agent_notice = Some(error),
@@ -1031,7 +1082,7 @@ impl PanelState {
                     }
                 }
                 // A missing detail is authoritative only for the selection that was requested.
-                if request.selected_conv_id == self.selected_conv_id {
+                if request.scope >= RefreshScope::Conversations && request.selected_conv_id == self.selected_conv_id {
                     self.selected_conv_detail = detail
                         .filter(|d| self.selected_conv_id.as_ref() == Some(&d.conversation_id))
                         .map(|d| Rc::new(Timeline::from(d)));
@@ -1375,6 +1426,10 @@ impl PanelState {
                 if let Some(target) = finished_wake { self.waking_sessions.remove(&target); }
                 self.connection_error = None;
                 let now = Instant::now();
+                if self.maintenance.is_none() {
+                    // A successful full read begun before drain is not evidence of recovery.
+                    self.ws_epoch += 1;
+                }
                 let maintenance = self.maintenance.get_or_insert(Maintenance { since: now, next_read: None });
                 maintenance.next_read.get_or_insert(now + retry_after);
                 false
@@ -1896,6 +1951,142 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn rune_modal_keeps_draft_through_maintenance_until_explicit_confirmation() {
+        use crate::ui::app_state::OabRuneState;
+        use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let backend = "http://127.0.0.1:5002";
+        let mut panel = PanelState::new(backend.into());
+        panel.observe_ws(true);
+        panel.request_edit_metadata("one".into(), "s1".into(), None, None);
+        let (send, mut actions) = unbounded_channel();
+        let (_, updates) = unbounded_channel();
+        let (_, ws) = unbounded_channel();
+        let mut ui = OabRuneState::new(panel, send, updates, ws);
+        ui.sync_modal_edits();
+        ui.modal_name_edit = TextEdit::new("edited name");
+        ui.modal_remarks_edit = TextEdit::new("edited notes");
+        ui.panel.apply_update(UiUpdate::maintenance(backend, Duration::from_secs(1)));
+        let mut rt = Runtime::new(ui, crate::ui::view, (1200., 760.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(1./60.);
+        for field in ["modal_edit_name", "modal_edit_remarks"] {
+            let (x, y) = rt.find(field).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(1./60.);
+        }
+        let (x, y) = rt.find("modal_confirm_edit").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1./60.);
+        assert!(matches!(&rt.state.panel.active_modal,
+            ActiveModal::EditMetadata { name, remarks, .. } if name == "edited name" && remarks == "edited notes"));
+        assert!(actions.try_recv().is_err());
+
+        let mut healthy = snapshot_from(backend, "c");
+        if let UiUpdate::Snapshot { request, .. } = &mut healthy {
+            request.ws_epoch = rt.state.panel.ws_epoch;
+        }
+        rt.state.panel.apply_update(healthy);
+        assert!(rt.state.panel.hub_ready());
+        assert!(actions.try_recv().is_err()); // recovery itself never submits
+        rt.frame(1./60.);
+        rt.settle_all();
+        rt.frame(1./60.);
+        rt.click("modal_confirm_edit");
+        assert!(matches!(actions.try_recv(), Ok(UiAction::UpdateMetadata(m))
+            if m.target.as_deref() == Some("one") && m.name.as_deref() == Some("edited name")
+                && m.remarks.as_deref() == Some("edited notes")));
+        assert_eq!(rt.state.panel.active_modal, ActiveModal::None);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn narrow_read_does_not_clear_other_domains_or_satisfy_reconnect() {
+        let base = "http://127.0.0.1:1234";
+        let mut st = PanelState::new(base.into());
+        st.observe_ws(true);
+        st.apply_update(snapshot_from(base,"c"));
+        st.select_conversation("c".into());
+        st.apply_update(snapshot_from(base,"c"));
+        st.conversations.push(make_conv_entry("c","a",Some("b"),1,false));
+        st.harnesses.push(oab_protocol::api::HarnessDescriptor {
+            id: "h".into(), display_name: "H".into(), connector_mode: oab_protocol::api::ConnectorMode::BackendHttpMcpOnly,
+            plain_mcp_supported: true, plain_mcp_limitation: String::new(), wake_mechanism: String::new(),
+            setup_command: String::new(), installed:false, status_detail:String::new(), config_snippet:String::new(),
+        });
+        let mut narrow = snapshot_from(base,"c");
+        if let UiUpdate::Snapshot { request, detail, .. } = &mut narrow {
+            request.scope = RefreshScope::Presence;
+            *detail = None; // not read; NOT an authoritative 404
+        }
+        st.apply_update(narrow.clone());
+        assert_eq!(st.harnesses.len(),1);
+        assert_eq!(st.conversations.len(),1);
+        assert!(st.selected_conv_detail.is_some());
+        st.observe_ws(false);
+        st.observe_ws(true);
+        assert!(!st.hub_ready());
+        // A pre-gap full and a new-epoch narrow response cannot announce recovery.
+        st.apply_update(snapshot_from(base,"c"));
+        if let UiUpdate::Snapshot { request, .. } = &mut narrow { request.ws_epoch = st.ws_epoch; }
+        st.apply_update(narrow);
+        assert!(!st.hub_ready());
+        let mut recovered = snapshot_from(base,"c");
+        if let UiUpdate::Snapshot { request, .. } = &mut recovered { request.ws_epoch = st.ws_epoch; }
+        st.apply_update(recovered);
+        assert!(st.hub_ready());
+    }
+
+    #[test]
+    fn pending_narrow_success_schedules_one_full_recovery_without_a_new_notice() {
+        use crate::refresh::RefreshBatch;
+        let base = "http://127.0.0.1:5002";
+        let mut st = PanelState::new(base.into());
+        st.observe_ws(true);
+        st.apply_update(snapshot_from(base, "c"));
+        let UiAction::RefreshAll(pending) = st.refresh_scoped(RefreshScope::Presence) else { panic!() };
+        assert_eq!(pending.scope, RefreshScope::Presence);
+        let make_narrow = |backend: &str, request: RefreshRequest| {
+            let mut upd = snapshot_from(backend, "c");
+            if let UiUpdate::Snapshot { request: r, .. } = &mut upd { *r = request; }
+            upd
+        };
+        // The first full read failed while the narrow read was already enqueued.
+        assert!(!st.apply_update(UiUpdate::ConnectionError { backend: base.into(), error: "offline".into() }));
+        for stale in [
+            make_narrow("http://127.0.0.1:5003", pending.clone()),
+            make_narrow(base, RefreshRequest { identity: "another".into(), ..pending.clone() }),
+            make_narrow(base, RefreshRequest { ws_epoch: 123, ..pending.clone() }),
+        ] {
+            assert!(!st.apply_update(stale));
+        }
+
+        let mut batch = RefreshBatch::default();
+        let follow_up = st.apply_update(make_narrow(base, pending.clone()));
+        assert!(follow_up);
+        batch.full_if(follow_up);
+        // The same cohort cannot request a second recovery, even on a different UI tick.
+        assert!(!st.apply_update(make_narrow(base, pending.clone())));
+        assert_eq!(st.connection_error.as_deref(), Some("offline"));
+        let (Some(UiAction::RefreshAll(recovery)), None) = batch.finish(&mut st) else { panic!() };
+        assert_eq!(recovery.scope, RefreshScope::Full);
+        assert_eq!(recovery.identity, pending.identity);
+        assert_ne!(recovery.ws_epoch, pending.ws_epoch);
+        assert!(!st.apply_update(make_narrow(base, recovery)));
+        assert!(st.hub_ready());
+        assert!(st.connection_error.is_none());
+        assert!(!st.apply_update(make_narrow(base, pending)));
+        assert!(RefreshBatch::default().finish(&mut st).0.is_none());
+    }
+
     #[test]
     fn backend_switch_drops_old_hub_data_and_late_snapshots() {
         let mut st = PanelState::new("http://127.0.0.1:4997".into());
@@ -2332,7 +2523,8 @@ mod tests {
         st.observe_ws(true);
         assert_eq!(st.title_status(), "maintenance");
         let mut second = snapshot_from("hub", "c");
-        if let UiUpdate::Snapshot { status, .. } = &mut second {
+        if let UiUpdate::Snapshot { request, status, .. } = &mut second {
+            request.ws_epoch = st.ws_epoch; // the reconnect read was issued after the gap
             status.capabilities.push("gc".into());
             status.hub_sha256 = Some("b".repeat(64));
         }
@@ -2343,7 +2535,9 @@ mod tests {
         st.observe_ws(true);
         assert_eq!(st.title_status(), "reconnecting");
         assert!(!st.supports("gc"));
-        st.apply_update(snapshot_from("hub", "c")); // legacy Hub advertises neither
+        let mut legacy = snapshot_from("hub", "c");
+        if let UiUpdate::Snapshot { request, .. } = &mut legacy { request.ws_epoch = st.ws_epoch; }
+        st.apply_update(legacy); // fresh legacy Hub advertises neither
         assert!(!st.supports("gc") && !st.supports("heal"));
         assert_eq!(st.title_status(), "connected");
     }

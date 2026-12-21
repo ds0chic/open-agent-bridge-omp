@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use oab_protocol::compat::ChannelMessage;
 use rusqlite::params;
 
+pub const DSH_INBOX_LIMIT: usize = 500;
+
 impl BridgeStore {
     /// The DSH inbox shows at most the newest 500 incoming messages, as in standalone mode.
     pub fn dsh_unread(&self, identity: &str, agent: &str, pending_only: bool) -> Result<Vec<ChannelMessage>> {
@@ -33,7 +35,7 @@ impl BridgeStore {
                     }
                 }
                 messages.push(msg);
-                if messages.len()==500 { break; }
+                if messages.len() == DSH_INBOX_LIMIT { break; }
             }
             Ok(messages)
         })
@@ -41,14 +43,21 @@ impl BridgeStore {
 
     /// A read marker belongs to the recipient and exact message. Later mail stays unread.
     pub fn mark_dsh_read(&self, identity: &str, agent: &str, conversation: Option<&str>) -> Result<usize> {
+        self.mark_dsh_inbox_read(identity, agent, conversation, None)
+    }
+
+    pub fn mark_dsh_inbox_read(&self, identity: &str, agent: &str, conversation: Option<&str>, ids: Option<&[String]>) -> Result<usize> {
+        let ids = ids.map(serde_json::to_string).transpose()?;
+        let selected = if ids.is_some() { "h.message_id IN (SELECT value FROM json_each(?4))" } else { "?4 IS NULL" };
         self.with_conn(|conn| Ok(conn.execute(
-            "INSERT INTO dsh_inbox_reads(identity,agent_id,message_id)
+            &format!("INSERT INTO dsh_inbox_reads(identity,agent_id,message_id)
              SELECT ?1,?2,h.message_id FROM oab_heads_source h
              WHERE h.identity=?1 AND h.sender<>?2 AND (h.recipient=?2 OR h.recipient IS NULL)
                AND (?3 IS NULL OR h.conversation_id=?3)
+               AND {selected}
                AND NOT EXISTS (SELECT 1 FROM channel_suppressed_conversations s WHERE s.conversation_id=h.conversation_id)
-             ON CONFLICT(identity,agent_id,message_id) DO NOTHING",
-            params![identity, agent, conversation],
+             ON CONFLICT(identity,agent_id,message_id) DO NOTHING"),
+            params![identity, agent, conversation, ids],
         )?))
     }
 }

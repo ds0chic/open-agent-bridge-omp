@@ -114,58 +114,94 @@ fn lock_launch(dir: &Path, adapter: Adapter) -> Result<File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => bail!(
-            "A local {} launch is already open or starting",
+            "A local {} launch is already starting",
             adapter.id()
         ),
         Err(TryLockError::Error(e)) => Err(e).context("Could not lock local launch"),
     }
 }
 
-fn executable_dirs(cwd: &Path) -> Vec<PathBuf> {
-    let mut result = Vec::new();
-    if let Some(raw) = std::env::var_os("PATH") {
-        for path in std::env::split_paths(&raw).filter(|p| p.is_absolute()) {
-            let Ok(path) = path.canonicalize() else {
-                continue;
-            };
-            #[cfg(windows)]
-            let same = path
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&cwd.to_string_lossy());
-            #[cfg(not(windows))]
-            let same = path == cwd;
-            if path.is_dir() && !same && !result.contains(&path) {
-                result.push(path);
+/// Canonical directories in PATH order. An uninspectable entry is inconclusive,
+/// not proof that a later executable is absent.
+pub(super) fn path_dirs(keep: impl Fn(&Path) -> bool) -> Vec<Result<PathBuf>> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let raw = std::env::var_os("PATH").unwrap_or_default();
+    for entry in std::env::split_paths(&raw).filter(|p| p.is_absolute()) {
+        let checked = entry.canonicalize().and_then(|dir| {
+            if keep(&dir) && std::fs::metadata(&dir)?.is_dir() && seen.insert(dir.clone()) {
+                Ok(Some(dir))
+            } else {
+                Ok(None)
             }
+        });
+        match checked {
+            Ok(Some(dir)) => dirs.push(Ok(dir)),
+            Err(e) if !absent(&e) => dirs.push(Err(e).with_context(|| format!("could not inspect {}", entry.display()))),
+            _ => {}
         }
     }
-    result
+    dirs
 }
 
-fn find_executable(name: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
+pub(super) fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) }
+    #[cfg(not(windows))]
+    { a == b }
+}
+
+fn executable_dirs(cwd: &Path) -> Vec<PathBuf> {
+    path_dirs(|dir| !same_dir(dir, cwd)).into_iter().flatten().collect()
+}
+
+pub(super) fn absent(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+pub(super) fn first_found<T>(checks: impl IntoIterator<Item = Result<Option<T>>>) -> Result<Option<T>> {
+    let mut error = None;
+    for check in checks {
+        match check {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Err(e) if error.is_none() => error = Some(e),
+            _ => {}
+        }
+    }
+    error.map_or(Ok(None), Err)
+}
+
+pub(super) fn executable_at(path: PathBuf) -> Result<Option<PathBuf>> {
+    let metadata = match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(None),
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("could not inspect {}", path.display())),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    Ok(Some(path))
+}
+
+pub(super) fn probe_executable(name: &str, dir: &Path) -> Result<Option<PathBuf>> {
     #[cfg(windows)]
     let names = [format!("{name}.exe"), format!("{name}.cmd")];
     #[cfg(not(windows))]
     let names = [name.to_owned()];
-    for dir in dirs {
-        for name in &names {
-            let path = dir.join(name);
-            if !path.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if path.metadata()?.permissions().mode() & 0o111 == 0 {
-                    continue;
-                }
-            }
-            return Ok(path);
-        }
-    }
-    bail!(
+    first_found(names.iter().map(|n| executable_at(dir.join(n))))
+}
+
+fn find_executable(name: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
+    first_found(dirs.iter().map(|dir| probe_executable(name, dir)))?.with_context(|| format!(
         "{name} was not found in the operator's absolute PATH directories (the project directory is never searched)"
-    )
+    ))
 }
 
 #[cfg(windows)]
@@ -422,7 +458,7 @@ async fn monitor_launch(
                 adapter.id()
             ),
             Ok(None) => {}
-            // Do not drop the lock or leave a potentially running process behind.
+            // Stop verification without treating an uncertain child state as success.
             Err(_) => break,
         }
         let Some(owner) = owner.as_ref() else { break };
@@ -463,10 +499,9 @@ async fn monitor_launch(
         }
         sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
     }
-    let _pending_lock = if confirmed {
-        drop(lock);
-        None
-    } else {
+    // Serialize registration checks, not the subsequent interactive session.
+    drop(lock);
+    if !confirmed {
         report(format_args!(
             "OAB: pending; a fresh live MCP registration was not verified for identity {scope:?}. Complete any native prompts and check oab list --json for that identity before dispatching work. If missing or unbound, check the installed connector targets this Hub and identity; retained setup flags may override launch defaults."
         ));
@@ -475,9 +510,8 @@ async fn monitor_launch(
                 "OAB: an actual first interaction in the isolated OpenCode session may be necessary before it registers."
             ));
         }
-        Some(lock)
-    };
-    // Keep the terminal and the process-wide launch lock until this child exits.
+    }
+    // A pending child retains its terminal; never retry, adopt a later row, or kill it.
     let status = child.wait()?;
     ensure!(status.success(), "{} exited with {status}", adapter.id());
     ensure!(confirmed, "Exited without a verified live MCP registration");

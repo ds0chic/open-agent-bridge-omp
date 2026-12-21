@@ -99,7 +99,7 @@ impl Connection {
                     .filter(|b| b.direct_omp && b.identity == identity && b.session == sid)
                     .ok_or_else(|| anyhow::anyhow!("agent already owned"))?;
                 if prev.epoch >= epoch {
-                    let offline = index.retire(self.id, true);
+                    let offline = index.retire(self.id, LinkChange::StaleClaim);
                     drop(index);
                     state.notify_offline(offline);
                     anyhow::bail!("stale session epoch")
@@ -112,12 +112,15 @@ impl Connection {
                 "sessionToken":token,"identity":identity,"profile":state.profile(),"sessionId":sid,"sessionEpoch":epoch,
                 "serverCapabilities":["session_v4","client_message_id","native_inserted","channel.ack"],"pingIntervalMs":15000}))?;
             if let Some(old) = replace {
-                retired = index.retire(old, true);
+                retired = index.retire(old, LinkChange::Superseded);
             }
             for old in self.scope.agent_ids.iter().filter(|id| **id != aid) {
                 if let Some(ns) = index.release(old, self.id) {
                     retired.push((ns, old.clone()));
                 }
+            }
+            if index.agent_ws.get(&aid) != Some(&self.id) {
+                index.links.note(&entry.registration, if replace.is_some() { LinkChange::Rebound } else { LinkChange::Connected });
             }
             index.agents.insert(aid.clone(), entry.clone());
             index.agent_ws.insert(aid.clone(), self.id);
@@ -201,7 +204,7 @@ impl Connection {
                         && binding
                             .is_some_and(|b| !b.direct_omp && b.identity == ns && b.epoch >= epoch)
                     {
-                        let offline = index.retire(self.id, true);
+                        let offline = index.retire(self.id, LinkChange::StaleClaim);
                         drop(index);
                         state.notify_offline(offline);
                     }
@@ -209,7 +212,12 @@ impl Connection {
                 }
                 replace.insert(*owner);
             }
-            registrations.push(entry.clone());
+            let change = match index.agent_ws.get(aid) {
+                Some(owner) if *owner == self.id => None,
+                Some(_) => Some(LinkChange::Rebound),
+                None => Some(LinkChange::Connected),
+            };
+            registrations.push((entry.clone(), change));
         }
         let identity = identity.unwrap_or_else(|| self.scope.identity.clone());
         anyhow::ensure!(
@@ -229,14 +237,15 @@ impl Connection {
         self.enqueue(response)?;
         let mut retired = Vec::new();
         for prev in replace {
-            retired.extend(index.retire(prev, true));
+            retired.extend(index.retire(prev, LinkChange::Superseded));
         }
         for prev in self.scope.agent_ids.difference(&desired) {
             if let Some(ns) = index.release(prev, self.id) {
                 retired.push((ns, prev.clone()));
             }
         }
-        for mut entry in registrations {
+        for (mut entry, change) in registrations {
+            if let Some(kind) = change { index.links.note(&entry.registration, kind); }
             let aid = entry.registration.agent_id.clone();
             entry.last_heartbeat = now_ms();
             entry.healthy = true;

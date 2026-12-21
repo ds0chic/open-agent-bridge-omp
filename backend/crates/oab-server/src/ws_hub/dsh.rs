@@ -109,6 +109,9 @@ impl Connection {
             }
             for entry in &entries {
                 let sid = &entry.registration.agent_id;
+                if index.dsh_session_ws.get(sid) != Some(&self.id) {
+                    index.links.note(&entry.registration, LinkChange::Connected);
+                }
                 index.agents.insert(sid.clone(), entry.clone());
                 index.dsh_session_ws.insert(sid.clone(), self.id);
             }

@@ -30,3 +30,25 @@ test("V2 agent list separates lifecycle and transport; online-only means sendabl
 	assert.deepEqual(all[1].lifecycle, rows[1].lifecycle);
 	assert(requests.every(([path, options]) => path === "/api/v1/sessions?identity=qa" && options === undefined));
 });
+
+test("precise read never falls back to clearing the inbox on older Hubs", async () => {
+	const calls = [];
+	let status;
+	const client = v2Client(async (path, options, agent) => {
+		calls.push([path, options.method, JSON.parse(options.body), agent]);
+		if (status) throw Object.assign(new Error("unsupported"), { status });
+		return { marked: 0 };
+	}, () => "scope");
+	const legacy = "/api/v1/sessions/me/inbox?identity=scope";
+	const exact = "/api/v1/sessions/me/inbox/read?identity=scope";
+	await client.clear("me", "thread");
+	await client.clear("me", "thread", []);
+	assert.deepEqual(calls.splice(0), [
+		[legacy, "POST", { conversationId: "thread" }, "me"],
+		[exact, "POST", { conversationId: "thread", messageIds: [] }, "me"],
+	]);
+	for (status of [404, 405]) {
+		await assert.rejects(client.clear("me", "thread", ["seen"]), { status });
+		assert.deepEqual(calls.splice(0), [[exact, "POST", { conversationId: "thread", messageIds: ["seen"] }, "me"]]);
+	}
+});

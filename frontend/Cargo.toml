@@ -2,7 +2,7 @@
 
 [package]
 name = "oab-panel"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 license = "MIT"
 
@@ -10,17 +10,25 @@ license = "MIT"
 name = "oab-panel"
 path = "src/main.rs"
 
+[features]
+default = ["rune-ui"]
+rune-ui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
+legacy-ui = ["dep:eframe", "dep:egui", "dep:egui-notify", "dep:egui_commonmark", "dep:egui_extras", "dep:egui_ltreeview", "dep:lucide-icons"]
+
 [dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b", optional = true, default-features = false, features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "icons", "metal-backend", "metal-wgsl-compiler", "text-edit", "text-full", "text-selection", "svg", "wgsl-compiler", "x11", "wayland-csd-title", "wayland-csd-frame"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b", optional = true, default-features = false, features = ["markdown", "syntax"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "2b2a6ba3bdb2e97d8cb89748b3139467c7a58e9b", optional = true }
 anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "x11", "wayland"] }
-egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
-egui-notify = "0.24.0"
-egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark"] }
-egui_extras = { version = "0.37.0", default-features = false }
-egui_ltreeview = "0.10.0"
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "x11", "wayland"], optional = true }
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"], optional = true }
+egui-notify = { version = "0.24.0", optional = true }
+egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark"], optional = true }
+egui_extras = { version = "0.37.0", default-features = false, optional = true }
+egui_ltreeview = { version = "0.10.0", optional = true }
 futures-util = "0.3"
-lucide-icons = "1.89.0"
+lucide-icons = { version = "1.89.0", optional = true }
 oab-protocol = { path = "../backend/crates/oab-protocol" }
 oab-sys = { path = "../backend/crates/oab-sys" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

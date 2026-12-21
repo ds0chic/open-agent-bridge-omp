@@ -2,6 +2,8 @@
 //! Secondary maps are indexes, not independently locked owners. A connection
 //! replacement, a release and a direct enqueue each linearize at this lock.
 use super::*;
+use oab_protocol::api::{LinkChange, LinkEvent};
+use std::collections::VecDeque;
 use std::{
     ops::{Deref, DerefMut},
     sync::atomic::Ordering,
@@ -20,6 +22,7 @@ pub(crate) struct SessionBinding {
 
 #[derive(Default)]
 pub(crate) struct RegistryState {
+    pub links: RecentLinks,
     pub agents: HashMap<String, RegistryEntry>,
     pub agent_ws: HashMap<String, usize>,
     pub ws_clients: HashMap<usize, mpsc::Sender<outbound::Outbound>>,
@@ -76,7 +79,37 @@ impl Drop for Write<'_> {
             .store(self.0.surrogates.len(), Ordering::Relaxed);
     }
 }
+#[derive(Default)]
+pub(crate) struct RecentLinks(VecDeque<(String, LinkEvent)>);
+
+impl RecentLinks {
+    pub fn note(&mut self, reg: &AgentRegistration, change: LinkChange) {
+        let Some(s) = reg.session.as_ref() else { return };
+        let identity = reg.identity.as_deref().unwrap_or("global");
+        // Cap retained identifiers independently of the registering adapter, never truncate or conflate them.
+        if ![identity, &reg.agent_id, &s.id, &s.client].into_iter().all(|key| key.len() <= 1024 && oab_protocol::compat::valid_native_id(key)) { return; }
+        if self.0.len() == 96 { self.0.pop_front(); }
+        self.0.push_back((identity.to_owned(), LinkEvent {
+            at: now_ms(), change, agent_id: reg.agent_id.clone(), session_id: s.id.clone(), harness: s.client.clone(),
+        }));
+    }
+
+    pub fn visible_links(&self, identity: &str, sessions: &[DiscoveredSession]) -> Vec<LinkEvent> {
+        if self.0.is_empty() { return Vec::new(); }
+        let keys: HashSet<_> = sessions.iter().filter(|s| s.peer_id.is_none() && s.identity==identity)
+            .filter_map(|s| Some((s.agent_id.as_deref()?, s.native_session_id.as_deref()?, s.harness.as_str()))).collect();
+        self.0.iter().filter(|(ns,e)| ns==identity &&
+            keys.contains(&(e.agent_id.as_str(),e.session_id.as_str(),e.harness.as_str())))
+            .map(|(_,e)| e.clone()).collect()
+    }
+
+}
+
 impl RegistryState {
+    fn note_owner_loss(&mut self, id: &str, change: LinkChange) {
+        if let Some(entry) = self.agents.get(id) { self.links.note(&entry.registration, change); }
+    }
+
     pub fn dsh_owner(&self, id: &str, identity: &str) -> Option<usize> {
         let owner = *self.dsh_session_ws.get(id)?;
         let conn = self.dsh_conns.get(&owner)?;
@@ -111,6 +144,13 @@ impl RegistryState {
     }
 
     pub fn remove(&mut self, id: &str) -> Option<RegistryEntry> {
+        if self.agent_ws.contains_key(id) || self.dsh_session_ws.contains_key(id) {
+            self.note_owner_loss(id, LinkChange::Released);
+        }
+        self.remove_entry(id)
+    }
+
+    fn remove_entry(&mut self, id: &str) -> Option<RegistryEntry> {
         self.bindings.remove(id);
         self.agent_ws.remove(id);
         self.surrogates.remove(id);
@@ -124,9 +164,14 @@ impl RegistryState {
 
     /// A stale reader can never detach the successor that already owns an ID.
     pub fn release(&mut self, id: &str, conn: usize) -> Option<String> {
+        self.release_with(id, conn, LinkChange::Released)
+    }
+
+    fn release_with(&mut self, id: &str, conn: usize, change: LinkChange) -> Option<String> {
         if self.agent_ws.get(id) != Some(&conn) {
             return None;
         }
+        self.note_owner_loss(id, change);
         self.agent_ws.remove(id);
         self.bindings.remove(id);
         let entry = self.agents.get_mut(id)?;
@@ -143,9 +188,9 @@ impl RegistryState {
         Some(identity)
     }
 
-    pub fn retire(&mut self, conn: usize, replaced: bool) -> Vec<(String, String)> {
+    pub fn retire(&mut self, conn: usize, change: LinkChange) -> Vec<(String, String)> {
         if let Some(cancel) = self.cancel.remove(&conn) {
-            if replaced {
+            if matches!(change, LinkChange::Superseded | LinkChange::StaleClaim) {
                 cancel.send_replace(true);
             }
         }
@@ -158,14 +203,15 @@ impl RegistryState {
             .collect();
         let mut offline = Vec::new();
         for id in ids {
-            if let Some(identity) = self.release(&id, conn) {
+            if let Some(identity) = self.release_with(&id, conn, change) {
                 offline.push((identity, id));
             }
         }
         if let Some(dsh) = self.dsh_conns.remove(&conn) {
             for id in dsh.sessions {
                 if self.dsh_session_ws.get(&id) == Some(&conn) {
-                    self.remove(&id);
+                    self.note_owner_loss(&id, change);
+                    self.remove_entry(&id);
                     offline.push((dsh.identity.clone(), id));
                 }
             }
@@ -270,5 +316,22 @@ impl AppState {
             return Err(StatusCode::UNAUTHORIZED);
         }
         Ok(Some((agent.to_owned(), binding.clone())))
+    }
+}
+
+#[cfg(test)]
+mod recent_links_tests {
+    use super::*;
+
+    #[test]
+    fn recent_links_drop_oldest_and_skip_unbounded_keys() {
+        let mut reg: AgentRegistration = serde_json::from_value(serde_json::json!({"agentId":"agent","name":"test","session":{"id":"sid","client":"omp"}})).unwrap();
+        let mut history = RecentLinks::default();
+        history.note(&reg, LinkChange::Connected);
+        for _ in 0..96 { history.note(&reg, LinkChange::Unknown); }
+        reg.agent_id = "x".repeat(1025);
+        history.note(&reg, LinkChange::Released);
+        assert_eq!(history.0.len(), 96);
+        assert!(history.0.iter().all(|(_, e)| e.change == LinkChange::Unknown));
     }
 }

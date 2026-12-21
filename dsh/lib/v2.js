@@ -23,7 +23,7 @@ export function v2Client(call, identity, generation = () => 0) {
 			throw new Error("Submission outcome unknown for " + key + "; check the original conversation before retrying.", { cause: error });
 		}
 	}
-	const inboxPath = (agentId) => scoped(`/api/v1/sessions/${encodeURIComponent(agentId)}/inbox`);
+	const inboxPath = (agentId, suffix = "") => scoped(`/api/v1/sessions/${encodeURIComponent(agentId)}/inbox${suffix}`);
 
 	async function receipts(messageId) {
 		const snapshot = await call(scoped(`/channel/messages/${encodeURIComponent(messageId)}`));
@@ -96,8 +96,8 @@ export function v2Client(call, identity, generation = () => 0) {
 			const conversations = Array.from(groups.values(), (entry) => ({ ...entry, unread: entry.messages.length, messages: entry.messages.reverse() }));
 			return { agentId, identity: identity(), count: conversations.length, conversations };
 		},
-		clear: (agentId, conversationId) => call(inboxPath(agentId), {
-			method: "POST", body: JSON.stringify({ conversationId }),
+		clear: (agentId, conversationId, messageIds) => call(inboxPath(agentId, messageIds === undefined ? "" : "/read"), {
+			method: "POST", body: JSON.stringify({ conversationId, messageIds }),
 		}, agentId),
 	};
 }

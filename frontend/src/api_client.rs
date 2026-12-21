@@ -1,5 +1,5 @@
 use anyhow::Result;
-use eframe::egui;
+use crate::{state::RefreshScope, WakeCallback};
 use futures_util::{SinkExt, StreamExt};
 use oab_protocol::api::{
     ConnectorSetupRequest, ConnectorSetupResponse, DiscoveredSession, GcReport, HarnessDescriptor,
@@ -23,6 +23,7 @@ pub enum WsNotice {
     },
     RefreshNeeded {
         generation: u64,
+        scope: RefreshScope,
     },
     Maintenance {
         generation: u64,
@@ -638,16 +639,37 @@ fn ws_maintenance_retry(frame: &Value) -> Option<Duration> {
     }
 }
 
+// Anonymous notices deliberately omit message IDs, targets and sequence numbers.
+fn change_scope(frame: &Value, identity: &str) -> Option<RefreshScope> {
+    match frame["type"].as_str() {
+        Some("snapshot" | "pong" | "hello_ok") => None,
+        Some("hub.changed") => {
+            let data = &frame["data"];
+            match data["identity"].as_str() {
+                Some(ns) if ns != identity => return None,
+                None => return Some(RefreshScope::Full), // Legacy/unknown shape.
+                _ => {}
+            }
+            Some(match data["event"].as_str() {
+                Some("agent.registered" | "agent.deregistered" | "agent.offline" | "session.lifecycle") => RefreshScope::Presence,
+                Some("channel.message" | "channel.ack" | "channel.expired" | "channel.conversation.suppressed" | "channel.conversation.revived") => RefreshScope::Conversations,
+                _ => RefreshScope::Full,
+            })
+        }
+        _ => Some(RefreshScope::Full),
+    }
+}
+
 pub fn spawn_ws_watcher(
     mut url_rx: tokio::sync::watch::Receiver<(u64, String)>,
     identity: String,
     notice_tx: mpsc::UnboundedSender<WsNotice>,
-    egui_ctx: Option<egui::Context>,
+    wake: Option<WakeCallback>,
 ) {
     let notify = move |notice: WsNotice| {
         let _ = notice_tx.send(notice);
-        if let Some(ctx) = &egui_ctx {
-            ctx.request_repaint();
+        if let Some(wake) = &wake {
+            wake();
         }
     };
 
@@ -689,11 +711,11 @@ pub fn spawn_ws_watcher(
                     });
                     // The HTTP worker already owns the initial snapshot. Only a
                     // reconnection or a real change asks for another one.
-                    let mut pending = reconnect.then(|| RefreshWindow::new(Instant::now()));
+                    let mut pending = reconnect.then(|| (RefreshWindow::new(Instant::now()), RefreshScope::Full));
                     loop {
                         let delay = async {
                             match pending {
-                                Some(window) => sleep_until(window.deadline).await,
+                                Some((window, _)) => sleep_until(window.deadline).await,
                                 None => std::future::pending::<()>().await,
                             }
                         };
@@ -705,23 +727,23 @@ pub fn spawn_ws_watcher(
                                 continue 'watch;
                             }
                             _ = delay => {
-                                pending = None;
-                                notify(WsNotice::RefreshNeeded { generation });
+                                if let Some((_, scope)) = pending.take() {
+                                    notify(WsNotice::RefreshNeeded { generation, scope });
+                                }
                             }
                             frame = ws.next() => match frame {
                                 Some(Ok(Message::Text(raw))) => {
-                                    let Ok(frame) = serde_json::from_str::<Value>(&raw) else { continue };
+                                    let frame = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
                                     if let Some(retry_after) = ws_maintenance_retry(&frame) {
                                         pending = None;
                                         notify(WsNotice::Maintenance { generation, retry_after });
                                         continue;
                                     }
-                                    match frame["type"].as_str() {
-                                        None | Some("snapshot" | "pong" | "hello_ok") => continue,
-                                        _ => {
-                                            let now = Instant::now();
-                                            pending.get_or_insert_with(|| RefreshWindow::new(now)).push(now);
-                                        }
+                                    if let Some(scope) = change_scope(&frame, &identity) {
+                                        let now = Instant::now();
+                                        let (window, dirty) = pending.get_or_insert_with(|| (RefreshWindow::new(now), scope));
+                                        *dirty = (*dirty).max(scope);
+                                        window.push(now);
                                     }
                                 }
                                 Some(Ok(Message::Ping(_))) => {
@@ -961,7 +983,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if matches!(notice, WsNotice::RefreshNeeded { generation: 12 }) {
+            if matches!(notice, WsNotice::RefreshNeeded { generation: 12, scope: RefreshScope::Full }) {
                 refresh = true;
                 break;
             }
@@ -1044,6 +1066,120 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("503"));
         assert_eq!(hub.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn anonymous_change_scopes_are_identity_specific_and_conservative() {
+        for (event, scope) in [
+            ("agent.registered", RefreshScope::Presence),
+            ("agent.deregistered", RefreshScope::Presence),
+            ("agent.offline", RefreshScope::Presence),
+            ("session.lifecycle", RefreshScope::Presence),
+            ("channel.message", RefreshScope::Conversations),
+            ("channel.ack", RefreshScope::Conversations),
+            ("channel.expired", RefreshScope::Conversations),
+            ("channel.conversation.suppressed", RefreshScope::Conversations),
+            ("channel.conversation.revived", RefreshScope::Conversations),
+            ("new.event", RefreshScope::Full),
+        ] {
+            let f = json!({"type":"hub.changed","data":{"identity":"a","event":event}});
+            assert_eq!(change_scope(&f,"a"), Some(scope));
+            assert_eq!(change_scope(&f,"b"), None);
+        }
+        for frame in [Value::Null, json!({}), json!({"type":"hub.changed"}), json!({"type":"error","error":"event lag; reconnect to refresh"})] {
+            assert_eq!(change_scope(&frame,"a"), Some(RefreshScope::Full));
+        }
+        for ty in ["hello_ok","pong","snapshot"] {
+            assert_eq!(change_scope(&json!({"type":ty}), "a"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_refresh_makes_only_the_budgeted_gets_with_selected_context() {
+        use crate::state::{RefreshRequest, UiUpdate};
+        for bound in [false, true] {
+            for (scope, count) in [
+                (RefreshScope::Presence, 1),
+                (RefreshScope::Conversations, if bound { 4 } else { 2 }),
+                (RefreshScope::Full, if bound { 5 } else { 3 }),
+            ] {
+                let (base, hub) = routed_hub(count, |line| {
+                    let body = if line.contains("/status?") {
+                        json!({"status":"ok","version":"2","uptimeMs":1,"identity":"test",
+                            "counts":oab_protocol::api::StatusCounts::default(),"sessions":[],
+                            "dbPath":"db","runtimeDir":"run","httpMcpEndpoint":"/mcp"})
+                    } else if line.contains("/conversations/c?") {
+                        json!({"conversationId":"c","messages":[],"acknowledgements":[]})
+                    } else { json!([]) };
+                    ("200 OK", body.to_string())
+                }).await;
+                let req = RefreshRequest {
+                    scope, bound_agent_id: bound.then(|| "client".into()), selected_conv_id: bound.then(|| "c".into()),
+                    ..RefreshRequest::initial("test")
+                };
+                let upd = crate::refresh::fetch_snapshot(&ApiClient::for_profile(base,"default"),req).await;
+                let UiUpdate::Snapshot { agent_conversations, detail, .. } = upd else { panic!("{upd:?}"); };
+                let has_detail = bound && scope >= RefreshScope::Conversations;
+                assert_eq!(agent_conversations.is_some_and(|v| v.is_ok()),has_detail);
+                assert_eq!(detail.is_some(),has_detail);
+                let seen = tokio::time::timeout(Duration::from_secs(3),hub).await.unwrap().unwrap();
+                assert_eq!(seen.len(),count);
+                assert!(seen.iter().all(|l| l.starts_with("GET ") && l.contains("identity=test")));
+                assert_eq!(seen.iter().filter(|l| l.contains("/status?") && l.contains("includeSessions=true")).count(),1);
+                assert_eq!(seen.iter().filter(|l| l.contains("/harnesses?")).count(),usize::from(scope == RefreshScope::Full));
+                assert_eq!(seen.iter().filter(|l| l.contains("/conversations?") && !l.contains("agentId=")).count(),usize::from(scope >= RefreshScope::Conversations));
+                assert_eq!(seen.iter().filter(|l| l.contains("agentId=client")).count(), usize::from(has_detail));
+                assert_eq!(seen.iter().filter(|l| l.contains("/conversations/c?")).count(), usize::from(has_detail));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_presence_burst_reaches_the_render_batch_and_only_one_status_get() {
+        use crate::refresh::{fetch_snapshot, RefreshBatch};
+        use crate::state::{PanelState, RefreshRequest, UiAction};
+        use tokio::time::timeout;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut reads = 0;
+        let (http, server) = routed_hub(4, move |line| {
+            let body = if line.contains("/status?") {
+                reads += 1;
+                json!({"status":"ok","version":"2","uptimeMs":reads,"identity":"global",
+                    "counts":oab_protocol::api::StatusCounts::default(),"sessions":[],
+                    "dbPath":"db","runtimeDir":"run","httpMcpEndpoint":"/mcp"})
+            } else { json!([]) };
+            ("200 OK", body.to_string())
+        }).await;
+        let client = ApiClient::for_profile(&http, "default");
+        let mut panel = PanelState::new(http);
+        panel.apply_update(fetch_snapshot(&client, RefreshRequest::initial("global")).await);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_url_tx, url_rx) = tokio::sync::watch::channel((0, format!("http://{}", listener.local_addr().unwrap())));
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        spawn_ws_watcher(url_rx, "global".into(), tx, None);
+        let limit = Duration::from_secs(3);
+        let (sock, _) = timeout(limit, listener.accept()).await.unwrap().unwrap();
+        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        let mut batch = RefreshBatch::default();
+        batch.observe(&mut panel, timeout(limit, notices.recv()).await.unwrap().unwrap());
+        assert!(panel.hub_ready());
+        for _ in 0..12 {
+            ws.send(Message::text(r#"{"type":"hub.changed","data":{"identity":"global","event":"session.lifecycle"}}"#)).await.unwrap();
+        }
+        batch.observe(&mut panel, timeout(limit, notices.recv()).await.unwrap().unwrap());
+        let (action, delay) = batch.finish(&mut panel);
+        assert!(delay.is_none());
+        let Some(UiAction::RefreshAll(req)) = action else { panic!("expected a read"); };
+        assert_eq!(req.scope, RefreshScope::Presence);
+        panel.apply_update(fetch_snapshot(&client, req).await);
+        assert_eq!(panel.status.as_ref().unwrap().uptime_ms, 2);
+        assert!(timeout(Duration::from_millis(220), notices.recv()).await.is_err());
+        let requests = timeout(limit, server).await.unwrap().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+        assert!(requests[3].contains("/status?identity=global&includeSessions=true"));
     }
 
     #[tokio::test]
@@ -1607,6 +1743,14 @@ mod tests {
         assert!(matches!(timeout(limit, ws.next()).await.unwrap(),
             Some(Ok(Message::Pong(payload))) if payload.as_ref() == b"test"));
         assert!(timeout(quiet, notices.recv()).await.is_err());
+        ws.send(Message::text(r#"{"type":"hub.changed","data":{"identity":"other","event":"agent.offline"}}"#)).await.unwrap();
+        assert!(timeout(quiet, notices.recv()).await.is_err());
+        for event in ["agent.offline", "channel.message", "agent.registered"] {
+            ws.send(Message::text(json!({"type":"hub.changed","data":{"identity":"global","event":event}}).to_string())).await.unwrap();
+        }
+        assert!(matches!(timeout(limit, notices.recv()).await.unwrap(),
+            Some(WsNotice::RefreshNeeded {generation:17, scope:RefreshScope::Conversations})));
+        assert!(timeout(quiet, notices.recv()).await.is_err());
         for _ in 0..12 {
             ws.send(Message::text(r#"{"type":"hub.changed"}"#))
                 .await
@@ -1614,7 +1758,7 @@ mod tests {
         }
         assert!(matches!(
             timeout(limit, notices.recv()).await.unwrap(),
-            Some(WsNotice::RefreshNeeded { generation: 17 })
+            Some(WsNotice::RefreshNeeded { generation: 17, scope: RefreshScope::Full })
         ));
         assert!(timeout(quiet, notices.recv()).await.is_err());
         ws.close(None).await.unwrap();

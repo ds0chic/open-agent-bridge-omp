@@ -450,3 +450,48 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
     assert_eq!(rem["isError"], Value::Null);
     assert!(!state.registry.read().await.agents.contains_key("client-codex-bbbb2222"));
 }
+
+#[tokio::test]
+async fn dsh_read_only_marks_the_displayed_ids_not_later_or_undisplayed_mail() {
+    let (base, state, _dir) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let path = format!("{base}/api/v1/sessions/me/inbox");
+    let get = || client.get(format!("{path}?identity=qa&pending=false"));
+    let post = |suffix: &str, body: Value| client.post(format!("{path}{suffix}?identity=qa")).json(&body);
+    let insert = |id: i64, identity: &str, recipient: &str, thread: &str| {
+        let msg = json!({"conversationId": thread, "messageId": id.to_string(), "fromAgentId": "sender",
+            "toAgentId": recipient, "content": "question", "createdAt": id, "identity": identity,
+            "expectsResponse": true, "requiresAck": true});
+        state.store.create_message(serde_json::from_value(msg).unwrap()).unwrap();
+    };
+    for n in 1..=501 { insert(n, "qa", "me", "thread"); }
+    let displayed: Vec<ChannelMessage> = get().send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let ids: Vec<_> = displayed.iter().map(|m| m.message_id.as_str()).collect();
+    assert_eq!(ids.len(), 500);
+    assert!(!ids.contains(&"1"));
+    insert(502, "qa", "me", "thread"); // arrives after GET but before POST
+    insert(503, "qa", "someone-else", "thread");
+    insert(504, "other-identity", "me", "other-thread");
+    insert(505, "qa", "me", "another-thread");
+    let before = state.store.message_receipts("thread", "2", Some("qa")).unwrap().unwrap();
+    for bad in [json!({}), json!({"messageIds": null}), json!({"messageIds": vec!["2"; 501]})] {
+        assert!(post("/read", bad).send().await.unwrap().status().is_client_error());
+    }
+    for (body, count) in [
+        (json!({"messageIds": []}), 0),
+        (json!({"messageIds": ["503","504","505"], "conversationId": "thread"}), 0),
+        (json!({"messageIds": ids, "conversationId": "thread"}), 500),
+        (json!({"messageIds": ids}), 0),
+    ] {
+        let result: Value = post("/read",body).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(result["marked"], count);
+    }
+    let remaining: Vec<ChannelMessage> = get().send().await.unwrap().json().await.unwrap();
+    assert_eq!(remaining.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["505","502","1"]);
+    let after = state.store.message_receipts("thread", "2", Some("qa")).unwrap().unwrap();
+    assert_eq!(json!(before.message), json!(after.message));
+    assert_eq!(json!(before.acknowledgements), json!(after.acknowledgements));
+    assert_eq!(after.message.expects_response, Some(true));
+    let result: Value = post("",json!({})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(result["marked"], 3);
+}

@@ -33,8 +33,7 @@ open-agent-bridge/
 ## 2. Why Two Planes? (Tool Plane vs. Wake Plane)
 
 1. **Tool Plane (`POST /mcp` or `oab mcp start`)**:
-   Exposes agent operations (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`, etc.).
-   - An orchestrator or script connecting *only* to `POST http://127.0.0.1:4999/mcp` can inspect sessions, route messages, manage metadata, archive/revive threads, and install connectors without any GUI or local stdio wrapper.
+   Publishes the ten agent tools listed in the [API contract](api-contract.md#2-panel-rest-and-mcp-operations). Standalone wake, conversation archiving and connector setup are operator actions, not MCP tools.
 2. **Wake & Session-Binding Plane (`HarnessConnector`)**:
    Standard MCP is strictly request/response initiated by the client; an idle Coding Agent sleeps between user turns and never polls MCP unprompted. [Harness connectors](harness-connectors.md) bind the open session and can notify an idle host. OMP registers directly over WebSocket; it does not use a surrogate or local wake pipe.
 

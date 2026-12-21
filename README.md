@@ -11,16 +11,16 @@ A headless Rust Hub, optional desktop panel and multi-harness MCP gateway.
 1. **Strict Backend / Frontend Separation (Backend-Only Mode Supported)**:
    - `backend/` (`oab-server.exe`, `oab.exe`, `open-agent-bridge.exe`) compiles with **zero GUI dependencies**.
    - Use `oab up` with the intended profile and port on servers, headless terminals, or orchestrators to expose REST `/api/v1/*`, V1/Herdr compat, WebSocket `/ws`, and **Streamable HTTP MCP (`POST /mcp`)**.
-   - `frontend/` (`oab-panel.exe`) is a standalone `egui` desktop panel that uses HTTP/WS. Select its Hub with `--profile` and `--backend-url`.
+   - `frontend/` (`oab-panel.exe`) is a standalone desktop panel (Rune by default) that uses HTTP/WS. Select its Hub with `--profile` and `--backend-url`.
 2. **Panel, CLI and MCP**:
-   - Common session and messaging operations are available over REST and as MCP tools on both `POST /mcp` and `oab mcp start` (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`).
+   - Both MCP transports (`POST /mcp` and `oab mcp start`) publish the same tools via `tools/list`. See the [REST/MCP operation map](docs/api-contract.md#2-panel-rest-and-mcp-operations).
 3. **Explicit Tool Plane vs. Wake Plane Across 7 Harnesses + Pure HTTP MCP**:
    - Supports `claude`, `omp`, `opencode`, `antigravity`, `codex`, `grok`, `dsh`, plus `http-mcp` for pure backend orchestration.
    - Checks Windows process creation timestamps (`FILETIME`) and executable identity rather than trusting a reused PID.
 
 ## Already-open sessions and fresh CLI launches
 
-[Routing lifecycle](docs/session-lifecycle.md): after 180 minutes without observable OAB activity an open session sleeps; after 7 days it enters deep sleep. Use `oab discover --state sleeping` (or `deep_sleep`), then `oab wake <exact-agentId>`. MCP: `find_sessions(state="sleeping", view="pick")` → `wake_session(target="<agentId>")` → explicit `send`. No replay, history restore or native process termination.
+[Routing lifecycle](docs/session-lifecycle.md): after 180 minutes without observable OAB activity an open session sleeps; after 7 days it enters deep sleep. Use `oab discover --state sleeping` (or `deep_sleep`), then `oab wake <exact-agentId>`. MCP: discover with `find_sessions`; to explicitly wake a local route, use the CLI or REST. No replay, history restore or native process termination.
 
 [New CLI](docs/launch-cli.md): `oab launch claude`, `oab launch codex` or `oab launch omp` from a local operator terminal. OpenCode V2 requires explicit `--isolated`. Grok is manual. There is no desktop, HTTP, peer or agent-controlled launch. See [open-session signals](docs/registration-open-only.md) for host limitations.
 

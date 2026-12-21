@@ -23,4 +23,4 @@ The OMP extension reads `mcp.json` from the directory containing its installed `
 
 ## Pluggable Extensibility
 
-Adding a new coding agent harness requires implementing a single `HarnessConnector` trait module in `backend/crates/oab-connectors/src/` and registering it in `ConnectorRegistry::new()`. The backend API, HTTP MCP `manage_connectors`, `oab doctor`, `oab setup`, and `oab-panel` Tab 3 automatically surface the new harness descriptor, limitations, setup button, and self-healing logic.
+Adding a new coding agent harness requires implementing a single `HarnessConnector` trait module in `backend/crates/oab-connectors/src/` and registering it in `ConnectorRegistry::new()`. The REST harness catalog, `oab doctor`, and the panel expose the descriptor. Setup uses the CLI or, for supported project installs, the panel; no MCP tool installs connectors.

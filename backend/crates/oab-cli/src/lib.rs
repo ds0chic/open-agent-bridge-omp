@@ -15,6 +15,7 @@ use oab_protocol::api::{
 use oab_protocol::compat::RegistryEntry;
 use serde_json::{json, Value};
 use setup::sibling_bin;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -126,6 +127,9 @@ enum Commands {
         backend_url: String,
         #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
+        /// Print the legacy JSON response (also the default with redirected input or output).
+        #[arg(long)]
+        json: bool,
     },
     /// Recover dropped peer bridges and optionally GC stale sidecars
     Heal {
@@ -177,6 +181,9 @@ enum Commands {
         /// Heal a dropped target before sending (off by default: an offline target fails)
         #[arg(long)]
         heal: bool,
+        /// Print the legacy JSON response (also the default with redirected input or output).
+        #[arg(long)]
+        json: bool,
     },
     /// Alias for `send`
     Ask {
@@ -202,7 +209,8 @@ enum Commands {
         #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
     },
-    /// Install/configure a HarnessConnector (claude, omp, opencode, antigravity, codex, grok, dsh, http-mcp, all)
+    /// Install/configure claude, omp, opencode, antigravity, codex, grok, dsh, http-mcp, or all.
+    /// all skips undetected hosts. Name one explicitly to preconfigure it.
     Setup {
         harness: String,
         #[arg(long)]
@@ -608,7 +616,11 @@ async fn cmd_discover(
     Ok(())
 }
 
-async fn cmd_wake(backend_url: &str, identity: &str, target: &str) -> Result<()> {
+fn machine_output(force_json: bool) -> bool {
+    force_json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()
+}
+
+async fn cmd_wake(backend_url: &str, identity: &str, target: &str, json_out: bool) -> Result<()> {
     let target = target.trim();
     anyhow::ensure!(!target.is_empty() && !target.contains("::"), "Wake requires one exact local agentId");
     let backend_url = launch::loopback_base(backend_url)?;
@@ -625,7 +637,16 @@ async fn cmd_wake(backend_url: &str, identity: &str, target: &str) -> Result<()>
             && body.get("agentId").and_then(Value::as_str) == Some(target),
         "Hub did not confirm that the requested exact session woke up"
     );
-    println!("{}", serde_json::to_string_pretty(&body)?);
+    if machine_output(json_out) {
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        let status = match body["changed"].as_bool() {
+            Some(true) => "woke up",
+            Some(false) => "was already active",
+            None => "is active",
+        };
+        println!("Local session {target:?} {status}.");
+    }
     Ok(())
 }
 
@@ -741,6 +762,7 @@ async fn cmd_send(
     identity: &str,
     auto_heal: bool,
     client_message_id: Option<&str>,
+    json_out: bool,
 ) -> Result<()> {
     let client = http_client(backend_url)?;
     let mut request = client
@@ -763,20 +785,26 @@ async fn cmd_send(
     let status = res.status();
     let mut val: Value = res.json().await.unwrap_or_default();
     if status.is_success() {
-        if let Some(count) = val["sentCount"].as_u64() {
+        let summary = if let Some(count) = val["sentCount"].as_u64() {
             let failed = val["failedCount"].as_u64().unwrap_or(0);
-            eprintln!("{count} broadcast copies recorded; {failed} immediate dispatch issues. Check the original IDs before repeating.");
+            format!("{count} broadcast copies recorded; {failed} immediate dispatch issues. Check the original IDs before repeating.")
         } else if let Some(id) = val["message"]["messageId"].as_str() {
+            let id = id.escape_debug();
             // The existing REST receipt does not distinguish a definitive
             // refusal from two-sided uncertainty. Do not guess from Failed.
             if matches!(val["deliveryState"].as_str(), Some("failed" | "unknown")) {
-                eprintln!("Delivery not confirmed for message {id}. Check its original status; do not retry automatically.");
+                format!("Delivery not confirmed for message {id}. Check its original status; do not retry automatically.")
             } else {
-                eprintln!("Message {id} recorded. Check its receipt for delivery.");
+                format!("Message {id} recorded. Check its receipt for delivery.")
             }
         } else {
-            eprintln!("Hub returned no message ID. Check the original conversation before retrying.");
+            "Hub returned no message ID. Check the original conversation before retrying.".to_owned()
+        };
+        if !machine_output(json_out) {
+            println!("{summary}");
+            return Ok(());
         }
+        eprintln!("{summary}");
         // The opt-in receipt informs the text above, not the legacy stdout shape.
         if let Some(body) = val.as_object_mut() {
             body.remove("deliveryState");
@@ -918,8 +946,8 @@ pub async fn run_cli() -> Result<()> {
             )
             .await
         }
-        Commands::Wake { target, backend_url, identity } =>
-            cmd_wake(&backend_url, &identity, &target).await,
+        Commands::Wake { target, backend_url, identity, json } =>
+            cmd_wake(&backend_url, &identity, &target, json).await,
         Commands::Heal {
             target,
             all,
@@ -943,6 +971,7 @@ pub async fn run_cli() -> Result<()> {
             identity,
             heal,
             client_message_id,
+            json,
         } => {
             let (resolved_target, message) = resolve_send_args(positional, target, broadcast)?;
             cmd_send(
@@ -953,6 +982,7 @@ pub async fn run_cli() -> Result<()> {
                 &identity,
                 heal,
                 client_message_id.as_deref(),
+                json,
             )
             .await
         }
@@ -962,7 +992,7 @@ pub async fn run_cli() -> Result<()> {
             backend_url,
             identity,
             client_message_id,
-        } => cmd_send(&backend_url, Some(&target), false, &message, &identity, false, client_message_id.as_deref()).await,
+        } => cmd_send(&backend_url, Some(&target), false, &message, &identity, false, client_message_id.as_deref(), true).await,
         Commands::Panel { backend_url } => cmd_panel(&backend_url),
         Commands::Doctor { backend_url, identity } => setup::cmd_doctor(&backend_url, &identity).await,
         Commands::Setup {

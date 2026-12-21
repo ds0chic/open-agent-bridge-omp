@@ -8,11 +8,11 @@ use crate::{
     state::{ReceiptError, RefreshRequest, UiAction, UiUpdate},
 };
 use anyhow::{ensure, Context, Result};
-use eframe::egui;
+use crate::WakeSlot;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -28,6 +28,29 @@ struct Scope {
     revision: Arc<Mutex<u64>>,
 }
 
+// Single outstanding read plus one coalesced successor. Taking the value removes its
+// domains from the slot; changes that arrive during the GETs start a new batch.
+#[derive(Default)]
+struct PendingSnapshot {
+    slot: Mutex<Option<(Scope, RefreshRequest)>>,
+    ready: tokio::sync::Notify,
+}
+impl PendingSnapshot {
+    fn put(&self, scope: &Scope, mut request: RefreshRequest) {
+        let mut slot = self.slot.lock().expect("pending snapshot");
+        if let Some((previous, old)) = slot.as_ref() {
+            if previous.generation == scope.generation {
+                request.merge_previous(old);
+            }
+        }
+        *slot = Some((scope.clone(), request));
+        self.ready.notify_one();
+    }
+    fn take(&self) -> Option<(Scope, RefreshRequest)> {
+        self.slot.lock().expect("pending snapshot").take()
+    }
+}
+
 struct Work {
     scope: Scope,
     action: UiAction,
@@ -36,7 +59,7 @@ struct Work {
 #[derive(Clone)]
 struct Events {
     tx: mpsc::UnboundedSender<WorkerEvent>,
-    ctx: Arc<OnceLock<egui::Context>>,
+    ctx: WakeSlot,
     active: Arc<AtomicU64>,
 }
 
@@ -48,7 +71,7 @@ impl Events {
     fn emit(&self, scope: &Scope, update: UiUpdate) {
         if self.current(scope) && self.tx.send((scope.generation, update)).is_ok() {
             if let Some(ctx) = self.ctx.get() {
-                ctx.request_repaint();
+                ctx();
             }
         }
     }
@@ -324,7 +347,7 @@ pub fn spawn_worker(
     mut action_rx: mpsc::UnboundedReceiver<UiAction>,
     update_tx: mpsc::UnboundedSender<WorkerEvent>,
     ws_url_tx: watch::Sender<(u64, String)>,
-    shared_ctx: Arc<OnceLock<egui::Context>>,
+    shared_ctx: WakeSlot,
 ) {
     rt.spawn(async move {
         let mut scope = Scope {
@@ -340,8 +363,9 @@ pub fn spawn_worker(
         let (read_tx, mut read_rx) = mpsc::channel::<Work>(16);
         let (write_tx, mut write_rx) = mpsc::channel::<Work>(16);
         let initial = || RefreshRequest::initial(&identity);
-        let (snapshot_tx, mut latest) = watch::channel((scope.clone(), initial()));
-        latest.mark_changed();
+        let snapshot_slot = Arc::new(PendingSnapshot::default());
+        snapshot_slot.put(&scope, initial());
+        let latest = Arc::clone(&snapshot_slot);
         let (generation_tx, mut generation_rx) = watch::channel(0);
         let reader = events.clone();
         let read_identity = identity.clone();
@@ -349,9 +373,8 @@ pub fn spawn_worker(
             loop {
                 let Work { scope, action } = tokio::select! {
                     cmd = read_rx.recv() => match cmd { Some(work) => work, None => return },
-                    changed = latest.changed() => {
-                        if changed.is_err() { return; }
-                        let (scope, request) = latest.borrow_and_update().clone();
+                    _ = latest.ready.notified() => {
+                        let Some((scope, request)) = latest.take() else { continue; };
                         Work { scope, action: UiAction::RefreshAll(request) }
                     }
                 };
@@ -425,11 +448,11 @@ pub fn spawn_worker(
                     generation_tx.send_replace(scope.generation);
                     scope.client = scope.client.with_base_url(&url);
                     let _ = ws_url_tx.send((scope.generation, url));
-                    snapshot_tx.send_replace((scope.clone(), initial()));
+                    snapshot_slot.put(&scope, initial());
                     peer_task = start_peers(&scope, &identity, false, &events);
                 }
                 UiAction::RefreshAll(request) => {
-                    snapshot_tx.send_replace((scope.clone(), request));
+                    snapshot_slot.put(&scope, request);
                 }
                 UiAction::RefreshPeers { identity, force } => {
                     if force || peer_task.is_finished() {
@@ -445,4 +468,31 @@ pub fn spawn_worker(
         }
         peer_task.abort();
     });
+}
+
+#[cfg(test)]
+mod refresh_slot_tests {
+    use super::*;
+    use crate::state::RefreshScope;
+    #[test]
+    fn dirty_during_read_survives_and_switch_supersedes_old_generation() {
+        let slot = PendingSnapshot::default();
+        let mut scope = Scope { client: ApiClient::new("http://127.0.0.1:1"), generation: 0, revision: Default::default() };
+        let req = |kind, page| RefreshRequest { scope: kind, offset: page, ..RefreshRequest::initial("team") };
+        slot.put(&scope, req(RefreshScope::Full,0));
+        assert_eq!(slot.take().unwrap().1.scope, RefreshScope::Full); // in flight
+        slot.put(&scope, req(RefreshScope::Conversations,10));
+        slot.put(&scope, req(RefreshScope::Presence,20));
+        let next = slot.take().unwrap().1;
+        assert_eq!((next.scope,next.offset), (RefreshScope::Conversations,20));
+        slot.put(&scope, req(RefreshScope::Full,20));
+        slot.put(&scope, req(RefreshScope::Presence,30));
+        assert_eq!(slot.take().unwrap().1.scope, RefreshScope::Full);
+        slot.put(&scope, req(RefreshScope::Presence,30));
+        scope.generation += 1;
+        slot.put(&scope, RefreshRequest::initial("other"));
+        let (s,r) = slot.take().unwrap();
+        assert_eq!((s.generation,r.identity.as_str(),r.scope,r.offset), (1,"other",RefreshScope::Full,0));
+        assert!(slot.take().is_none());
+    }
 }

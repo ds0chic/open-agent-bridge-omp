@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::StreamExt;
-use oab_protocol::compat::valid_native_id;
+use oab_protocol::{api::LinkChange, compat::valid_native_id};
 use oab_store::now_ms;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -284,6 +284,7 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
     };
     let snapshot = json!({"type":"snapshot","agents":agents,"instanceId":state.instance(),"profile":state.profile(),"protocolVersion":4});
     let mut replaced = false;
+    let mut end = LinkChange::Unknown;
     if write(&mut socket, WsMessage::Text(snapshot.to_string().into())).await {
         let mut next_ping = Instant::now() + Duration::from_secs(15);
         let mut expected: Option<Uuid> = None;
@@ -295,8 +296,8 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
             }
             tokio::select! {
                 _ = cancel.changed() => { replaced = *cancel.borrow(); break; },
-                _ = closing_signal(state.drain.get()) => break,
-                _ = tokio::time::sleep_until(pong_deadline), if expected.is_some()=>break,
+                _ = closing_signal(state.drain.get()) => { end = LinkChange::HubDraining; break; },
+                _ = tokio::time::sleep_until(pong_deadline), if expected.is_some()=>{ end = LinkChange::HeartbeatTimedOut; break; },
                 _ = tokio::time::sleep_until(next_ping), if expected.is_none()=> {
                     let nonce=Uuid::new_v4();
                     if !write(&mut socket,WsMessage::Ping(nonce.as_bytes().to_vec().into())).await { break; }
@@ -340,6 +341,7 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                             }
                         }
                         Some(Ok(WsMessage::Ping(_)))=>{},
+                        Some(Ok(WsMessage::Close(_)))=>{end = LinkChange::PeerClosed; break;},
                         _=>break,
                     }
                 }
@@ -347,6 +349,7 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
                     let event=match event {
                         Ok(ev)=>ev,
                         Err(broadcast::error::RecvError::Lagged(_))=>{
+                            end = LinkChange::ObserverLagged;
                             let _=write(&mut socket,WsMessage::Text(json!({"type":"error","error":"event lag; reconnect to refresh"}).to_string().into())).await;
                             break;
                         }
@@ -366,7 +369,7 @@ async fn ws_connection(mut socket: WebSocket, state: Arc<AppState>, identity: St
     }
     // Complete unsent deliveries before any potentially slow close handshake.
     drop(rx);
-    let retired = state.registry.write().await.retire(id, false);
+    let retired = state.registry.write().await.retire(id, end);
     state.notify_offline(retired);
     let close = replaced.then(|| CloseFrame {
         code: 4001,

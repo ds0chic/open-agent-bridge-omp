@@ -1,8 +1,45 @@
-use crate::api_client::{maintenance_retry, ApiClient};
-use crate::state::{PeerRefresh, RefreshRequest, UiAction, UiUpdate};
+use crate::api_client::{maintenance_retry, ApiClient, WsNotice};
+use crate::state::{PanelState, PeerRefresh, RefreshRequest, RefreshScope, UiAction, UiUpdate};
 use anyhow::Result;
 use oab_protocol::api::PeerBridgeState;
 use tokio::sync::mpsc;
+
+/// Merge one UI tick's invalidations identically in both rendering front ends.
+/// Returning a timer never authorizes a write or an early Retry-After read.
+#[derive(Default)]
+pub struct RefreshBatch(Option<RefreshScope>);
+
+impl RefreshBatch {
+    pub fn full_if(&mut self, needed: bool) {
+        if needed { self.0 = Some(RefreshScope::Full); }
+    }
+
+    pub fn observe(&mut self, state: &mut PanelState, notice: WsNotice) -> bool {
+        match notice {
+            WsNotice::Connected { generation, connected } if generation == state.backend_generation => {
+                state.observe_ws(connected);
+            }
+            WsNotice::Maintenance { generation, retry_after } if generation == state.backend_generation => {
+                state.apply_update(UiUpdate::maintenance(&state.backend_url, retry_after));
+            }
+            WsNotice::RefreshNeeded { generation, scope } if generation == state.backend_generation => {
+                self.0 = Some(self.0.map_or(scope, |old| old.max(scope)));
+            }
+            _ => return false, // Includes stale A → B → A generations.
+        }
+        true
+    }
+
+    pub fn finish(self, state: &mut PanelState) -> (Option<UiAction>, Option<std::time::Duration>) {
+        if state.in_maintenance() {
+            return match state.maintenance_delay(self.0.is_some()) {
+                Some(delay) if delay.is_zero() => (Some(state.refresh_action()), None),
+                delay => (None, delay),
+            };
+        }
+        (self.0.map(|scope| state.refresh_scoped(scope)), None)
+    }
+}
 
 pub async fn run_self_check(backend_url: &str, identity: &str) -> Result<()> {
     let client = ApiClient::new(backend_url);
@@ -46,6 +83,10 @@ pub async fn next_action(
                 *deferred = Some(next);
                 break;
             }
+            let mut next = next;
+            if let (UiAction::RefreshAll(old), UiAction::RefreshAll(new)) = (&action, &mut next) {
+                new.merge_previous(old);
+            }
             action = next;
         }
     }
@@ -63,13 +104,16 @@ pub async fn fetch_snapshot(client: &ApiClient, request: RefreshRequest) -> UiUp
         };
     }
     let id = &request.identity;
+    let conversations_dirty = request.scope >= RefreshScope::Conversations;
     let agent = async {
+        if !conversations_dirty { return None; }
         match &request.bound_agent_id {
             Some(aid) => Some(client.fetch_conversations_for_agent(id, aid).await),
             None => None,
         }
     };
     let detail = async {
+        if !conversations_dirty { return Ok(None); }
         match &request.selected_conv_id {
             Some(cid) => client.fetch_conversation_detail(cid, true, id).await,
             None => Ok(None),
@@ -81,13 +125,15 @@ pub async fn fetch_snapshot(client: &ApiClient, request: RefreshRequest) -> UiUp
     let local = async {
         tokio::try_join!(
             client.fetch_local_status(id),
-            client.fetch_harnesses(id),
-            client.fetch_conversations(
-                request.pending_only,
-                request.include_suppressed,
-                id,
-                request.offset
-            ),
+            async {
+                if request.scope == RefreshScope::Full { client.fetch_harnesses(id).await }
+                else { Ok(Vec::new()) }
+            },
+            async {
+                if conversations_dirty {
+                    client.fetch_conversations(request.pending_only, request.include_suppressed, id, request.offset).await
+                } else { Ok(Vec::new()) }
+            },
             detail,
         )
     };

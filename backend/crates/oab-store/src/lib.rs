@@ -1,5 +1,6 @@
 mod controls;
 mod dsh_inbox;
+pub use dsh_inbox::DSH_INBOX_LIMIT;
 mod migration;
 mod requests;
 mod receipts;

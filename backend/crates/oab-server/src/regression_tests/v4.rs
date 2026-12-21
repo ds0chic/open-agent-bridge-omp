@@ -564,6 +564,10 @@ async fn modern_multi_session_claim_is_atomic_and_supersedes_only_with_higher_ep
         "attemptCount":1,"actorId":"beta","actorType":"client","nativeSessionId":"native-beta",
         "state":"accepted","sessionEpoch":6,"deliveryToken":delivery["deliveryToken"]});
     let auth = |aid: &str| json!({"sessionToken":refreshed["sessionToken"],"agentId":aid});
+    let read = c.post(format!("{base}/api/v1/sessions/beta/inbox/read?identity={ID}"))
+        .json(&json!({"messageIds":[delivery["data"]["messageId"]]}));
+    let read = credentials(read, &auth("beta")).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(read.json::<Value>().await.unwrap()["marked"], 1);
     assert_eq!(post_receipt(&c, &base, &auth("alpha"), &ack).await.0, 409);
     assert_eq!(post_receipt(&c, &base, &auth("beta"), &ack).await.0, 200);
     ack["state"] = json!("native_inserted");
@@ -625,6 +629,10 @@ async fn missing_pong_retires_only_that_socket_and_notifies_observers() {
             && !index.agents.contains_key(aid)
             && index.ws_clients.is_empty()
     );
+    drop(index);
+    let (_new, _) = omp(&base, "half-open", 34).await;
+    let doc: Value = http().get(format!("{base}/api/v1/status?identity={ID}&includeSessions=true")).send().await.unwrap().json().await.unwrap();
+    assert!(doc["recentLinks"].as_array().unwrap().iter().any(|event| event["agentId"] == aid && event["change"] == "heartbeat_timed_out"));
 }
 
 fn omp_project(sid: &str, epoch: u64, seed: &str, cwd: &str) -> Value {
@@ -762,4 +770,48 @@ async fn omp_project_seed_preserves_original_ack_and_one_intent_on_fresh_hub() {
             .count(),
         1
     );
+}
+
+/// Use the real claim, replacement, close, and HTTP status paths. A ping barrier
+/// synchronizes earlier frames without using timing sleeps to infer ownership.
+#[tokio::test]
+async fn recent_links_only_record_route_transitions_for_exact_visible_sessions() {
+    let (base, state, _tmp) = server().await;
+    let c = http();
+    let snapshot = |ns: &str, include: bool| c.get(format!(
+        "{base}/api/v1/status?identity={ns}&includeSessions={include}")).send();
+    let sid = "presence-example";
+    let (mut first, owner) = omp(&base, sid, 1).await;
+    let aid = owner["agentId"].as_str().unwrap();
+    for _ in 0..12 {
+        first.send(WsMsg::Text(json!({"type":"ping"}).to_string().into())).await.unwrap();
+        wait(&mut first,"pong").await;
+    }
+    let mut updated = hello(sid, 2);
+    updated["type"] = json!("session.update");
+    claim_omp(&mut first, &updated, "hello_ok").await;
+    let doc: Value = snapshot(ID,true).await.unwrap().json().await.unwrap();
+    let links = doc["recentLinks"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["change"], "connected");
+    assert_eq!(links[0]["agentId"], aid);
+    for (ns, include) in [("other",true),(ID,false)] {
+        let doc: Value = snapshot(ns,include).await.unwrap().json().await.unwrap();
+        assert!(doc.get("recentLinks").is_none());
+    }
+    let (mut second, _) = omp(&base, sid, 3).await;
+    let doc: Value = snapshot(ID,true).await.unwrap().json().await.unwrap();
+    let changes = |v: &Value| v["recentLinks"].as_array().unwrap().iter()
+        .map(|e| e["change"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(changes(&doc), ["connected", "superseded", "rebound"]);
+    let mut events = state.event_tx.subscribe();
+    second.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop { let ev = events.recv().await.unwrap(); if ev.event.event_type=="agent.offline" && ev.event.data["agentId"]==aid {break;} }
+    }).await.unwrap();
+    let doc: Value = snapshot(ID,true).await.unwrap().json().await.unwrap();
+    assert!(doc.get("recentLinks").is_none(), "no inventory means no history");
+    let (_third, _) = omp(&base,sid,4).await;
+    let doc: Value = snapshot(ID,true).await.unwrap().json().await.unwrap();
+    assert_eq!(changes(&doc), ["connected","superseded","rebound","peer_closed","connected"]);
 }

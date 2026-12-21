@@ -913,12 +913,16 @@ export function apply(ctx) {
 	ctx.tools.register(
 		defineTool({
 			name: "bridge_clear",
-			description: "Mark bridge conversations read for this session (all, or one conversation).",
-			parameters: { conversationId: { type: "string", description: "Optional conversation id." } },
+			description: "Mark displayed messages read by ID on V2; omit IDs to mark the conversation or whole inbox read.",
+			parameters: {
+				conversationId: { type: "string" },
+				messageIds: { type: "array", items: { type: "string" }, description: "IDs from the displayed inbox; V2 only." },
+			},
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
-				if (config.backend === "v2") return v2.clear(me, args?.conversationId);
+				if (config.backend === "v2") return v2.clear(me, args?.conversationId, args?.messageIds);
+				if (args?.messageIds !== undefined) throw new Error("Precise mark-read requires the V2 Hub.");
 				return call("/channel/read", {
 					method: "POST",
 					body: JSON.stringify({ agentId: me, identity: config.identity, conversationId: args?.conversationId }),

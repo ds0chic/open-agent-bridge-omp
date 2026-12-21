@@ -33,6 +33,7 @@ async fn doctor_selects_identity_and_distinguishes_maintenance_from_offline() {
             r#"{"sessions":[]}"#,
             "Hub session snapshot: 0",
         ),
+        (Some("team"), None, "team", "200 OK", r#"{"identity":"team","sessions":[{"shortId":"qa","agentId":"test","harness":"omp","harnessDisplay":"OMP","nativeSessionId":"sid","identity":"team","projectPath":"","projectName":"qa","bridgeState":"online","healable":false,"wsConnected":true,"healthy":true}],"recentLinks":[{"at":1000,"agentId":"test","sessionId":"previous","harness":"omp","change":"superseded"},{"at":1000,"agentId":"test","sessionId":"sid","harness":"omp","change":"peer_closed"}]}"#, "PeerClosed"),
         (
             None,
             Some("cli-id"),
@@ -88,9 +89,10 @@ async fn doctor_selects_identity_and_distinguishes_maintenance_from_offline() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(text.contains(diagnostic), "{text}");
+        assert!(!text.contains("Superseded"), "unrelated previous session: {text}");
         assert_eq!(
             output.status.success(),
-            body == r#"{"sessions":[]}"#,
+            body.starts_with(r#"{"sessions":["#) || diagnostic == "PeerClosed",
             "{text}"
         );
         assert!(

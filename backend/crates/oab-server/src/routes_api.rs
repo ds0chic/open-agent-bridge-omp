@@ -22,6 +22,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/v1/sessions/{agent}/inbox",
             get(handle_dsh_inbox).post(handle_dsh_read),
         )
+        .route("/api/v1/sessions/{agent}/inbox/read", post(handle_dsh_read_ids))
         .route("/api/v1/sessions/metadata", post(handle_update_metadata))
         .route("/api/v1/sessions/{target}", delete(handle_remove_session))
         .route("/api/v1/send", post(handle_send))
@@ -65,6 +66,13 @@ struct DshReadRequest {
     conversation_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DshReadIds {
+    message_ids: Vec<String>,
+    conversation_id: Option<String>,
+}
+
 async fn handle_dsh_inbox(
     State(state): State<Arc<AppState>>,
     Path(agent): Path<String>,
@@ -85,8 +93,36 @@ async fn handle_dsh_read(
     Query(q): Query<DshInboxQuery>,
     Json(req): Json<DshReadRequest>,
 ) -> Response {
+    mark_inbox_read(state, q.identity, agent, req.conversation_id, None).await
+}
+
+// A distinct endpoint prevents older Hubs from ignoring messageIds and clearing the whole inbox.
+async fn handle_dsh_read_ids(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+    Query(q): Query<DshInboxQuery>,
+    headers: HeaderMap,
+    Json(req): Json<DshReadIds>,
+) -> Response {
+    let auth = match state.authenticate(&headers).await {
+        Ok(auth) => auth,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = state.bind_actor(auth.as_ref(), &mut Some(agent.clone()), &mut Some(q.identity.clone())).await {
+        return status.into_response();
+    }
+    if req.message_ids.len() > oab_store::DSH_INBOX_LIMIT {
+        return (StatusCode::BAD_REQUEST, "messageIds exceeds inbox display limit").into_response();
+    }
+    mark_inbox_read(state, q.identity, agent, req.conversation_id, Some(req.message_ids)).await
+}
+
+async fn mark_inbox_read(
+    state: Arc<AppState>, identity: String, agent: String,
+    conversation: Option<String>, ids: Option<Vec<String>>,
+) -> Response {
     match state
-        .db(move |db| db.mark_dsh_read(&q.identity, &agent, req.conversation_id.as_deref()))
+        .db(move |db| db.mark_dsh_inbox_read(&identity, &agent, conversation.as_deref(), ids.as_deref()))
         .await
     {
         Ok(marked) => Json(json!({ "marked": marked })).into_response(),

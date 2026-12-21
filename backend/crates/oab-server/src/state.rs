@@ -1315,7 +1315,11 @@ impl AppState {
         }
         let db_identity = identity.to_owned();
         (counts.pending_replies, counts.suppressed_conversations) = self.db(move |s| s.inbox_counts(&db_identity)).await?;
-        counts.ws_connections = self.registry.read().await.ws_clients.len();
+        let recent_links = {
+            let registry = self.registry.read().await;
+            counts.ws_connections = registry.ws_clients.len();
+            if include_sessions { registry.links.visible_links(identity, &sessions) } else { Vec::new() }
+        };
 
         let mesh = self.tailscale.cached_snapshot().await;
         let (tailscale_listen_addr, ready_peers) = if mesh.enabled {
@@ -1332,6 +1336,7 @@ impl AppState {
         let mut capabilities = vec!["client_message_id".into(), "session_v4".into()];
         if !self.registered_only() { capabilities.extend(["heal".into(), "gc".into()]); }
         let status = ServerStatusResponse {
+            recent_links,
             capabilities,
             hub_sha256: self.runtime.get().map(|r|r.sha256.clone()),
             status: self.hub_health_status().into(),

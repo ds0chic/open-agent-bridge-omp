@@ -19,25 +19,25 @@ The examples use the default port. For a [named profile](hub-upgrade.md), substi
 | 状态计数器 (`在线/替身/可恢复/待Attach/归档/HTTP MCP`) | `GET /api/v1/status` | `hub_status(identity?)` |
 | Tailscale 跨机设备列表与探测 | `GET /api/v1/peers?refresh=` | `list_peers(refresh?)` |
 | `🔄 刷新` / 会话矩阵过滤（含跨机） | `GET /api/v1/sessions?state=&includePeers=` | `find_sessions(query?, harness?, state?, view?, includeDropped?, includePeers?, peer?)` |
-| 本机唤醒一条已打开的休眠路由 | `POST /api/v1/sessions/wake` | `wake_session(target, identity?)` (exact agentId, no process launch) |
-| V1 Agent 注册列表 | `GET /agents` | `list_agents(skill?, project?, healthyOnly?, includeClients?)` |
+| 本机唤醒一条已打开的休眠路由 | `POST /api/v1/sessions/wake` | — |
+| V1 Agent 注册列表 | `GET /agents` | — |
 | `✉ 发送` | `POST /api/v1/send` | `send(target \| sessionId, message, autoHeal?, expectsResponse?)`：只接受完整 agentId 或完整原生 session id；`autoHeal` 默认 false，离线目标明确失败 |
 | `📢 广播给全部在线会话` | `POST /api/v1/send { broadcast: true }` | `send(broadcast=true, message)` |
-| V1 项目/客户端直发 | `POST /channel/messages` | `message_client_session(clientId\|target\|project, message)` |
+| V1 项目/客户端直发 | `POST /channel/messages` | — |
 | `↩ 回复此线程` | `POST /api/v1/reply` | `reply(message, conversationId?, to?, agentId?, replyTo?)` |
 | `⚡ 恢复桥` / `🩺 一键恢复全部掉线` | `POST /api/v1/heal` | `heal_session(target?, all?, gc?)` |
 | `🧹 清理陈旧残留 (GC)` | `POST /api/v1/gc` | `heal_session(gc=true, all=false)` |
 | `✎ 改备注` (`💾 保存`) | `POST /api/v1/sessions/metadata` | `manage_session(action="update", target, name?, remarks?)` |
 | `✖ 移除` (`oab prune`) | `DELETE /api/v1/sessions/{target}` | `manage_session(action="remove", target)` |
-| 本会话信息自改 (`stdio` / `HTTP`) | `POST /api/v1/sessions/metadata` | `session_info(name?, remarks?)` |
 | 对话流 & `仅看未回复` / `显示已归档` | `GET /api/v1/conversations` | `channel_inbox(pendingOnly?, includeSuppressed?, conversationId?)` |
-| `归档` / `清空全部会话` | `POST /api/v1/conversations/{id}/suppress` | `channel_clear(conversationId?, all?)` |
-| `♻ 恢复归档` | `POST /api/v1/conversations/{id}/revive` | `channel_clear(conversationId, revive=true)` |
+| `归档` / `清空全部会话` | `POST /api/v1/conversations/{id}/suppress` | — |
+| `♻ 恢复归档` | `POST /api/v1/conversations/{id}/revive` | — |
 | `🔍 状态` | `GET /channel/messages/{cid}/{mid}/status` | `message_status(messageId, conversationId?)` |
 | `↻ 重发` | `POST /channel/messages/{cid}/{mid}/resend` | `resend_message(messageId, conversationId?)` |
-| Harness 接入矩阵诊断 | `GET /api/v1/harnesses` | `manage_connectors(action="list" \| "doctor")` |
-| 安装可配置的 harness（面板仅项目级） | `POST /api/v1/harnesses/{id}/setup`；项目级安装须提供非空 `projectPath` | `manage_connectors(action="setup", harness, projectPath)` |
-| 架构与精确寻址说明 | — | `agent_bridge_guide(topic?)` |
+| Harness 接入矩阵诊断 | `GET /api/v1/harnesses` | — |
+| 安装可配置的 harness（面板仅项目级） | `POST /api/v1/harnesses/{id}/setup`；项目级安装须提供非空 `projectPath` | — |
+
+DSH reads are not delivery receipts or replies. `GET /api/v1/sessions/{agent}/inbox?identity=…` returns at most 500 unread messages. To mark only displayed messages, POST their `messageIds` (at most 500; an empty list changes nothing) and optional `conversationId` to the same URL with `/read` before the query. Old Hubs do not support this operation: never fall back to the legacy POST on `/inbox`, which marks the whole scope read.
 
 用户级安装请用当前用户的 CLI，按各 harness 支持的范围设置；DSH 插件由 DSH CLI 安装。`http-mcp` 直接使用 Hub 的 `/mcp`，无需安装，不写本地配置。
 
@@ -67,7 +67,7 @@ For session-bound HTTP calls send `X-OAB-Agent-Id` and `X-OAB-Session-Token` tog
 For a direct send or reply, keep **one key per user intent** across transport retries:
 
 - REST `POST /api/v1/send` or `/api/v1/reply`: `X-OAB-Client-Message-Id` or JSON `clientMessageId`.
-- MCP `send`, `message_client_session` or `reply`: that header for a single request, or `params._meta.clientMessageId` per call. For a batch, put each key on its own call, not in a shared header. Keys are optional, not public tool arguments.
+- MCP `send` or `reply`: that header for a single request, or `params._meta.clientMessageId` per call. For a batch, put each key on its own call, not in a shared header. Keys are optional, not public tool arguments.
 - CLI `send` or `ask`: `--client-message-id`, not with `--broadcast`.
 
 For keyed submissions, the Hub records the scoped request and message together in SQLite. An exact repeat for the same identity and actor returns the original message without a second dispatch. Reusing the key for another intent is a conflict. A fresh key is a new request, not a recovery mechanism.

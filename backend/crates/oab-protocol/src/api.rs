@@ -171,9 +171,39 @@ pub struct StatusCounts {
     pub ws_connections: usize,
 }
 
+/// Diagnostic evidence only: socket ownership, never user/model activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkChange {
+    Connected, Rebound, Released, PeerClosed, HeartbeatTimedOut, HubDraining,
+    ObserverLagged, Superseded, StaleClaim,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkEvent {
+    pub at: i64,
+    pub agent_id: String,
+    pub session_id: String,
+    pub harness: String,
+    pub change: LinkChange,
+}
+
+impl LinkEvent {
+    pub fn matches(&self, s: &DiscoveredSession) -> bool {
+        s.peer_id.is_none() && s.agent_id.as_deref() == Some(self.agent_id.as_str())
+            && s.native_session_id.as_deref() == Some(self.session_id.as_str()) && s.harness == self.harness
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerStatusResponse {
+    /// Oldest first; restricted to exact sessions visible in this local status snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_links: Vec<LinkEvent>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
