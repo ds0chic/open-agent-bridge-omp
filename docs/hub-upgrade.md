@@ -62,3 +62,7 @@ oab down --profile dev --port 5002
 - CI panel `--self-check` tests HTTP, not a visible window. The separate ordinary-user `--headed` gate must retain the same visible window handle and readable profile and A/B titles.
 
 See [API and delivery semantics](api-contract.md) for safe retries.
+
+### Repeated drains and older CLIs
+
+Run upgrades, shutdowns **and reversals** with the updated `oab` CLI from its versioned package directory. Older CLIs recognize only the first `<db>.v<schema>.bak` name, so after a valid older backup already exists they can report failure even though the Hub stopped. The updated CLI verifies the current Hub receipt and the exact newly written backup, including numbered siblings; it does not replace earlier good backups. Existing MCP client processes do not need to be restarted to use this separate lifecycle command.

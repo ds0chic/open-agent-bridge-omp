@@ -96,15 +96,94 @@ fn verify_health(body: &Value, r: &Runtime) -> Result<()> {
     Ok(())
 }
 
-fn verify_drain(body: &Value, r: &Runtime) -> Result<PathBuf> {
-    let backup = beside_db(&r.database, &format!(".v{}.bak", r.schema))?;
+// The Store keeps the first valid image and creates fresh timestamped siblings
+// on later drains. Do not rediscover the "latest" backup by sorting filenames.
+struct PriorBackups {
+    numbered: std::collections::HashSet<std::ffi::OsString>,
+    canonical: Option<String>,
+}
+
+impl PriorBackups {
+    fn read(r: &Runtime) -> Result<Self> {
+        let canonical = beside_db(&r.database, &format!(".v{}.bak", r.schema))?;
+        let prefix = backup_prefix(r)?;
+        let mut numbered = std::collections::HashSet::new();
+        for entry in fs::read_dir(r.database.parent().context("missing DB directory")?)? {
+            let name = entry?.file_name();
+            if name.to_str().is_some_and(|n| numbered_backup(n, &prefix)) {
+                numbered.insert(name);
+            }
+        }
+        let canonical = match fs::symlink_metadata(&canonical) {
+            Ok(m) if m.is_file() => {
+                Some(hub::hash_file(&canonical).context("snapshot prior backup")?)
+            }
+            Ok(_) => bail!("canonical backup is not a regular file"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            numbered,
+            canonical,
+        })
+    }
+}
+
+fn backup_prefix(r: &Runtime) -> Result<String> {
+    let name = r
+        .database
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid DB filename")?;
+    Ok(format!("{name}.v{}.", r.schema))
+}
+
+fn numbered_backup(name: &str, prefix: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(".bak"))
+    else {
+        return false;
+    };
+    let (stamp, count) = stamp
+        .split_once('.')
+        .map_or((stamp, None), |(s, c)| (s, Some(c)));
+    stamp
+        .parse::<i64>()
+        .is_ok_and(|v| v > 0 && v.to_string() == stamp)
+        && count.is_none_or(|s| s.parse::<u32>().is_ok_and(|v| v > 0 && v.to_string() == s))
+}
+
+fn verify_drain(body: &Value, r: &Runtime, before: &PriorBackups) -> Result<PathBuf> {
     ensure!(
-        body["drained"] == true
-            && body["hub"] == r.health()
-            && body["backup"] == serde_json::to_value(&backup)?,
+        body["drained"] == true && body["hub"] == r.health(),
         "drain and backup not confirmed for the original generation"
     );
-    Ok(backup)
+    let path = Path::new(body["backup"].as_str().context("missing drain backup")?);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid drain backup")?;
+    let prefix = backup_prefix(r)?;
+    let canonical = name == format!("{prefix}bak");
+    ensure!(
+        r.database.with_file_name(name).as_os_str() == path.as_os_str()
+            && (canonical
+                || (numbered_backup(name, &prefix)
+                    && !before.numbered.contains(std::ffi::OsStr::new(name)))),
+        "unexpected or pre-existing drain backup"
+    );
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_file(), "drain backup is not a regular file");
+    if let Some(old) = before.canonical.as_ref().filter(|_| canonical) {
+        // Legacy hubs may replace an invalid canonical image. No old file
+        // handle survives the POST: Windows must be free to rename over it.
+        ensure!(
+            *old != hub::hash_file(path).context("verify fresh backup")?,
+            "canonical drain backup was not replaced"
+        );
+    }
+    Ok(path.to_owned())
 }
 
 fn rollback_compatible(previous: u32, current: u32) -> bool {
@@ -408,7 +487,8 @@ impl Target {
         Ok(())
     }
 
-    async fn stop(&self, r: &Runtime, operation: &str) -> Result<()> {
+    async fn stop(&self, r: &Runtime, operation: &str) -> Result<PathBuf> {
+        let before = PriorBackups::read(r)?;
         // Package checks can take seconds. Re-verify the original process and
         // its endpoint immediately before sending a control credential.
         let current = self
@@ -430,7 +510,7 @@ impl Target {
             response.status()
         );
         let body: Value = response.json().await?;
-        let backup = verify_drain(&body, r)?;
+        let backup = verify_drain(&body, r, &before)?;
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             if !owner_current(r) && hub::profile_lease().is_ok() && writer_lease(&self.db).is_ok() {
@@ -441,7 +521,7 @@ impl Target {
                     ))? == r.schema,
                     "unexpected schema in drained backup; no replacement launched"
                 );
-                return Ok(());
+                return Ok(backup);
             }
             ensure!(
                 Instant::now() < deadline,
@@ -462,7 +542,7 @@ impl Target {
             old.sha256 != candidate.sha256,
             "this Hub package is already active"
         );
-        self.stop(old, "drain").await?;
+        let backup = self.stop(old, "drain").await?;
         let Err(error) = self.start(&candidate, true).await else {
             return Ok(());
         };
@@ -478,7 +558,7 @@ impl Target {
             ensure!(
                 rollback_compatible(old.schema, version),
                 "{error:#}\nschema changed; restore {} offline before using the old package",
-                beside_db(&self.db, &format!(".v{}.bak", old.schema))?.display()
+                backup.display()
             );
         }
         self.start(&previous, true)
@@ -538,7 +618,9 @@ pub(super) async fn run(
                         && current.sha256.eq_ignore_ascii_case(&hash),
                     "different Hub package already running; use upgrade-hub"
                 ),
-                Action::Down => target.stop(current, "shutdown").await?,
+                Action::Down => {
+                    target.stop(current, "shutdown").await?;
+                }
                 Action::Upgrade(path, hash) => target.switch(current, &path, &hash).await?,
             }
         }
@@ -608,6 +690,7 @@ mod tests {
 
     #[test]
     fn health_must_match_the_full_bound_instance() {
+        let dir = tempfile::tempdir().unwrap();
         let r = Runtime {
             profile: "test".into(),
             port: 5432,
@@ -622,7 +705,7 @@ mod tests {
             sha256: "a".repeat(64),
             binary: "binary".into(),
             version: "fixture".into(),
-            database: "db".into(),
+            database: dir.path().join("db"),
             database_id: "d".repeat(64),
             settings: Settings::default(),
         };
@@ -630,20 +713,46 @@ mod tests {
             "httpMcpEndpoint":"http://127.0.0.1:5432/mcp","hub":r.health()});
         assert!(verify_health(&body, &r).is_ok());
         assert!(!body.to_string().contains(&r.admin_token));
-        let expected_bak = format!("db.v{SCHEMA_VERSION}.bak");
+        let expected_bak = dir.path().join(format!("db.v{SCHEMA_VERSION}.bak"));
+        let before = PriorBackups::read(&r).unwrap();
+        fs::write(&expected_bak, b"canonical").unwrap();
         let mut receipt = json!({"drained":true, "hub": r.health(), "backup":expected_bak});
         assert_eq!(
-            verify_drain(&receipt, &r).unwrap(),
+            verify_drain(&receipt, &r, &before).unwrap(),
             PathBuf::from(&expected_bak)
         );
+        let stale = dir.path().join(format!("db.v{SCHEMA_VERSION}.100.bak"));
+        fs::write(&stale, b"prior").unwrap();
+        let next = PriorBackups::read(&r).unwrap();
+        assert!(verify_drain(&receipt, &r, &next).is_err());
+        receipt["backup"] = json!(stale);
+        assert!(verify_drain(&receipt, &r, &next).is_err());
+        // Same length, different inode and bytes, as when Store repairs an invalid canonical.
+        let replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        fs::write(replacement.path(), b"replaced!").unwrap();
+        replacement.persist(&expected_bak).unwrap();
+        receipt["backup"] = json!(expected_bak);
+        assert_eq!(verify_drain(&receipt, &r, &next).unwrap(), expected_bak);
+        for suffix in ["101.bak", "101.1.bak"] {
+            let image = dir.path().join(format!("db.v{SCHEMA_VERSION}.{suffix}"));
+            fs::write(&image, b"current").unwrap();
+            receipt["backup"] = json!(image);
+            assert_eq!(verify_drain(&receipt, &r, &next).unwrap(), image);
+        }
+        for bad in ["0.bak", "101.0.bak", "001.bak", "101.2.1.bak", "abc.bak"] {
+            let image = dir.path().join(format!("db.v{SCHEMA_VERSION}.{bad}"));
+            fs::write(&image, b"wrong").unwrap();
+            receipt["backup"] = json!(image);
+            assert!(verify_drain(&receipt, &r, &next).is_err());
+        }
         receipt["backup"] = json!(format!("another.v{SCHEMA_VERSION}.bak"));
-        assert!(verify_drain(&receipt, &r).is_err());
+        assert!(verify_drain(&receipt, &r, &before).is_err());
         receipt["backup"] = json!(expected_bak);
         receipt["drained"] = json!(false);
-        assert!(verify_drain(&receipt, &r).is_err());
+        assert!(verify_drain(&receipt, &r, &before).is_err());
         receipt["drained"] = json!(true);
         receipt["hub"]["instanceId"] = json!("stale");
-        assert!(verify_drain(&receipt, &r).is_err());
+        assert!(verify_drain(&receipt, &r, &before).is_err());
         for key in [
             "pid",
             "procStart",
@@ -718,10 +827,16 @@ mod tests {
             .err()
             .expect("swapped binary must be refused");
         let msg = format!("{err:#}");
-        assert!(msg.contains(&expected_sha), "missing expected sha in: {msg}");
+        assert!(
+            msg.contains(&expected_sha),
+            "missing expected sha in: {msg}"
+        );
         assert!(msg.contains(&actual_sha), "missing actual sha in: {msg}");
         assert!(msg.contains("--sha256"), "missing --sha256 hint in: {msg}");
-        assert!(msg.contains("upgrade-hub"), "missing upgrade-hub hint in: {msg}");
+        assert!(
+            msg.contains("upgrade-hub"),
+            "missing upgrade-hub hint in: {msg}"
+        );
 
         // Also verify spawn re-verifies the binary digest before launching.
         let pkg = Package {
@@ -735,7 +850,13 @@ mod tests {
             .err()
             .expect("spawn must re-verify digest");
         let spawn_msg = format!("{spawn_err:#}");
-        assert!(spawn_msg.contains(&expected_sha), "missing expected sha in: {spawn_msg}");
-        assert!(spawn_msg.contains(&actual_sha), "missing actual sha in: {spawn_msg}");
+        assert!(
+            spawn_msg.contains(&expected_sha),
+            "missing expected sha in: {spawn_msg}"
+        );
+        assert!(
+            spawn_msg.contains(&actual_sha),
+            "missing actual sha in: {spawn_msg}"
+        );
     }
 }
