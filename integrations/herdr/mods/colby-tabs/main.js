@@ -276,13 +276,15 @@ export default class Tabs extends View {
     // Keep room for the active tab before giving any of it to the panels.
     const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes").length * 32;
-    const panelLabels = tabRoom >= 110 + panelWidths;
+    // With other tabs to count, the panels go down to icons before the counts give way.
+    const countRoom = shown.length > 1 ? 84 : 0;
+    const panelLabels = tabRoom >= (countRoom ? 145 + countRoom : 110) + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
-    // Both counts take up to 76 px beside the strip. The active tab leaves it whether they show or
-    // not, so they never push its end out; a row too short for that has no counts.
-    const counts = tabWidth >= 145 + 76;
-    const activeWidth = counts && shown.length > 1 ? tabWidth - 76 : tabWidth;
+    // Both counts take up to 84 px beside the strip. The active tab leaves it whether they show or
+    // not, so they never push its end out; a row too short for that only fades the cut edges.
+    const counts = tabWidth >= 145 + countRoom;
+    const activeWidth = counts ? tabWidth - countRoom : tabWidth;
     const narrowTab = activeWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -357,7 +359,8 @@ export default class Tabs extends View {
     }
     const shape = `${[...ids]}|${selected}|${this.rowWidth}|${compact}`;
     if (shape !== this.shape) { this.shape = shape; this.measure(cx); }
-    const [hiddenLeft, hiddenRight] = [this.edges.left, this.edges.right].map(edge => counts ? edge.filter(id => ids.has(id)) : []);
+    const [cutLeft, cutRight] = [this.edges.left, this.edges.right].map(edge => compact ? [] : edge.filter(id => ids.has(id)));
+    const [hiddenLeft, hiddenRight] = counts ? [cutLeft, cutRight] : [[], []];
     // How many tabs are off that side; a click lists them.
     const more = (side, hidden) => div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center().when(side === "left", el => el.mr(4)).when(side === "right", el => el.ml(4).mr(6))
       .child(h_flex().id(`more-${side}`).h(22).px(7).items_center().rounded(11).text_size(11.5).font_medium()
@@ -404,8 +407,8 @@ export default class Tabs extends View {
           .when(!compact, el => el.child(end()))
           .children(shown.map(item))
           .when(!compact, el => el.child(end())))
-        .when(hiddenLeft.length > 0, el => el.child(fade("left")))
-        .when(hiddenRight.length > 0, el => el.child(fade("right"))))
+        .when(cutLeft.length > 0, el => el.child(fade("left")))
+        .when(cutRight.length > 0, el => el.child(fade("right"))))
       .when(hiddenRight.length > 0, el => el.child(more("right", hiddenRight)))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))

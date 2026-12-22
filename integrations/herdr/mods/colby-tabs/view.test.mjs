@@ -228,14 +228,16 @@ test("the counts never push the active tab's end out, and a short row settles wi
     copy.render().handlers.on_size_change({ width: row }, copy.cx);
     // What the row leaves for the strip: edges, window buttons, + and the power button, then the panels.
     const free = row - (copy.render(), copy.view.compact ? 4 + 4 + 68 : 11 + 12 + 116) - 28 - 29;
-    const room = Math.max(0, free - (free >= 260 ? 150 : free >= 174 ? 64 : 0));
+    const room = Math.max(0, free - (free >= 379 ? 150 : free >= 174 ? 64 : 0));
     const id = "abcdefg"[active];
     // A long title: the active tab is as wide as it may be.
     const width = slot => slot === id ? Math.min(236, find(copy.view.render(copy.cx), `tab-${id}`).style.max_w[0]) : 120;
-    const done = settle(copy, { room, width, pill: 38 });
+    const done = settle(copy, { room, width, pill: 42 });
     const box = place(done.root, width).boxes.find(b => b.slot === id);
     assert.ok(box.size <= copy.scroll.view + 0.01 || !room, `row ${row}, active ${active}: ${box.size} in ${copy.scroll.view}`);
     assert.ok(!done.left.includes(id) && !done.right.includes(id), `row ${row}, active ${active}`);
+    // Half a 1920 px screen at 125% leaves about 490 px: the counts must be there.
+    if (row >= 490) assert.deepEqual(done.pills, wanted(done), `row ${row}, active ${active}`);
   }
 });
 
