@@ -154,6 +154,19 @@ test("V4 ambiguous invocation is never re-entered; true conflicts do not retry",
 	assert.equal(f.ackRequests().length, 1);
 });
 
+test("V4 an unknown outcome is settled by current Hubs and by those before 2.3, and holds up no later receipt", async (t) => {
+	for (const fault of [undefined, (_path, body) => ({ ...body, state: "failed", detail: `delivery_unknown: ${body.detail}` })]) {
+		const f = await fixture(t, { followup: () => { throw new Error("interrupted"); } });
+		f.hub.fault = fault;
+		await f.welcome();
+		const { messageId } = await f.frame();
+		const next = await f.frame();
+		await waitFor(() => f.ackRequests().length === 2);
+		assert.deepEqual(f.ackRequests().map(({ body }) => [body.messageId, body.state]), [[messageId, "unknown"], [next.messageId, "unknown"]]);
+		assert.deepEqual(f.ctx.__warnings, []);
+	}
+});
+
 test("V4 maintenance retries the immutable acceptance, not the native action", async (t) => {
 	const f = await fixture(t);
 	await f.welcome();

@@ -353,7 +353,8 @@ export function apply(ctx) {
 					if (pendingAcks.get(key) !== ack) continue;
 					if (hub.v4 && (saved?.messageId !== ack.messageId || saved.conversationId !== ack.conversationId
 						|| saved.attemptCount !== ack.attemptCount || saved.actorId !== ack.actorId || saved.actorType !== "client"
-						|| saved.state !== (state === "unknown" ? "failed" : state)
+						// Hubs before 2.3 record an unknown outcome as a failure.
+						|| (saved.state !== state && !(state === "unknown" && saved.state === "failed"))
 						|| saved.detail !== (state === "unknown" ? "delivery_unknown: " + ack.detail : ack.detail))) {
 						throw new Error("Hub returned a different receipt");
 					}
