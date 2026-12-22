@@ -1,6 +1,6 @@
 # Skills
 
-> **Archivo de V1.** Este registro de skills pertenecía al agente TypeScript. Para herramientas e integraciones actuales, consulta los [conectores](harness-connectors.md) y el [contrato de la API](api-contract.md).
+> **V1 archive (TypeScript). Do not follow it.** The V2 Hub runs no skills. For its tools see the [API contract](../../api-contract.md).
 
 ## Resumen
 
@@ -8,8 +8,8 @@ Las skills builtin se registran en `createDefaultRegistry()` y representan las c
 
 Referencias:
 
-- [`src/skills/index.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/skills/index.ts)
-- [`src/skills/framework.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/skills/framework.ts)
+- `src/skills/index.ts`
+- `src/skills/framework.ts`
 
 ## Framework
 

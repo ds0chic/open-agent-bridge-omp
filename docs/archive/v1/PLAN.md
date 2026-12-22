@@ -1,5 +1,7 @@
 # open-agent-bridge — Plan y Arquitectura del Proyecto
 
+> **V1 archive (TypeScript). Do not follow it.** Replaced by [Architecture](../../architecture.md).
+
 ## Visión
 
 Sistema para que agentes corriendo en diferentes terminales/proyectos locales puedan descubrirse, anunciar su estado, intercambiar contexto y responder solicitudes entre sí. Cada terminal actúa como un **agent endpoint** local que otros agentes pueden consultar o al que pueden delegarle subtareas.

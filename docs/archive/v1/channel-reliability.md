@@ -1,6 +1,6 @@
 # Channel reliability — push notifications & inbox state
 
-> **V1 archive.** This analysis describes the TypeScript channel implementation, not the delivery guarantees of the Rust Hub. See the [current delivery contract](api-contract.md) and [connector guide](harness-connectors.md).
+> **V1 archive (TypeScript). Do not follow it.** Replaced by [Message delivery](../../delivery.md).
 
 This document analyses two bugs reported in the channel layer of `agent-bridge` and the fixes applied to address them. It also contrasts our implementation with the official Claude Code channels spec ([code.claude.com/docs/en/channels-reference](https://code.claude.com/docs/en/channels-reference)) and lists improvements still on the table.
 

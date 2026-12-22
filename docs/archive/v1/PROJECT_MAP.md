@@ -1,6 +1,6 @@
 # Project Map
 
-> **Mapa histórico de V1 (TypeScript/Vue).** Para el árbol Rust actual, consulta la [arquitectura](docs/architecture.md) y la [guía de uso](README.md).
+> **V1 archive (TypeScript). Do not follow it.** Replaced by [Architecture](../../architecture.md).
 
 Memoria operativa rápida para cargar contexto del repo sin releer toda la documentación.
 

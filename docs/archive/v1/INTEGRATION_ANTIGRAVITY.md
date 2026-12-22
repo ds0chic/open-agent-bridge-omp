@@ -1,5 +1,7 @@
 # Integración: Antigravity CLI (`agy`)
 
+> **V1 archive (TypeScript). Do not follow it.** Replaced by the Antigravity section of [Harness connectors](../../harness-connectors.md#antigravity).
+
 Cómo recibe y envía mensajes `agy` ≥ 1.3 a través de open-agent-bridge. Verificado en vivo con `agy` 1.3.4 (2026-10-15): un mensaje enviado desde Claude Code arranca un turno nuevo en una sesión de `agy` quieta, `agy` contesta con `reply` y abre hilos propios con `message_client_session`.
 
 ---

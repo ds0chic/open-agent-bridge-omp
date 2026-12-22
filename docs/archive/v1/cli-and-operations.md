@@ -1,10 +1,10 @@
 # CLI y Operación
 
-> **Archivo de V1 (Node/TypeScript).** No uses estas instrucciones para instalar o arrancar el Hub Rust. Consulta la [guía actual](../README.md) y las [operaciones del Hub](hub-upgrade.md).
+> **V1 archive (TypeScript). Do not follow it.** Replaced by the [CLI guide](../../cli.md) and [Hub operations](../../hub-upgrade.md).
 
 ## Resumen
 
-La CLI pública se registra en [`src/cli/index.ts`](../src/cli/index.ts) y se distribuye bajo los binarios `open-agent-bridge` y su alias corto `oab`.
+La CLI pública se registra en `src/cli/index.ts` y se distribuye bajo los binarios `open-agent-bridge` y su alias corto `oab`.
 
 En desarrollo, los ejemplos de este documento usan:
 

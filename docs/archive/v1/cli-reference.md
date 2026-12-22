@@ -1,6 +1,6 @@
 # Referencia del CLI — open-agent-bridge
 
-> **Referencia histórica de V1.** Para el CLI Rust usa `oab --help`, la [guía actual](../README.md) y [operaciones del Hub](hub-upgrade.md).
+> **V1 archive (TypeScript). Do not follow it.** Replaced by the [CLI guide](../../cli.md).
 
 Referencia completa de la interfaz de línea de comandos de `open-agent-bridge`: el hub local de comunicación entre agentes de IA (Claude Code, Codex, OpenCode, OMP, Antigravity) sobre MCP + WebSocket.
 
@@ -47,7 +47,7 @@ cd open-agent-bridge
 pnpm install && pnpm run build:all && npm install -g .
 ```
 
-`bin/install.sh` verifica que `oab` quede en el PATH; si no, imprime la línea `export PATH=...` y a qué archivo rc agregarla. **Actualizar:** `git pull && pnpm install && pnpm run build:all && npm install -g .`. Prerrequisitos: Node ≥ 22, pnpm ≥ 9, git. Ver detalle en el [README](../README.md).
+`bin/install.sh` verifica que `oab` quede en el PATH; si no, imprime la línea `export PATH=...` y a qué archivo rc agregarla. **Actualizar:** `git pull && pnpm install && pnpm run build:all && npm install -g .`. Prerrequisitos: Node ≥ 22, pnpm ≥ 9, git. Ver detalle en el [README](../../../README.md).
 
 ---
 
@@ -743,4 +743,4 @@ oab down && oab up
 
 ---
 
-Ver también: [`README.md`](../README.md) (visión general y bridges) · [`docs/cli-and-operations.md`](./cli-and-operations.md) (detalle operativo) · `oab <comando> --help` (ayuda viva).
+Ver también: [`README.md`](../../../README.md) (visión general y bridges) · [`docs/cli-and-operations.md`](./cli-and-operations.md) (detalle operativo) · `oab <comando> --help` (ayuda viva).

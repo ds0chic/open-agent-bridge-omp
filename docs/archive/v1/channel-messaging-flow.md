@@ -1,6 +1,6 @@
 # Channel messaging flow
 
-> **V1 archive.** These paths and state names describe the TypeScript implementation. Use the [current delivery contract](api-contract.md) for routing and receipt semantics.
+> **V1 archive (TypeScript). Do not follow it.** Replaced by [Message delivery](../../delivery.md).
 
 How a message travels from the LLM's tool call through the MCP adapter, the registry, and into another agent's inbox.
 
@@ -379,6 +379,6 @@ McpAgentBridge.handleMessageClientSession                       (src/mcp/adapter
 
 ## Related docs
 
-- [`architecture.md`](./architecture.md) — overall system architecture
+- [`architecture.md`](../../architecture.md) — overall system architecture
 - [`a2a-and-api.md`](./a2a-and-api.md) — A2A protocol surface for agent-to-agent calls
 - [`cli-and-operations.md`](./cli-and-operations.md) — operating the registry, agents, and bridges

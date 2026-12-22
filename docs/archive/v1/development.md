@@ -1,6 +1,6 @@
 # Desarrollo
 
-> **Desarrollo histórico de V1.** Para compilar el Hub y el panel en Rust, consulta la [guía actual](../README.md) y el [mapa de código](architecture.md).
+> **V1 archive (TypeScript). Do not follow it.** Replaced by [CONTRIBUTING](../../../CONTRIBUTING.md) and [architecture](../../architecture.md).
 
 ## Requisitos
 
@@ -95,7 +95,7 @@ Acciones:
 
 ## Exportaciones públicas
 
-Desde [`src/index.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/index.ts):
+Desde `src/index.ts`:
 
 - servidores: `AgentServer`, `RegistryServer`
 - clientes: `A2AClient`, `RegistryClient`

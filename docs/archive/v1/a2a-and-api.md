@@ -1,14 +1,14 @@
 # A2A y API
 
-> **API histórica de V1.** Para las rutas y garantías de entrega del Hub actual, consulta el [contrato de la API](api-contract.md).
+> **V1 archive (TypeScript). Do not follow it.** Replaced by the [API contract](../../api-contract.md).
 
 ## Resumen
 
 El sistema usa JSON-RPC 2.0 sobre HTTP y WebSocket. El modelo base de mensajes y tareas vive en:
 
-- [`src/types/a2a.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/a2a.ts)
-- [`src/types/jsonrpc.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/jsonrpc.ts)
-- [`src/types/messages.ts`](/Users/kevin/Documents/dev_projects/open-agent-bridge/src/types/messages.ts)
+- `src/types/a2a.ts`
+- `src/types/jsonrpc.ts`
+- `src/types/messages.ts`
 
 ## Agent API
 
