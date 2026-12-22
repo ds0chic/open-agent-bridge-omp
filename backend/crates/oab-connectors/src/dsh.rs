@@ -21,10 +21,6 @@ impl HarnessConnector for DshConnector {
         "DeepSeek Harness (DSH)"
     }
 
-    fn requires_exact_addressing(&self) -> bool {
-        false
-    }
-
     fn supports_surrogate(&self) -> bool {
         false
     }

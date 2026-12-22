@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use oab_connectors::antigravity::{
-    agy_need_attach_flag_path, agy_prompted_lock_path, read_agy_ls_credentials,
+    agy_prompted_lock_path, read_agy_ls_credentials,
     read_agy_session_record, remove_agy_session, upsert_agy_session, write_agy_ls_credentials,
     AgyLsCredentials, AgySessionRecord,
 };
@@ -248,15 +248,13 @@ pub async fn cmd_hook_stop(
             let runtime_dir = session_runtime_dir();
             let should_prompt_reattach = if !attached {
                 if let Some(pid) = agy_pid {
-                    let need_flag = agy_need_attach_flag_path(pid, &runtime_dir);
                     let creds_exist = read_agy_ls_credentials(pid, &runtime_dir).is_some();
                     let prompted_lock = agy_prompted_lock_path(pid, &runtime_dir);
-                    if (!creds_exist || need_flag.exists()) && !prompted_lock.exists() {
+                    if !creds_exist && !prompted_lock.exists() {
                         if let Some(p) = prompted_lock.parent() {
                             let _ = std::fs::create_dir_all(p);
                         }
                         let _ = std::fs::write(&prompted_lock, "prompted");
-                        let _ = std::fs::remove_file(&need_flag);
                         true
                     } else {
                         false

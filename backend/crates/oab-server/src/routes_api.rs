@@ -47,11 +47,6 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/v1/conversations/{id}/resume",
             post(handle_resume_conv),
         )
-        // V2 legacy aliases for smooth cutover
-        .route("/v2/discover", get(handle_list_sessions))
-        .route("/v2/send", post(handle_send))
-        .route("/v2/heal", post(handle_heal))
-        .route("/v2/gc", post(handle_gc))
 }
 
 #[derive(Deserialize)]

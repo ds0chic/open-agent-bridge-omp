@@ -1,6 +1,6 @@
 /**
  * open-agent-bridge V4 thin plugin for OpenCode (2.x native `setup(ctx)` and 1.x `server(input)` fallback).
- * Supports `user`, `ping`, and `rebind` frames on the per-directory host inbox socket,
+ * Supports `user` and `ping` frames on the per-directory host inbox socket,
  * directory-scoped live activity tracking, and multi-session coexistence.
  */
 
@@ -288,18 +288,6 @@ function listenHostInbox(
         const snap = getSnapshot();
         reply({
           type: "pong",
-          sessionId: snap.sessionId,
-          ...(snap.name ? { name: snap.name } : {}),
-          projectPath: directory,
-          sessions: snap.sessions,
-        });
-        return;
-      }
-      if (frame.type === "rebind") {
-        const snap = getSnapshot();
-        reply({
-          type: "rebound",
-          ok: true,
           sessionId: snap.sessionId,
           ...(snap.name ? { name: snap.name } : {}),
           projectPath: directory,

@@ -609,10 +609,6 @@ fn submission_unknown() -> Value {
     })
 }
 
-pub async fn run_mcp_stdio(opts: McpOptions) -> Result<()> {
-    run_mcp_streams(opts, tokio::io::stdin(), tokio::io::stdout()).await
-}
-
 pub async fn run_mcp_streams<R, W>(mut opts: McpOptions, reader: R, mut writer: W) -> Result<()>
 where
     R: AsyncRead + Unpin,

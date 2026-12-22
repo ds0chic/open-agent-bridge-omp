@@ -308,9 +308,7 @@ pub async fn request_ndjson_ack(
             if let Some(id) = expected_id {
                 return classify_turn(&reply, id, requested_session);
             }
-            if (frame["type"] == "ping" && reply["type"] == "pong")
-                || (frame["type"] == "rebind" && reply["type"] == "rebound" && reply["ok"] == true)
-            {
+            if frame["type"] == "ping" && reply["type"] == "pong" {
                 return PipeDeliveryOutcome {
                     ok: true,
                     kind: PipeOutcomeKind::Accepted,
@@ -478,7 +476,7 @@ mod exact_turn_tests {
             json!({"type":"ack","id":"m","sessionId":"s"}),
             json!({"type":"ack","id":"m","sessionId":"t","ok":true}),
             json!({"type":"ack","id":"n","sessionId":"s","ok":true}),
-            json!({"type":"rebound","id":"m","sessionId":"s","ok":true}),
+            json!({"type":"pong","id":"m","sessionId":"s","ok":true}),
             json!({"type":"rejected","id":"m","sessionId":"s","ok":false,"reason":"callback failed"}),
             json!({"type":"rejected","id":"m","sessionId":"s","ok":false,"phase":"pre_native","code":"unknown"}),
         ] {

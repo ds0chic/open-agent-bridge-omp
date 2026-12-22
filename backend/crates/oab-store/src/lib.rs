@@ -381,16 +381,6 @@ impl BridgeStore {
         })
     }
 
-    pub fn get_conversation_by_message_id(
-        &self,
-        message_id: &str,
-    ) -> Result<Option<ChannelConversationSnapshot>> {
-        let Some(msg) = self.get_message(message_id)? else {
-            return Ok(None);
-        };
-        self.get_conversation(&msg.conversation_id)
-    }
-
     pub fn list_conversations(&self, pending_only: bool) -> Result<Vec<ChannelConversationListEntry>> {
         self.list_conversations_ex(pending_only, false)
     }

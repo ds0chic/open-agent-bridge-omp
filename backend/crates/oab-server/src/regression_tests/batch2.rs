@@ -300,7 +300,6 @@ async fn peer_sessions_include_sleeping_and_peer_delivery_auto_reactivates() {
             from_agent_id: "node-remote::agent-r".into(),
             from_agent_name: Some("remote".into()),
             target: Some(aid.into()),
-            session_id: None,
             content: "hello sleeper from peer".into(),
             mode: None,
             expects_response: false,

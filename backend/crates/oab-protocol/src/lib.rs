@@ -9,10 +9,6 @@ pub fn configured_backend_url() -> Option<String> {
         .filter_map(|key| std::env::var(key).ok()).find(|url| !url.trim().is_empty())
 }
 
-pub fn default_backend_url() -> String {
-    configured_backend_url().unwrap_or_else(|| DEFAULT_BACKEND_URL.into())
-}
-
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

@@ -112,10 +112,6 @@ pub fn agy_prompted_lock_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(format!("agy-prompted-{agy_pid}.lock"))
 }
 
-pub fn agy_need_attach_flag_path(agy_pid: u32, runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join(format!("agy-need-attach-{agy_pid}.flag"))
-}
-
 pub fn read_agy_ls_credentials(agy_pid: u32, runtime_dir: &Path) -> Option<AgyLsCredentials> {
     if let Ok(raw) = std::fs::read_to_string(agy_ls_credentials_path(agy_pid, runtime_dir)) {
         if let Ok(parsed) = serde_json::from_str::<AgyLsCredentials>(&raw) {
@@ -144,9 +140,7 @@ pub fn write_agy_ls_credentials(
     runtime_dir: &Path,
 ) -> std::io::Result<()> {
     let path = agy_ls_credentials_path(agy_pid, runtime_dir);
-    oab_sys::private_file::replace(&path, &serde_json::to_vec(creds)?)?;
-    let _ = std::fs::remove_file(agy_need_attach_flag_path(agy_pid, runtime_dir));
-    Ok(())
+    oab_sys::private_file::replace(&path, &serde_json::to_vec(creds)?)
 }
 
 pub fn read_agy_session_record(
@@ -366,18 +360,6 @@ async fn ls_rpc_with_timeout(
 
 async fn ls_rpc(url: &str, csrf: &str, method: &str, body: Value) -> Result<Value, String> {
     ls_rpc_with_timeout(url, csrf, method, body, Duration::from_secs(10)).await
-}
-
-pub async fn probe_ls_alive(url: &str, csrf: &str) -> bool {
-    ls_rpc_with_timeout(
-        url,
-        csrf,
-        "GetWorkspaceInfos",
-        json!({}),
-        Duration::from_millis(650),
-    )
-    .await
-    .is_ok()
 }
 
 async fn last_user_turn_config(url: &str, csrf: &str, cascade_id: &str) -> serde_json::Map<String, Value> {
@@ -781,8 +763,7 @@ impl HarnessConnector for AntigravityConnector {
                         .and_then(|s| s.split('-').next())
                 })
                 .or_else(|| fname.strip_prefix("agy-").and_then(|s| s.strip_suffix(".json")))
-                .or_else(|| fname.strip_prefix("agy-prompted-").and_then(|s| s.strip_suffix(".lock")))
-                .or_else(|| fname.strip_prefix("agy-need-attach-").and_then(|s| s.strip_suffix(".flag")));
+                .or_else(|| fname.strip_prefix("agy-prompted-").and_then(|s| s.strip_suffix(".lock")));
             let Some(pid_str) = pid_opt else { continue };
             let Ok(pid) = pid_str.parse::<u32>() else { continue };
             if !is_live_agy_ls(snap, pid) && std::fs::remove_file(&path).is_ok() {

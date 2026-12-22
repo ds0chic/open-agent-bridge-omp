@@ -92,9 +92,6 @@ pub enum DeliveryEndpoint {
         command: Option<String>,
         args: Option<Vec<String>>,
     },
-    DshWs {
-        session_id: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,17 +114,6 @@ pub struct HostContext {
     pub proc_snap: ProcessSnapshot,
 }
 
-impl HostContext {
-    pub fn from_current_env(host_pid: u32, project_path: Option<String>) -> Self {
-        Self {
-            host_pid,
-            env: std::env::vars().collect(),
-            project_path,
-            proc_snap: ProcessSnapshot::capture(),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DeliveryOutcome {
     pub ok: bool,
@@ -144,16 +130,6 @@ impl DeliveryOutcome {
 #[derive(Debug, Clone)]
 pub enum HealPlan {
     RegisterSurrogate {
-        agent_id: String,
-        harness: String,
-        session_id: String,
-        project_path: String,
-        pid: u32,
-        name: Option<String>,
-        endpoint: DeliveryEndpoint,
-        detail: String,
-    },
-    HostReboundAndSurrogate {
         agent_id: String,
         harness: String,
         session_id: String,
@@ -260,22 +236,6 @@ impl SystemSnapshot {
         })
     }
 
-    pub fn find_live_by_pid(&self, harness: &str, pid: u32) -> Option<&RegistryEntry> {
-        self.live_agents.iter().find(|e| {
-            let id_match = e.registration.identity.as_deref().unwrap_or("global") == self.identity;
-            let client_match = e
-                .registration
-                .session
-                .as_ref()
-                .is_some_and(|s| s.client == harness)
-                || e.registration
-                    .client_info
-                    .as_ref()
-                    .is_some_and(|c| c.client_name.to_lowercase().contains(harness));
-            id_match && client_match && e.registration.pid == Some(pid) && e.healthy && e.ws_connected.unwrap_or(false)
-        })
-    }
-
     pub fn chain_for(&self, pid: Option<u32>) -> Vec<ProcessNode> {
         pid.map(|p| self.proc_snap.ancestry(p, 6)).unwrap_or_default()
     }
@@ -297,11 +257,6 @@ pub trait HarnessConnector: Send + Sync {
     /// host process / shared MCP bridge (e.g., Antigravity multi-cascade LS, OpenCode 2.x).
     fn supports_multi_session(&self) -> bool {
         false
-    }
-    /// Whether sessions from this harness are addressed strictly by client/session id
-    /// rather than coarse project/directory matching.
-    fn requires_exact_addressing(&self) -> bool {
-        true
     }
     /// Whether the Hub may mount a local surrogate in place of a direct WebSocket.
     fn supports_surrogate(&self) -> bool {

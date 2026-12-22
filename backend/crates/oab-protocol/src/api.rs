@@ -384,12 +384,12 @@ pub struct PeerDeliverRequest {
     pub from_agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<DshMode>,
     pub expects_response: bool,
+    /// Always false and never read. Peers up to 2.4.0 reject a request without it.
+    #[serde(default)]
     pub auto_heal: bool,
     pub is_reply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

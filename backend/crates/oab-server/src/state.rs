@@ -53,14 +53,6 @@ fn delivery_meta(session_id: Option<String>, mode: Option<oab_protocol::api::Dsh
     (!meta.is_empty()).then_some(meta)
 }
 
-/// Harnesses whose sessions are bound to a native session id and must be
-/// addressed exactly (never by project or directory).
-pub fn is_exact_harness(client: &str) -> bool {
-    oab_connectors::ConnectorRegistry::new()
-        .by_id(client)
-        .is_some_and(|c| c.requires_exact_addressing())
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentQuery {
@@ -366,16 +358,6 @@ impl AppState {
         Ok(snap.filter(|s| scope.is_none_or(|id| snapshot_identity(s) == id)))
     }
 
-    /// Conversation list of `scope` (`None`: unscoped V1 compat read).
-    pub async fn conversations_in(
-        &self,
-        scope: Option<&str>,
-        pending_only: bool,
-        include_suppressed: bool,
-    ) -> anyhow::Result<Vec<ChannelConversationListEntry>> {
-        self.page(scope, None, pending_only, include_suppressed, u32::MAX, 0).await
-    }
-
     /// Archive (`archived=true`) or revive a conversation of `scope`. Returns whether the
     /// archive state changed; a conversation of another identity is never touched.
     pub async fn set_conversation_archived(
@@ -402,13 +384,6 @@ impl AppState {
             self.publish(snapshot_identity(&snap), None, event, json!({ "conversationId": conv_id }));
         }
         Ok(changed)
-    }
-
-    /// The namespace of a registered agent; agents that are not registered belong to none.
-    pub async fn agent_identity(&self, agent_id: &str) -> Option<String> {
-        self.registry.read().await.agents
-            .get(agent_id)
-            .map(|e| e.registration.identity.clone().unwrap_or_else(|| "global".into()))
     }
 
     /// Prepare storage before entering the short registry critical section.
@@ -829,11 +804,6 @@ impl AppState {
         }
         let reason = self.sleep_error(to_agent_id, msg_ident).await;
         (reason.is_none(), reason)
-    }
-
-    pub async fn dispatch_message_to_targets(self: &Arc<Self>, msg: &ChannelMessage) -> anyhow::Result<()> {
-        let route = self.registered_route(msg.to_agent_id.as_deref()).await;
-        self.dispatch_with_receipt(msg, route).await.map(|_| ())
     }
 
     pub(crate) async fn dispatch_with_receipt(
@@ -1842,15 +1812,6 @@ impl AppState {
         live_list
     }
 
-    pub async fn send_v2(
-        self: &Arc<Self>,
-        req: SendRequest,
-    ) -> Result<Value, (StatusCode, String)> {
-        self.submit_send_once(req,None)
-            .await
-            .map(|result| result.into_json(false))
-    }
-
     async fn submit_new_send(
         self: &Arc<Self>,
         req: SendRequest,
@@ -2558,16 +2519,6 @@ impl AppState {
                     name,
                     endpoint,
                     detail,
-                }
-                | HealPlan::HostReboundAndSurrogate {
-                    agent_id,
-                    harness,
-                    session_id,
-                    project_path,
-                    pid,
-                    name,
-                    endpoint,
-                    detail,
                 } => {
                     let candidate = SurrogateTarget {
                         mount_id: Uuid::new_v4(),
@@ -2804,7 +2755,6 @@ impl AppState {
             from_agent_id: qualified_from,
             from_agent_name: from_name.clone(),
             target: Some(inner_target.to_string()),
-            session_id: None,
             content: req.message.clone(),
             mode: req.mode,
             expects_response,
@@ -2971,7 +2921,6 @@ impl AppState {
             origin_peer_id: self_pid,
             from_agent_name: msg.from_agent_name.clone(),
             target: Some(remote_inner.to_string()),
-            session_id: None,
             content: msg.content.clone(),
             mode: None,
             expects_response,
@@ -3102,7 +3051,6 @@ impl AppState {
             from_agent_id: qualify_peer_target(&self_pid, &msg.from_agent_id),
             from_agent_name: msg.from_agent_name.clone(),
             target: Some(inner_target.to_string()),
-            session_id: None,
             content: msg.content.clone(),
             mode: None,
             expects_response: msg.expects_response.unwrap_or(true),
@@ -3283,7 +3231,7 @@ impl AppState {
             let (resolved_to, target_sid, route, _) = self
                 .resolve_send_target(
                     req.target.as_deref(),
-                    req.session_id.as_deref(),
+                    None,
                     false,
                     identity,
                 )
@@ -3690,10 +3638,6 @@ pub fn endpoint_to_transport(endpoint: &DeliveryEndpoint) -> SessionTransport {
         },
         DeliveryEndpoint::GrokLeader { .. } => SessionTransport {
             kind: "acp".into(),
-            endpoint: None,
-        },
-        DeliveryEndpoint::DshWs { .. } => SessionTransport {
-            kind: "ws".into(),
             endpoint: None,
         },
     }

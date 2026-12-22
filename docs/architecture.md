@@ -50,7 +50,6 @@ action and is not reachable from these planes.
   - `BridgeState`: `online | surrogate_online | dropped_recoverable | needs_attach | unbridged`
 - On supported local sidecars, `oab heal` / `POST /api/v1/heal` / `heal_session`:
   - Rebinds live OS sidecar pipes directly onto a Hub surrogate (`surrogate://hub`) when the stdio MCP client dropped.
-  - Arms `agy-need-attach-<pid>.flag` once per `language_server` PID when Antigravity's CSRF restarted.
   - Optional `gc=true` removes stale sidecars for dead PIDs and reaps dead surrogate registrations.
 
 ## 4. Hub ownership and storage

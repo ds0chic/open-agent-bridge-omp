@@ -418,10 +418,6 @@ pub fn list_named_pipes() -> Vec<String> {
     Vec::new()
 }
 
-pub fn parent_pid() -> u32 {
-    ProcessSnapshot::capture().parent_of(std::process::id())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

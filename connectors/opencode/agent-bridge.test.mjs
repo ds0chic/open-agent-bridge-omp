@@ -117,7 +117,6 @@ test("OpenCode 2.x advertises only host-observed, in-scope active sessions", asy
     }
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual((await request(directory, { type: "ping" })).sessions, []);
-    assert.deepEqual((await request(directory, { type: "rebind" })).sessions, []);
     assert.equal(historyLists, 0);
     assert.equal((await request(directory, frameTo("history"))).type, "rejected");
     assert.deepEqual(seen, []);
