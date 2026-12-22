@@ -1,0 +1,127 @@
+name: OAB 2.5.0 Windows build-only
+on:
+  push:
+    branches: ['qa/oab-v2.5.0-windows*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'ds0chic/open-agent-bridge-omp' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+          architecture: x64
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+      # The product is the parent of this one-commit branch, so tag exactly that commit.
+      - name: Verify candidate, QA ancestry and build inputs
+        env:
+          OAB_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:OAB_RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'GitHub-hosted runner required' }
+          $product = git rev-parse 'HEAD^'
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git show -s --format=%P HEAD) -cne $product) { throw 'Unexpected QA or product ancestry' }
+          "PRODUCT=$product" >> $env:GITHUB_ENV
+          $env:PRODUCT = $product
+          $expected = @('.github/oab-v250/notices.py','.github/oab-v250/package.py','.github/oab-v250/smoke.py','.github/oab-v250/owned.py','.github/oab-v250/repeat_drain.py','.github/oab-v250/upgrade.py','.github/oab-v250/supplements.json','.github/workflows/oab-v250-windows.yml')
+          $changed = @(git diff --name-only $env:PRODUCT HEAD)
+          if ($LASTEXITCODE -or (Compare-Object $expected $changed)) { throw 'Unexpected QA diff' }
+          $src = Join-Path $env:RUNNER_TEMP 'oab-product'
+          git worktree add --detach $src $env:PRODUCT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "OAB_PRODUCT_DIR=$src" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'oab-target')" >> $env:GITHUB_ENV
+          "OAB_OUTPUT=$(Join-Path $env:RUNNER_TEMP 'oab-official-files')" >> $env:GITHUB_ENV
+          if ((node --version) -cne 'v24.24.0' -or $LASTEXITCODE) { throw 'Unexpected Node version' }
+          python -c "import tomllib,struct; assert struct.calcsize('P')==8"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location $src
+          python -B "$env:GITHUB_WORKSPACE/.github/oab-v250/package.py" --preflight
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "### Product ``$product``" >> $env:GITHUB_STEP_SUMMARY
+      - name: Test exact connector source before the native build
+        run: |
+          Set-Location $env:OAB_PRODUCT_DIR
+          python -I -S -B scripts/test_plugin_packages.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test connectors/omp/agent-bridge.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --experimental-test-module-mocks --test connectors/opencode/agent-bridge.test.mjs
+      - name: Install the exact native toolchain
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc -Vv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo -V
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Locked release-mode tests and binaries
+        run: |
+          Set-Location $env:OAB_PRODUCT_DIR
+          $t = 'x86_64-pc-windows-msvc'
+          foreach ($ws in 'backend','frontend') {
+            cargo test --locked --release --workspace --no-fail-fast --target $t --manifest-path "$ws/Cargo.toml"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo build --locked --release --workspace --bins --target $t --manifest-path "$ws/Cargo.toml"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Package, compare both archives, smoke their extracted bytes
+        run: |
+          Set-Location $env:OAB_PRODUCT_DIR
+          python -B "$env:GITHUB_WORKSPACE/.github/oab-v250/package.py"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -cne $env:PRODUCT -or @(git status --porcelain --untracked-files=all).Length -ne 0) { throw 'Product input changed' }
+      - name: Repeat verified native shutdown, switch and reverse against a valid pre-existing backup
+        env:
+          OAB_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          Set-Location $env:OAB_PRODUCT_DIR
+          # Compile only the server entry point with different optimization; its
+          # unique digest makes the real switch possible. Official ZIPs are sealed
+          # already. This variant and the temporary profile never get uploaded.
+          $target = 'x86_64-pc-windows-msvc'
+          cargo rustc --locked --release --target $target --manifest-path backend/Cargo.toml -p oab-server --bin oab-server -- -C opt-level=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $variant = Join-Path $env:CARGO_TARGET_DIR "$target/release/oab-server.exe"
+          $archive = Join-Path $env:OAB_OUTPUT 'open-agent-bridge-omp-v2.5.0-windows-x86_64.zip'
+          python -I -S -B "$env:GITHUB_WORKSPACE/.github/oab-v250/repeat_drain.py" --archive $archive --variant $variant
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -cne $env:PRODUCT -or @(git status --porcelain --untracked-files=all).Length -ne 0) { throw 'Product input changed' }
+      - name: Upgrade a database written by the published v2.4.0 package
+        env:
+          OAB_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          Set-Location $env:OAB_PRODUCT_DIR
+          $old = Join-Path $env:RUNNER_TEMP 'oab-v2.4.0-backend-only.zip'
+          # upgrade.py checks the SHA-256 before it opens the archive.
+          Invoke-WebRequest -Uri 'https://github.com/ds0chic/open-agent-bridge-omp/releases/download/v2.4.0/open-agent-bridge-omp-v2.4.0-windows-x86_64-backend-only.zip' -OutFile $old
+          $archive = Join-Path $env:OAB_OUTPUT 'open-agent-bridge-omp-v2.5.0-windows-x86_64.zip'
+          python -I -S -B "$env:GITHUB_WORKSPACE/.github/oab-v250/upgrade.py" --old $old --archive $archive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -cne $env:PRODUCT -or @(git status --porcelain --untracked-files=all).Length -ne 0) { throw 'Product input changed' }
+      - name: Retain two candidates and two-line checksums only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oab-v2.5.0-windows-x64-build-only
+          path: ${{ env.OAB_OUTPUT }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
