@@ -269,9 +269,9 @@ impl Target {
             Err(e) if e.is_connect() && !e.is_timeout() => return Ok(None),
             // The port is reserved before the database is opened.
             Err(e) if e.is_timeout() => {
-                return Err(e).context(
-                    "the local Hub does not answer. It may be migrating its database: wait, then run the same command again",
-                )
+                return Err(e).with_context(|| {
+                    format!("no answer from {}. A Hub may be migrating its database there: wait, then run the same command again. Otherwise another program uses this port", self.base)
+                })
             }
             Err(e) => return Err(e).context("could not verify local Hub endpoint"),
         };

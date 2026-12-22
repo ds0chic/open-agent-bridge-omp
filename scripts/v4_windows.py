@@ -151,7 +151,7 @@ class Hub:
             self.base = f"http://127.0.0.1:{self.port}"
             self.lifecycle = ["--port", str(self.port), "--db", self.db]
             self.cli("up", *self.lifecycle, "--binary", self.binary["A"], "--sha256", self.sha["A"],
-                     refusal="could not verify local Hub endpoint")
+                     refusal="another program uses this port")
             require(not self.runtime.exists() and not self.db.exists(), "opened state despite occupied port")
 
     def command(self, argv, refusal=None):
