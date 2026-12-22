@@ -91,6 +91,8 @@ struct BridgeRuntime {
     bindings: watch::Sender<Arc<Bindings>>,
     active: watch::Sender<Option<Arc<Connection>>>,
     superseded: AtomicBool,
+    /// Why the Hub was not there at startup, until it answers.
+    start_error: std::sync::Mutex<Option<String>>,
 }
 
 impl BridgeRuntime {
@@ -140,6 +142,7 @@ impl BridgeRuntime {
             bindings: watch::Sender::new(Arc::new(Bindings::default())),
             active: watch::Sender::new(None),
             superseded: AtomicBool::new(false),
+            start_error: Default::default(),
         }))
     }
 
@@ -234,6 +237,18 @@ impl BridgeRuntime {
         }
     }
 
+    fn set_start_error(&self, error: Option<String>) {
+        *self.start_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    }
+
+    /// The Hub is away. Say why it did not start, or only the log would know.
+    fn hub_unavailable(&self, reason: &str) -> Value {
+        match &*self.start_error.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(cause) => mcp_caller_error(&format!("{reason} The Hub was not reachable at startup: {cause}")),
+            None => mcp_caller_error(reason),
+        }
+    }
+
     async fn background(self: Arc<Self>) {
         if let Err(err) = crate::ensure_backend(
             &self.http,
@@ -243,7 +258,8 @@ impl BridgeRuntime {
         )
         .await
         {
-            tracing::warn!("hub not ready at startup; waiting for reconnect: {err}");
+            tracing::warn!("hub not ready at startup; waiting for reconnect: {err:#}");
+            self.set_start_error(Some(start_error_text(&format!("{err:#}"))));
         }
         let (dispatcher, jobs, receipts) = delivery::Dispatcher::new();
         let dispatcher = Arc::new(dispatcher);
@@ -518,7 +534,7 @@ impl BridgeRuntime {
                     } else if self.superseded.load(Ordering::Acquire) {
                         mcp_caller_error("This bridge was superseded by a newer session owner. No action was taken.")
                     } else {
-                        mcp_caller_error(
+                        self.hub_unavailable(
                             "Hub connection unavailable or session changed. No action was taken.",
                         )
                     };
@@ -539,6 +555,7 @@ impl BridgeRuntime {
             let mut delay = Duration::from_millis(250);
             let issue = match req.send().await {
                 Ok(response) => {
+                    self.set_start_error(None);
                     let status = response.status();
                     let val = response.json::<Value>().await.unwrap_or(Value::Null);
                     if status.is_success() {
@@ -575,7 +592,7 @@ impl BridgeRuntime {
                 return if uncertain && submission(name) {
                     submission_unknown()
                 } else {
-                    mcp_caller_error(issue)
+                    self.hub_unavailable(issue)
                 };
             }
             attempts += 1;
@@ -792,6 +809,12 @@ fn decode_backend_tool_result(envelope: Value) -> Value {
         Some(result @ Value::Object(_)) => result.clone(),
         _ => mcp_caller_error("Backend /mcp returned no valid tool result."),
     }
+}
+
+/// What an agent may read of a startup error: not the Hub's log lines, and not without end.
+fn start_error_text(error: &str) -> String {
+    let error = error.split(" (last 30 lines):").next().unwrap_or_default();
+    error.chars().take(1_500).collect()
 }
 
 fn mcp_caller_error(reason: &str) -> Value {

@@ -122,6 +122,28 @@ async fn stdio_mcp_initialize_and_tools_list_work() {
     );
 }
 
+#[tokio::test]
+async fn a_failed_start_explains_unavailable_tools_until_the_hub_answers() {
+    let listener = mock().await;
+    let rt = runtime(&listener);
+    let error = format!("cannot migrate; run `oab up`\n/logs/hub.log (last 30 lines):\nsecret line");
+    rt.set_start_error(Some(start_error_text(&error)));
+    let text = |v: Value| v["content"][0]["text"].as_str().unwrap().to_owned();
+    let shown = text(rt.hub_unavailable("No action was taken."));
+    assert!(shown.starts_with("No action was taken.") && shown.ends_with("run `oab up`\n/logs/hub.log"), "{shown}");
+    assert_eq!(start_error_text(&"字".repeat(9_000)).chars().count(), 1_500);
+
+    let params = json!({"name":"find_sessions","arguments":{}});
+    let anonymous = Arc::new(Bindings::default());
+    let hub = async {
+        let request = Request::take(&listener, "POST /mcp").await;
+        request.reply("200 OK", &json!({"jsonrpc":"2.0","id":1,"result":{"content":[]}})).await;
+    };
+    let (answer, ()) = tokio::join!(rt.forward_tool(&params, anonymous), hub);
+    assert_ne!(answer["isError"], true, "{answer}");
+    assert_eq!(text(rt.hub_unavailable("No action was taken.")), "No action was taken.");
+}
+
 pub(super) async fn mock() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }

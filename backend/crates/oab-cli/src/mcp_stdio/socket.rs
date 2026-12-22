@@ -194,6 +194,7 @@ impl BridgeRuntime {
             "bindings changed during connect"
         );
         self.active.send_replace(Some(connection.clone()));
+        self.set_start_error(None);
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         loop {
             tokio::select! {
