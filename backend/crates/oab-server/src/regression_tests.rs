@@ -101,9 +101,9 @@ fn stored_conversations(state: &AppState) -> usize {
 
 // ---------------------------------------------------------------- RC-1
 
-/// RC-1 (OPUS-06, audit D1): `message_client_session(sessionId=…)` reaches exactly that session.
+/// RC-1 (OPUS-06, audit D1): `send(sessionId=…)` reaches exactly that session.
 #[tokio::test]
-async fn rc1_message_client_session_delivers_by_exact_session_id() {
+async fn rc1_send_delivers_by_exact_session_id() {
     let (base, _state, _d) = server().await;
     let c = reqwest::Client::new();
     let sid = "6f0c7a52-0000-4000-8000-00000000c1a0";
@@ -111,7 +111,7 @@ async fn rc1_message_client_session_delivers_by_exact_session_id() {
     register(&c, &base, "client-claude-rc1other", "claude", "6f0c7a52-0000-4000-8000-00000000c1a1", ID).await;
     let mut ws = identify(&base, "client-claude-rc1exact").await;
 
-    let res = mcp(&c, &base, "message_client_session", json!({ "sessionId": sid, "message": "rc1 exact", "identity": ID })).await;
+    let res = mcp(&c, &base, "send", json!({ "sessionId": sid, "message": "rc1 exact", "identity": ID })).await;
     assert_ne!(res["isError"], true, "send by exact sessionId failed: {}", mcp_text(&res));
 
     let frames = channel_frames(&mut ws, Duration::from_millis(600)).await;
@@ -119,21 +119,6 @@ async fn rc1_message_client_session_delivers_by_exact_session_id() {
     let m = &frames[0]["data"];
     assert_eq!(m["toAgentId"], "client-claude-rc1exact");
     assert_eq!(m["meta"]["targetSessionId"], sid);
-
-    let tools: Value = c
-        .post(format!("{base}/mcp"))
-        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|t| t["name"] != "message_client_session"));
 }
 
 /// RC-1 (OPUS-05, audit D2): prefixes, short ids, names, harness aliases and project
@@ -154,7 +139,7 @@ async fn rc1_guessed_targets_are_rejected_and_not_stored() {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 409, "guess {guess:?} was accepted");
-        let res = mcp(&c, &base, "message_client_session", json!({ "clientId": guess, "message": "guess", "identity": ID })).await;
+        let res = mcp(&c, &base, "send", json!({ "target": guess, "message": "guess", "identity": ID })).await;
         assert_eq!(res["isError"], true, "MCP guess {guess:?} was accepted");
     }
     assert_eq!(stored_conversations(&state), 0);
@@ -170,19 +155,6 @@ async fn rc1_guessed_targets_are_rejected_and_not_stored() {
         assert_eq!(r.status().as_u16(), 201, "exact {exact}");
     }
     assert_eq!(channel_frames(&mut ws, Duration::from_millis(500)).await.len(), 2);
-}
-
-/// RC-1 (V1 contract): `project` addressing is refused when the project holds an
-/// exact-harness session; the message is not stored.
-#[tokio::test]
-async fn rc1_project_addressing_refused_for_exact_harness() {
-    let (base, state, _d) = server().await;
-    let c = reqwest::Client::new();
-    register(&c, &base, "client-claude-rc1proj", "claude", "6f0c7a52-0000-4000-8000-00000000c1b0", ID).await;
-    let res = mcp(&c, &base, "message_client_session", json!({ "project": "proj", "message": "by project", "identity": ID })).await;
-    assert_eq!(res["isError"], true);
-    assert!(mcp_text(&res).contains("must be addressed exactly"), "{}", mcp_text(&res));
-    assert_eq!(stored_conversations(&state), 0);
 }
 
 // ---------------------------------------------------------------- RC-3
@@ -415,7 +387,7 @@ async fn rc11_isolated_hub_snapshot_sees_no_machine_pipes() {
 
 /// RC-2 (OPUS-04): sends never heal implicitly. A registered exact target that is not
 /// connected, and an id nobody holds, fail explicitly with nothing stored, on every
-/// entry point (REST `send`, MCP `send`, MCP `message_client_session`).
+/// entry point (REST `send`, MCP `send` by target and by sessionId).
 #[tokio::test]
 async fn rc2_offline_target_fails_explicitly_without_heal() {
     let (base, state, _d) = server().await;
@@ -437,11 +409,9 @@ async fn rc2_offline_target_fails_explicitly_without_heal() {
 
         let res = mcp(&c, &base, "send", json!({ "target": target, "message": "rc2", "identity": ID })).await;
         assert_eq!(res["isError"], true, "MCP send to {target}");
-        let res = mcp(&c, &base, "message_client_session", json!({ "clientId": target, "message": "rc2", "identity": ID })).await;
-        assert_eq!(res["isError"], true, "message_client_session to {target}");
         assert!(mcp_text(&res).contains("heal_session"), "{}", mcp_text(&res));
     }
-    let res = mcp(&c, &base, "message_client_session", json!({ "sessionId": sid, "message": "rc2", "identity": ID })).await;
+    let res = mcp(&c, &base, "send", json!({ "sessionId": sid, "message": "rc2", "identity": ID })).await;
     assert_eq!(res["isError"], true);
     assert_eq!(stored_conversations(&state), 0);
     assert!(state.registry.read().await.surrogates.is_empty());
@@ -544,8 +514,6 @@ async fn rc5_conversations_are_scoped_by_identity() {
     ] {
         assert_eq!(c.post(path.clone()).send().await.unwrap().status().as_u16(), 404, "{path}");
     }
-    let res = mcp(&c, &base, "channel_clear", json!({ "conversationId": ycid, "identity": "rc5-x" })).await;
-    assert_eq!(res["isError"], true, "channel_clear across identities");
     assert_eq!(state.store.count_suppressed_conversations().unwrap(), 0, "cross-identity archive changed rows");
 
     let res = mcp(&c, &base, "channel_inbox", json!({ "conversationId": ycid, "identity": "rc5-x" })).await;
@@ -1923,7 +1891,7 @@ async fn r4_r3_01_opus_11_and_r3_03_auto_reply_destination_binding_and_session_i
         .unwrap();
     assert_ne!(q2_st["lastAckState"], "answered", "{q2_st}");
 
-    // 3. R3-03: Non-default namespace `session_info` returns native `sessionId` and updates only that namespace
+    // 3. R3-03: `manage_session` without a target updates the caller, in its own namespace only
     let rpc = c
         .post(format!("{base}/mcp"))
         .header("x-oab-agent-id", "client-claude-asker")
@@ -1932,8 +1900,8 @@ async fn r4_r3_01_opus_11_and_r3_03_auto_reply_destination_binding_and_session_i
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "session_info",
-                "arguments": { "identity": ID, "name": "asker-renamed" }
+                "name": "manage_session",
+                "arguments": { "identity": ID, "action": "update", "name": "asker-renamed" }
             }
         }))
         .send()

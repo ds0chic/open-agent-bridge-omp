@@ -1,7 +1,7 @@
 use crate::state::{registry::SessionBinding,submissions::client_key};
 use oab_protocol::mcp::HEADER_CLIENT_MESSAGE_ID;
 use oab_store::ClientRequest;
-use crate::state::{AgentQuery, AppState, Submission};
+use crate::state::{AppState, Submission};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -43,11 +43,9 @@ async fn handle_mcp_delete() -> impl IntoResponse {
 
 async fn handle_mcp_post(
     State(state): State<Arc<AppState>>,
-    addr: crate::CallerAddress,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let may_wake = crate::local_wake_allowed(addr, &headers);
     let auth=match state.authenticate(&headers).await {
         Ok(auth)=>auth,
         Err(code)=>return (code,Json(json!({"error":"invalid session credentials"}))).into_response(),
@@ -67,7 +65,7 @@ async fn handle_mcp_post(
                 .map(str::to_string)
         });
 
-    let caller=Caller{headers:&headers,auth:auth.as_ref(),id:caller_id.as_deref(),name:caller_name.as_deref(),may_wake};
+    let caller=Caller{headers:&headers,auth:auth.as_ref(),id:caller_id.as_deref(),name:caller_name.as_deref()};
     if let Some(arr) = payload.as_array() {
         if arr.len()>1 && headers.contains_key(HEADER_CLIENT_MESSAGE_ID) {
             return (StatusCode::BAD_REQUEST,Json(json!({"error":"use a per-request _meta.clientMessageId in a batch"}))).into_response();
@@ -115,7 +113,6 @@ struct Caller<'a> {
     auth:Option<&'a (String,SessionBinding)>,
     id:Option<&'a str>,
     name:Option<&'a str>,
-    may_wake:bool,
 }
 
 async fn handle_single_rpc(
@@ -162,11 +159,7 @@ async fn handle_single_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = if name == "wake_session" && (!caller.may_wake || req.id.is_none()) {
-                err_text("Wake requires a direct local request with a reply id.")
-            } else {
-                scoped_call(state,name,args,caller,req.params.get("_meta").and_then(|v|v.get("clientMessageId"))).await
-            };
+            let result = scoped_call(state,name,args,caller,req.params.get("_meta").and_then(|v|v.get("clientMessageId"))).await;
             req.id.map(|id_val| {
                 json!({
                     "jsonrpc": "2.0",
@@ -194,7 +187,7 @@ async fn scoped_call(state:&Arc<AppState>,name:&str,mut args:Value,caller:&Calle
         if actor.as_deref().is_some_and(|v|v!=id) && !same_session {
             return err_text("fromAgentId does not match the caller.");
         }
-        if actor.is_none() && name!="message_client_session" {actor=Some(id.to_owned());}
+        if actor.is_none() {actor=Some(id.to_owned());}
     }
     let mut identity=match object.get("identity") {
         None=>None,Some(Value::String(v))=>Some(v.clone()),_=>return err_text("Invalid identity."),
@@ -207,7 +200,7 @@ async fn scoped_call(state:&Arc<AppState>,name:&str,mut args:Value,caller:&Calle
     let key=match client_key(caller.headers,meta){
         Ok(k)=>k, Err(_)=>return err_text("Invalid or conflicting clientMessageId."),
     };
-    let request=key.filter(|_|matches!(name,"send"|"message_client_session"|"reply"))
+    let request=key.filter(|_|matches!(name,"send"|"reply"))
         .map(|client_message_id| ClientRequest{identity:identity.clone(),client_message_id,
             actor_id:actor.clone().unwrap_or_else(||"oab-http-mcp".into()),
             intent:json!({"tool":name,"arguments":args})});
@@ -286,16 +279,6 @@ fn err_text(text: impl Into<String>) -> Value {
     })
 }
 
-pub async fn execute_mcp_tool(
-    state: &Arc<AppState>,
-    name: &str,
-    args: Value,
-    caller_id: Option<&str>,
-    caller_name: Option<&str>,
-) -> Value {
-    execute_tool(state,name,args,caller_id,caller_name,None,None).await
-}
-
 async fn execute_tool(
     state:&Arc<AppState>,name:&str,args:Value,caller_id:Option<&str>,caller_name:Option<&str>,
     request:Option<ClientRequest>,bound:Option<&str>,
@@ -363,19 +346,6 @@ async fn execute_tool(
                 lines.join("\n")
             );
             ok_json_text(&header, serde_json::to_value(&mesh).unwrap_or_default())
-        }
-        "wake_session" => {
-            let req: oab_protocol::api::WakeRequest = match serde_json::from_value(args) {
-                Ok(req) => req,
-                Err(e) => return err_text(format!("Expected one exact local target: {e}")),
-            };
-            match state.wake_session(req, caller_id).await {
-                Ok(answer) => ok_json_text(
-                    if answer.changed { "Routing reactivated." } else { "Already active." },
-                    json!(answer),
-                ),
-                Err((_, reason)) => err_text(reason),
-            }
         }
         "find_sessions" => {
             let wanted = match args.get("state") {
@@ -466,27 +436,6 @@ async fn execute_tool(
             }).collect();
             ok_json_text(&lines.join("\n"), serde_json::to_value(&sessions).unwrap_or_default())
         }
-        "list_agents" => {
-            let include_clients = args
-                .get("includeClients")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let healthy_only = args.get("healthyOnly").and_then(|v| v.as_bool());
-            let mut entries = state
-                .list_agents_enriched(&AgentQuery {
-                    skill: args.get("skill").and_then(|v| v.as_str()).map(str::to_string),
-                    project: args.get("project").and_then(|v| v.as_str()).map(str::to_string),
-                    healthy: healthy_only,
-                    transport: None,
-                    identity: Some(identity.to_string()),
-                    entry_type: None,
-                })
-                .await;
-            if !include_clients {
-                entries.retain(|e| e.registration.entry_type.as_deref() != Some("client"));
-            }
-            ok_text(serde_json::to_string_pretty(&entries).unwrap_or_default())
-        }
         "send" => {
             let Some(message) = args.get("message").and_then(|v| v.as_str()) else {
                 return err_text("`message` is required.");
@@ -526,54 +475,6 @@ async fn execute_tool(
                 include_idle: args.get("includeIdle").and_then(|v| v.as_bool()),
             };
             match state.submit_send_with_policy(req,request,mode.is_some()).await {
-                Ok(result) => submission_result(state, result).await,
-                Err((code, reason)) => submission_error(code, reason),
-            }
-        }
-        "message_client_session" => {
-            // A project lookup can change or become ambiguous after a lost
-            // reply. Return the actual original result before resolving it.
-            match state.replay_submission(request.as_ref(),false).await {
-                Ok(Some(saved))=>return submission_result(state,saved).await,
-                Ok(None)=>{},
-                Err((code,reason))=>return submission_error(code,reason),
-            }
-            let Some(message) = args.get("message").and_then(|v| v.as_str()) else {
-                return err_text("`message` is required.");
-            };
-            let str_arg = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
-            let mut target = str_arg("clientId").or_else(|| str_arg("target"));
-            let session_id = str_arg("sessionId");
-            if target.is_none() && session_id.is_none() {
-                if let Some(project) = str_arg("project") {
-                    match state
-                        .resolve_project_target(&project, str_arg("clientType").as_deref(), identity)
-                        .await
-                    {
-                        Ok(aid) => target = Some(aid),
-                        Err((_, msg)) => return err_text(msg),
-                    }
-                }
-            }
-            let req = SendRequest {
-                target,
-                session_id,
-                broadcast: None,
-                message: message.to_string(),
-                from_agent_id: caller_id
-                    .map(str::to_string)
-                    .or_else(|| Some("oab-http-mcp".into())),
-                from_agent_name: caller_name.map(str::to_string).or_else(|| Some("oab-mcp".into())),
-                conversation_id: str_arg("conversationId"),
-                identity: Some(identity.to_string()),
-                expects_response: args.get("expectsResponse").and_then(|v| v.as_bool()),
-                mode: None,
-                auto_heal: args.get("autoHeal").and_then(|v| v.as_bool()),
-                multi_turn: None,
-                max_turns: None,
-                include_idle: None,
-            };
-            match state.submit_send_once(req,request).await {
                 Ok(result) => submission_result(state, result).await,
                 Err((code, reason)) => submission_error(code, reason),
             }
@@ -705,63 +606,6 @@ async fn execute_tool(
                 other => err_text(format!("Unknown manage_session action: {other} (expected inspect|update|remove)")),
             }
         }
-        "session_info" => {
-            let new_name = args.get("name").and_then(|v| v.as_str()).map(str::to_string);
-            let new_remarks = args.get("remarks").and_then(|v| v.as_str()).map(str::to_string);
-            if new_name.is_some() || new_remarks.is_some() {
-                if let Some(cid) = caller_id {
-                    if let Err((_, msg)) = state
-                        .update_session_metadata(&MetadataUpdateRequest {
-                            target: Some(cid.to_string()),
-                            client: None,
-                            session_id: None,
-                            identity: Some(identity.to_string()),
-                            name: new_name,
-                            remarks: new_remarks,
-                        })
-                        .await
-                    {
-                        return err_text(msg);
-                    }
-                } else {
-                    return err_text("HTTP MCP caller has no bound session; use `manage_session(action='update', target=...)` instead.");
-                }
-            }
-            if let Some(cid) = caller_id {
-                let bound_entry = state.registry.read().await.agents.get(cid).and_then(|e| {
-                    (e.registration.identity.as_deref().unwrap_or("global") == identity)
-                        .then_some(e.registration.clone())
-                });
-                if let Some(reg) = bound_entry {
-                    let (client, sid, name, remarks, transport) = match reg.session {
-                        Some(s) => (s.client, s.id, s.name, s.remarks, s.transport),
-                        None => (String::new(), String::new(), None, None, None),
-                    };
-                    return ok_json_text(
-                        "Session info",
-                        json!({
-                            "agentId": reg.agent_id,
-                            "callerId": cid,
-                            "client": client,
-                            "sessionId": sid,
-                            "name": name,
-                            "remarks": remarks,
-                            "transport": transport,
-                            "identity": identity,
-                            "httpMcpEndpoint": state.http_mcp_endpoint().await
-                        }),
-                    );
-                }
-            }
-            ok_json_text(
-                "HTTP MCP session info",
-                json!({
-                    "callerId": caller_id.unwrap_or("oab-http-mcp"),
-                    "identity": identity,
-                    "httpMcpEndpoint": state.http_mcp_endpoint().await
-                }),
-            )
-        }
         "channel_inbox" => {
             if let Some(conv_id) = args.get("conversationId").and_then(|v| v.as_str()) {
                 let inc_sup = args
@@ -794,44 +638,6 @@ async fn execute_tool(
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX.into()) as u32;
             match state.page(Some(identity), bound, pending_only, inc_sup, limit, offset).await {
                 Ok(list) => ok_text(serde_json::to_string_pretty(&list).unwrap_or_default()),
-                Err(e) => err_text(e.to_string()),
-            }
-        }
-        "channel_clear" => {
-            let revive = args.get("revive").and_then(|v| v.as_bool()).unwrap_or(false);
-            if revive {
-                let Some(conv_id) = args.get("conversationId").and_then(|v| v.as_str()) else {
-                    return err_text("`conversationId` is required when `revive=true`.");
-                };
-                return match state.set_conversation_archived(conv_id, Some(identity), false).await {
-                    Ok(true) => ok_text(format!("Revived conversation {conv_id}.")),
-                    Ok(false) => err_text(format!("Conversation {conv_id} was not archived.")),
-                    Err(e) => err_text(e.to_string()),
-                };
-            }
-
-            if args.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let list = match state.conversations_in(Some(identity), false, false).await {
-                    Ok(list) => list,
-                    Err(e) => return err_text(e.to_string()),
-                };
-                let mut count = 0usize;
-                for c in list {
-                    match state.set_conversation_archived(&c.conversation_id, Some(identity), true).await {
-                        Ok(true) => count += 1,
-                        Ok(false) => {}
-                        Err(e) => return err_text(format!("Cleared {count} conversation(s), then failed: {e}")),
-                    }
-                }
-                return ok_text(format!("Cleared {count} conversation(s)."));
-            }
-
-            let Some(conv_id) = args.get("conversationId").and_then(|v| v.as_str()) else {
-                return err_text("Provide `conversationId` or `all=true`.");
-            };
-            match state.set_conversation_archived(conv_id, Some(identity), true).await {
-                Ok(true) => ok_text(format!("Archived conversation {conv_id}.")),
-                Ok(false) => err_text(format!("Conversation {conv_id} not found.")),
                 Err(e) => err_text(e.to_string()),
             }
         }
@@ -876,58 +682,6 @@ async fn execute_tool(
                     }
                 }
             }
-        }
-        "manage_connectors" => {
-            let action = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("list");
-            match action {
-                "list" | "doctor" => {
-                    let descriptors = state.list_harnesses(identity).await;
-                    let summary: Vec<String> = descriptors
-                        .iter()
-                        .map(|d| {
-                            format!(
-                                "[{}] {} (mode={:?}, plainMcp={}, status={})",
-                                d.id,
-                                d.display_name,
-                                d.connector_mode,
-                                if d.plain_mcp_supported { "yes" } else { "NO" },
-                                d.status_detail
-                            )
-                        })
-                        .collect();
-                    ok_json_text(
-                        &summary.join("\n"),
-                        serde_json::to_value(descriptors).unwrap_or_default(),
-                    )
-                }
-                "setup" => {
-                    let harness_hint = args
-                        .get("harness")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<harness>");
-                    err_text(format!(
-                        "Connector setup is disabled via MCP. Run `oab setup {harness_hint}` or use the desktop panel UI."
-                    ))
-                }
-                other => err_text(format!("Unknown manage_connectors action: {other}")),
-            }
-        }
-        "agent_bridge_guide" => {
-            let endpoint = state.http_mcp_endpoint().await;
-            ok_text(format!(
-                "# Open Agent Bridge V2 Guide\n\n\
-                ## 1. Two Planes (Why OAB is NOT just a plain MCP server)\n\
-                - **Tool Plane (`POST {}` or `oab mcp start`)**: Gives agents tools (`hub_status`, `find_sessions`, `wake_session`, `send`, `reply`, `heal_session`, `manage_session`, `channel_inbox`, `channel_clear`, `message_status`, `resend_message`, `manage_connectors`). Pure HTTP MCP works backend-only for orchestrators & scripts.\n\
-                - **Wake & Session-Binding Plane (`HarnessConnector`)**: Standard MCP is request/response only; an idle coding agent sleeps between turns. Each Harness needs its own local connector (`claude` child env pipe, `omp` direct WebSocket, `opencode` host extension pipe, `antigravity` hook+CSRF attach, `codex` app-server WS wrapper, `grok` ACP leader, `dsh` WS plugin) to wake the sleeping LLM and bind exact OS PID + native session ID.\n\n\
-                ## 2. Exact Addressing & Tailscale Cross-Device Mesh\n\
-                `send`, `message_client_session`, `heal_session` and `manage_session` take only the full `agentId` or the full native session id (`sessionId`) from `find_sessions`/`list_agents`. For remote Tailscale peer devices (inspected via `list_peers` or `find_sessions(includePeers=true)`), address remote sessions as `<peerId>::<agentId>`. Remote agents reply back automatically with `reply(message=...)`.\n\n\
-                ## 3. 100% UI Parity\n\
-                Every button in `oab-panel` calls `/api/v1/*` and has a 1:1 MCP tool equivalent here.",
-                endpoint
-            ))
         }
         other => err_text(format!("Unknown tool: {other}")),
     }

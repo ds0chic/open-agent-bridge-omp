@@ -42,7 +42,7 @@ async function install(t, port, identity = "fixture") {
   return { module, entry, save };
 }
 
-const tools = ["hub_status", "send", "reply", "message_client_session", "wake_session"].map(name =>
+const tools = ["hub_status", "send", "reply", "find_sessions"].map(name =>
   ({ name, inputSchema: { type: "object", properties: { field: { type: "string" } } }, description: "fixture: " + name }));
 const result = { content: [{ type: "text", text: "exact reply" }], structuredContent: { value: 42 } };
 
@@ -239,11 +239,9 @@ test("native WebSocket: exact tool results, stable request key, cancellation and
   assert.match(unique, /^[a-f0-9]{64}$/);
   await tool("send").execute("tool-1", payload);
   assert.equal(hub.calls.at(-1).headers["x-oab-client-message-id"], unique);
-  for (const key of ["reply", "message_client_session"]) {
-    await tool(key).execute("tool-" + key, payload);
-    assert.match(hub.calls.at(-1).headers["x-oab-client-message-id"], /^[a-f0-9]{64}$/);
-    assert.notEqual(hub.calls.at(-1).headers["x-oab-client-message-id"], unique);
-  }
+  await tool("reply").execute("tool-reply", payload);
+  assert.match(hub.calls.at(-1).headers["x-oab-client-message-id"], /^[a-f0-9]{64}$/);
+  assert.notEqual(hub.calls.at(-1).headers["x-oab-client-message-id"], unique);
   await tool("hub_status").execute("status", {});
   assert.equal(hub.calls.at(-1).headers["x-oab-client-message-id"], undefined);
   const before = hub.calls.length;

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn stable_transport_metadata_is_not_advertised_as_a_tool_argument() {
-    for name in ["send", "reply", "message_client_session"] {
+    for name in ["send", "reply"] {
         let args = json!({"text": "sample"});
         let generated = request_envelope(name, args.clone(), None).unwrap();
         assert!(Uuid::parse_str(
@@ -33,7 +33,7 @@ fn stable_transport_metadata_is_not_advertised_as_a_tool_argument() {
             .get("clientMessageId")
             .is_none());
     }
-    for name in ["resend_message", "wake_session", "session_info"] {
+    for name in ["resend_message", "manage_session"] {
         assert!(request_envelope(name, json!({}), None).unwrap()["params"]
             .get("_meta")
             .is_none());
@@ -283,13 +283,7 @@ async fn non_primary_caller_must_resolve_exactly() {
     let server = mock().await;
     let rt = runtime(&server);
     let route = routes();
-    for tool in [
-        "send",
-        "reply",
-        "message_client_session",
-        "session_info",
-        "wake_session",
-    ] {
+    for tool in ["send", "reply", "manage_session"] {
         assert!(rt
             .resolve_caller_identity(&route, tool, &json!({}))
             .is_err());
@@ -317,7 +311,6 @@ async fn unadmitted_submission_retries_once_preserving_exact_key_actor_and_body(
     let cases = [
         ("send", "401 Unauthorized", json!({"error":"expired"})),
         ("reply", "401 Unauthorized", json!({"error":"expired"})),
-        ("message_client_session", "401 Unauthorized", json!({"error":"expired"})),
         ("send", "503 Service Unavailable", json!({"code":"hub_draining"})),
     ];
     for (tool, status_line, reject_body) in cases {
@@ -377,7 +370,7 @@ async fn unadmitted_submission_retries_once_preserving_exact_key_actor_and_body(
 #[tokio::test]
 async fn uncertain_submission_never_retries_after_drop_or_500() {
     for send_500 in [false, true] {
-        for tool in ["send", "reply", "message_client_session"] {
+        for tool in ["send", "reply"] {
             let server = mock().await;
             let rt = runtime(&server);
             let original = activate(&rt, 7, "token-old").bindings.clone();
@@ -511,7 +504,7 @@ async fn startup_unavailable_then_identification_reconnect_and_session_info_on_e
                     ws.next().await.unwrap().unwrap(),
                     WsMsg::Pong(vec![1, 2, 3].into())
                 );
-                let params = json!({"name":"session_info","arguments":{}});
+                let params = json!({"name":"manage_session","arguments":{}});
                 let reply = async {
                     let req = Request::take(&mock, "POST /mcp").await;
                     assert_eq!(req.body["params"]["arguments"]["identity"], "test-ns");

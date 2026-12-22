@@ -2132,77 +2132,6 @@ impl AppState {
         Ok((aid, resolved.native_session_id, Route::NativeOnly, woke))
     }
 
-    /// `project` (+ `clientType`) addressing, kept only for clients that are not
-    /// session-bound. A project containing any exact-harness session is refused,
-    /// and the match must be unique.
-    pub async fn resolve_project_target(
-        &self,
-        project: &str,
-        client_type: Option<&str>,
-        identity: &str,
-    ) -> Result<String, (StatusCode, String)> {
-        let p = project.trim().to_lowercase();
-        if p.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "`project` must not be empty.".into()));
-        }
-        let matches: Vec<RegistryEntry> = self
-            .registry.read().await.agents
-            .values()
-            .filter(|e| {
-                let reg = &e.registration;
-                reg.entry_type.as_deref() == Some("client")
-                    && reg.identity.as_deref().unwrap_or("global") == identity
-                    && (reg.project_path.to_lowercase().contains(&p)
-                        || reg.project_name.to_lowercase().contains(&p))
-            })
-            .cloned()
-            .collect();
-        if matches.iter().any(|e| {
-            e.registration.session.as_ref().is_some_and(|s| {
-                self.connectors
-                    .by_id(&s.client)
-                    .is_some_and(|c| c.requires_exact_addressing())
-            })
-        }) {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "Project `{project}` contains an exact-addressed session, which must be addressed exactly. Pass clientId or sessionId from list_agents; same-directory resolution is disabled."
-                ),
-            ));
-        }
-        let typed: Vec<&RegistryEntry> = matches
-            .iter()
-            .filter(|e| {
-                client_type.is_none_or(|ct| {
-                    e.registration
-                        .client_info
-                        .as_ref()
-                        .is_some_and(|c| c.client_name.to_lowercase().contains(&ct.to_lowercase()))
-                })
-            })
-            .collect();
-        match typed.as_slice() {
-            [one] => Ok(one.registration.agent_id.clone()),
-            [] => Err((
-                StatusCode::CONFLICT,
-                format!("No client session found for project `{project}` in identity `{identity}`."),
-            )),
-            many => Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "Project `{project}` matches {} sessions ({}); refusing to guess. Pass clientId.",
-                    many.len(),
-                    many.iter().map(|e| e.registration.agent_id.as_str()).collect::<Vec<_>>().join(", ")
-                ),
-            )),
-        }
-    }
-
-    pub async fn reply_v2(self: &Arc<Self>, req: ReplyRequest) -> Result<Value, (StatusCode, String)> {
-        self.submit_reply_once(req,None).await.map(|result| result.into_json(false))
-    }
-
     async fn submit_new_reply(self: &Arc<Self>, req: ReplyRequest,request:Option<ClientRequest>) -> Result<Submission, (StatusCode, String)> {
         let identity = req.identity.as_deref().unwrap_or("global");
         if req.message.trim().is_empty() {
@@ -3943,7 +3872,7 @@ async fn wake_queued_disconnect_and_send_finish_without_replaying() {
 
     // Hold the only registry lock and queue wake, retirement and dispatch.
     let pause = state.registry.write().await;
-    let wake = state.wake_session(WakeRequest { target: "native".into(), identity: None }, None);
+    let wake = state.wake_session(WakeRequest { target: "native".into(), identity: None });
     let disconnect = async {
         state.registry.write().await.ws_clients.remove(&1);
         state.release_agent_connection("native", 1).await;

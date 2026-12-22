@@ -591,7 +591,7 @@ async fn turn_limit_ends_one_exchange_and_never_locks_the_default_conversation()
 }
 
 #[tokio::test]
-async fn mcp_tool_convergence_setup_refusal_and_scoped_missing_candidates() {
+async fn mcp_calls_match_the_published_tools_and_missing_candidates_are_scoped() {
     let (base, _state, _dir) = server().await;
     let c = reqwest::Client::new();
 
@@ -615,19 +615,20 @@ async fn mcp_tool_convergence_setup_refusal_and_scoped_missing_candidates() {
         );
     }
 
-    // 2. manage_connectors(action="setup") is refused via MCP, while action="list" still works.
-    let setup_err = mcp(
-        &c,
-        &base,
+    // 2. What is not listed cannot be called either.
+    for retired in [
+        "session_info",
+        "list_agents",
+        "message_client_session",
+        "wake_session",
+        "channel_clear",
         "manage_connectors",
-        json!({ "action": "setup", "harness": "claude" }),
-    )
-    .await;
-    assert_eq!(setup_err["isError"], true);
-    assert!(mcp_text(&setup_err).contains("oab setup claude"));
-
-    let list_ok = mcp(&c, &base, "manage_connectors", json!({ "action": "list" })).await;
-    assert_ne!(list_ok["isError"], true);
+        "agent_bridge_guide",
+    ] {
+        let result = mcp(&c, &base, retired, json!({})).await;
+        assert_eq!(result["isError"], true, "{retired}");
+        assert!(mcp_text(&result).contains("Unknown tool"), "{retired}");
+    }
 
     // 3. Missing target candidate list only includes live sessions in caller's exact identity.
     register_client(&c, &base, "client-claude-ns1", "claude", "sid-ns1-12345678", "ns1").await;

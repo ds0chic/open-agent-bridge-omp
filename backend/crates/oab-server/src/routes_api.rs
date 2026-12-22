@@ -227,7 +227,7 @@ async fn handle_wake_session(
         )
             .into_response();
     }
-    match state.wake_session(req, None).await {
+    match state.wake_session(req).await {
         Ok(answer) => Json(answer).into_response(),
         Err((status, reason)) => (status, Json(json!({"error":reason}))).into_response(),
     }

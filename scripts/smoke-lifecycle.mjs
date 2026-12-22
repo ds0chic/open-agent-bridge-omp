@@ -101,7 +101,6 @@ try {
   assert.deepEqual(listed("active"), []);
   const out = await rpc("find_sessions", {state:"sleeping",view:"pick"});
   assert.equal(JSON.parse(out.content[0].text)[0].agentId, ids[0]);
-  assert.equal((await rpc("send", {target:ids[0],message:"never",autoHeal:true})).isError, true);
   assert.equal(cli("wake",ids[0]).changed, true);
   assert.equal(cli("wake",ids[0]).changed, false);
   assert.deepEqual(listed("active"), [ids[0]]);
@@ -109,11 +108,11 @@ try {
   assert(!(await rpc("send",{target:ids[0],message:"explicit"})).isError);
   await until(() => messages.some(m => m.type === "channel.message"));
   assert.deepEqual(messages.filter(m => m.type === "channel.message").map(m => m.data.content), ["explicit"]);
-  assert(!(await rpc("wake_session",{target:ids[1]})).isError);
+  assert.equal(cli("wake",ids[1]).changed, true);
   assert.deepEqual(listed("active").sort(), ids);
   ws.close();
   await until(async () => (await (await req("/agents?identity=smoke")).json()).length === 0);
-  assert.equal((await rpc("wake_session",{target:ids[1]})).isError, true);
+  assert.throws(() => cli("wake",ids[1]));
   assert.deepEqual(cli("discover","--json"), []);
   console.log("PASS: isolated oab-server + real oab CLI + MCP + synthetic multi-session WS; no native client");
 } finally {

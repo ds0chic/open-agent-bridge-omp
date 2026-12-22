@@ -133,19 +133,13 @@ async fn idle_policy_real_registry_to_mcp_wake_to_direct_delivery() {
             "{target}"
         );
     }
-    let denied = mcp(
-        &c,
-        &base,
-        "wake_session",
-        json!({"identity":"other","target":AID}),
-    )
-    .await;
-    assert_eq!(denied["isError"], true);
     for args in [
+        json!({"identity":"other","target":AID}),
         json!({"target":AID,"identity":ID,"all":true}),
         json!({"target":AID,"identity":ID,"command":"no"}),
     ] {
-        assert_eq!(mcp(&c, &base, "wake_session", args).await["isError"], true);
+        let denied = c.post(format!("{base}/api/v1/sessions/wake")).json(&args).send().await.unwrap();
+        assert!(denied.status().is_client_error(), "{args}");
     }
     let routed = c
         .post(format!("{base}/api/v1/sessions/wake"))
@@ -158,24 +152,7 @@ async fn idle_policy_real_registry_to_mcp_wake_to_direct_delivery() {
     let actor = "client-codex-caller";
     register(&c, &base, actor, "codex", "fresh-dispatcher", ID).await;
     let _other_ws = client_ws(&base, &[actor]).await;
-    let call = |id: &str| {
-        c.post(format!("{base}/mcp"))
-        .header("x-oab-agent-id",id)
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wake_session","arguments":{"target":AID,"identity":ID}}}))
-    };
-    let denied: Value = call("unregistered")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    let result: Value = call(actor).send().await.unwrap().json().await.unwrap();
-    assert!(
-        mcp_text(&result["result"]).contains("Routing reactivated"),
-        "{result}"
-    );
+    assert_eq!(wake(&c, &base, AID).await, json!({"ok":true,"changed":true,"agentId":AID}));
     let repeated = wake(&c, &base, AID).await;
     assert_eq!(repeated, json!({"ok":true,"changed":false,"agentId":AID}));
     assert!(filtered(&c, &base, "sleeping").await.is_empty());

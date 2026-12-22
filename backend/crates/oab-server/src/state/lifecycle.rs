@@ -284,11 +284,10 @@ impl AppState {
     }
 
     /// The wire caller must already have been admitted as local. Namespace is a
-    /// filter, not authentication; a named MCP caller cannot cross its namespace.
+    /// filter, not authentication.
     pub(crate) async fn wake_session(
         &self,
         req: WakeRequest,
-        caller: Option<&str>,
     ) -> Result<WakeResponse, (StatusCode, String)> {
         let target = req.target.as_str();
         let identity = req.identity.as_deref().unwrap_or("global");
@@ -365,16 +364,6 @@ impl AppState {
             }
             now.saturating_sub(entry.last_heartbeat) <= 60_000 && ws.get(id).is_some_and(open)
         };
-        if caller.is_some_and(|id| {
-            !agents
-                .get(id)
-                .is_some_and(|e| e.registration.url != SURROGATE_URL && live(e))
-        }) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "The named MCP caller must be connected in the same identity.".into(),
-            ));
-        }
         let entry = agents
             .get_mut(target)
             .filter(|e| {

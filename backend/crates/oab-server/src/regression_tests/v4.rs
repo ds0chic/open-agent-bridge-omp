@@ -190,7 +190,7 @@ async fn exact_intent_receipt_and_branch_witness_are_idempotent_through_successo
 }
 
 #[tokio::test]
-async fn lost_reply_and_forwarded_client_session_do_not_redispatch() {
+async fn lost_reply_and_repeated_send_by_session_id_do_not_redispatch() {
     let (base, state, _dir) = server().await;
     let c = http();
     let (mut aw, a) = omp(&base, "sender", 17).await;
@@ -201,7 +201,7 @@ async fn lost_reply_and_forwarded_client_session_do_not_redispatch() {
             &c,
             &base,
             &a,
-            "message_client_session",
+            "send",
             args.clone(),
             "q-key",
         )

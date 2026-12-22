@@ -90,39 +90,13 @@ async fn setup_refuses_when_sibling_oab_binary_is_missing_without_writing_config
 }
 
 #[tokio::test]
-async fn setup_over_http_mcp_writes_claude_config_with_sibling_cli() {
+async fn setup_over_http_writes_claude_config_with_sibling_cli() {
     let root = tempfile::tempdir().unwrap();
     let (mut server, base, _) = start_server(&root, true);
     let client = Client::new();
     wait_ready(&mut server, &base, &client).await;
     let project = root.path().join("project");
     fs::create_dir_all(&project).unwrap();
-
-    let response: serde_json::Value = client
-        .post(format!("{base}/mcp"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "manage_connectors",
-                "arguments": {
-                    "action": "setup",
-                    "harness": "claude",
-                    "projectPath": project.to_string_lossy()
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(response["result"]["isError"], true, "{response}");
-    let text = response["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(text.contains("oab setup claude"), "{response}");
-    assert!(!project.join(".mcp.json").exists());
 
     let rest = client
         .post(format!("{base}/api/v1/harnesses/claude/setup"))

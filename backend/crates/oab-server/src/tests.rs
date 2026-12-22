@@ -289,7 +289,7 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    // 3. Test hub_status & manage_connectors(list + setup) via HTTP MCP
+    // 3. Test hub_status via HTTP MCP and the harness list
     let status_res = mcp_call(&client, &base, "hub_status", json!({})).await;
     assert_eq!(status_res["isError"], Value::Null);
     assert!(status_res["content"][0]["text"]
@@ -297,8 +297,7 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .unwrap()
         .contains("online=2"));
 
-    let list_conn = mcp_call(&client, &base, "manage_connectors", json!({ "action": "list" })).await;
-    let conn_text = list_conn["content"][0]["text"].as_str().unwrap();
+    let conn_text = client.get(format!("{base}/api/v1/harnesses")).send().await.unwrap().text().await.unwrap();
     assert!(conn_text.contains("http-mcp"));
     assert!(conn_text.contains("antigravity"));
 
@@ -405,15 +404,12 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .unwrap()
         .contains("client-claude-code-aaaa1111"));
 
-    // 7. Archive and revive conversation via HTTP MCP (`channel_clear` + `channel_inbox`)
-    let clear = mcp_call(
-        &client,
-        &base,
-        "channel_clear",
-        json!({ "conversationId": "conv-inbound-1" }),
-    )
-    .await;
-    assert_eq!(clear["isError"], Value::Null);
+    // 7. Archive and revive conversation via HTTP MCP (REST) and read it with `channel_inbox`
+    let archive = async |action: &str| {
+        let url = format!("{base}/api/v1/conversations/conv-inbound-1/{action}");
+        client.post(url).send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(archive("suppress").await, 200);
 
     let archived_inbox = mcp_call(
         &client,
@@ -427,14 +423,7 @@ async fn http_mcp_and_rest_api_full_ui_parity_workflow() {
         .unwrap()
         .contains("conv-inbound-1"));
 
-    let revive = mcp_call(
-        &client,
-        &base,
-        "channel_clear",
-        json!({ "conversationId": "conv-inbound-1", "revive": true }),
-    )
-    .await;
-    assert_eq!(revive["isError"], Value::Null);
+    assert_eq!(archive("revive").await, 200);
 
     // 8. Test heal_session with gc=true and manage_session remove
     let heal_res = mcp_call(&client, &base, "heal_session", json!({ "all": true, "gc": true })).await;

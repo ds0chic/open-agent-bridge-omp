@@ -532,7 +532,7 @@ export default function openAgentBridge(pi: Extension): void {
     if (runningTools >= 32) return toolError("OMP bridge tool queue is full.");
     runningTools++;
     let submitted = false;
-    const writesMessage = ["send", "reply", "message_client_session"].includes(tool);
+    const writesMessage = tool === "send" || tool === "reply";
     try {
       const life = AbortSignal.any([bound.life.signal, ...(caller ? [caller] : []), AbortSignal.timeout(35_000)]);
       const wait = AbortSignal.any([life, AbortSignal.timeout(4000)]);

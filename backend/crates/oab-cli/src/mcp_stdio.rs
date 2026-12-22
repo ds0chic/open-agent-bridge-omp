@@ -364,7 +364,7 @@ impl BridgeRuntime {
         args: &Value,
     ) -> Result<(Option<String>, Option<String>), &'static str> {
         let explicit = args.get("fromAgentId").or_else(|| {
-            if matches!(tool_name, "session_info" | "channel_inbox") {
+            if tool_name == "channel_inbox" {
                 args.get("agentId")
             } else {
                 None
@@ -416,14 +416,7 @@ impl BridgeRuntime {
                 let (aid, bound) = sessions.iter().next().expect("one binding");
                 return Ok((Some(aid.clone()), name_for(Some(bound))));
             }
-            let requires_caller = matches!(
-                tool_name,
-                "send"
-                    | "reply"
-                    | "message_client_session"
-                    | "wake_session"
-                    | "session_info"
-            ) || (tool_name == "channel_inbox" && sessions.len() > 1)
+            let requires_caller = matches!(tool_name, "send" | "reply") || (tool_name == "channel_inbox" && sessions.len() > 1)
                 || (tool_name == "manage_session"
                     && args.get("target").and_then(Value::as_str).is_none());
             return if !requires_caller {
@@ -486,9 +479,7 @@ impl BridgeRuntime {
             Ok(caller) => caller,
             Err(reason) => return mcp_caller_error(reason),
         };
-        if caller_id.is_none()
-            && (name == "wake_session" || (self.driver().is_some() && submission(name)))
-        {
+        if caller_id.is_none() && self.driver().is_some() && submission(name) {
             return mcp_caller_error("This operation requires a live, unambiguous caller.");
         }
         let Some(obj) = args.as_object_mut() else {
@@ -594,15 +585,12 @@ impl BridgeRuntime {
 }
 
 fn submission(name: &str) -> bool {
-    matches!(
-        name,
-        "send" | "message_client_session" | "reply" | "resend_message"
-    )
+    matches!(name, "send" | "reply" | "resend_message")
 }
 
 fn request_envelope(name: &str, args: Value, meta: Option<&Value>) -> Result<Value, &'static str> {
     let mut params = json!({"name": name, "arguments": args});
-    if matches!(name, "send" | "message_client_session" | "reply") {
+    if matches!(name, "send" | "reply") {
         let key = match meta.and_then(|m| m.get("clientMessageId")) {
             None => Uuid::new_v4().to_string(),
             Some(Value::String(key)) if valid_native_id(key) => key.clone(),
@@ -819,15 +807,7 @@ fn stdio_mcp_tool_definitions() -> Vec<Value> {
     for tool in &mut definitions {
         if matches!(
             tool["name"].as_str(),
-            Some(
-                "send"
-                    | "reply"
-                    | "message_client_session"
-                    | "wake_session"
-                    | "session_info"
-                    | "channel_inbox"
-                    | "manage_session"
-            )
+            Some("send" | "reply" | "channel_inbox" | "manage_session")
         ) {
             tool["inputSchema"]["properties"]["fromAgentId"] = json!({
                 "type": "string",
@@ -876,7 +856,7 @@ mod stdio_fix_tests {
         let mut route = (*tests::routes()).clone();
         route.sessions.remove("b");
         rt.bindings.send_replace(Arc::new(route));
-        let params = json!({"name":"session_info","arguments":{}});
+        let params = json!({"name":"manage_session","arguments":{}});
         let mut pending = Box::pin(rt.call_tool(&params));
         assert!(futures_util::poll!(&mut pending).is_pending());
 
