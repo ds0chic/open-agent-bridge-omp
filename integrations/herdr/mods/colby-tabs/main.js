@@ -94,7 +94,7 @@ export default class Tabs extends View {
   hidden() {
     const off = this.scroll.offset().x, view = this.scroll.viewport_size().width;
     const left = [], right = [];
-    if (view <= 0) return { left, right };
+    if (view <= 0) return this.edges;
     // Bodies start after the strip's end spacer. The active slot's feet hang over its
     // neighbours: they are in its reported width, but take no room in the strip.
     let x = this.compact ? 0 : FOOT;
@@ -279,7 +279,11 @@ export default class Tabs extends View {
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
-    const narrowTab = tabWidth < 145;
+    // Both counts take up to 76 px beside the strip. The active tab leaves it whether they show or
+    // not, so they never push its end out; a row too short for that has no counts.
+    const counts = tabWidth >= 145 + 76;
+    const activeWidth = counts && shown.length > 1 ? tabWidth - 76 : tabWidth;
+    const narrowTab = activeWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, icon, label, action, round = false, size = round ? 22 : 28, danger = false) => div().id(id).size(size).flex_none().flex().items_center().justify_center()
@@ -301,7 +305,7 @@ export default class Tabs extends View {
       const squeeze = c.active && narrowTab;
       const tab = h_flex().id(`tab-${c.id}`).relative().h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.active, el => el.font_medium()
-          .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
+          .when(Number.isFinite(activeWidth), tab => tab.max_w(Math.max(0, activeWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .child(div().id(`tab-on-${c.id}`).absolute().inset_0().rounded_t(9).bg(sheetColor ?? t.background)
           .opacity(c.active ? 1 : 0).transition("opacity", EASE))
@@ -353,7 +357,7 @@ export default class Tabs extends View {
     }
     const shape = `${[...ids]}|${selected}|${this.rowWidth}|${compact}`;
     if (shape !== this.shape) { this.shape = shape; this.measure(cx); }
-    const hiddenLeft = this.edges.left.filter(id => ids.has(id)), hiddenRight = this.edges.right.filter(id => ids.has(id));
+    const [hiddenLeft, hiddenRight] = [this.edges.left, this.edges.right].map(edge => counts ? edge.filter(id => ids.has(id)) : []);
     // How many tabs are off that side; a click lists them.
     const more = (side, hidden) => div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center().when(side === "left", el => el.mr(4)).when(side === "right", el => el.ml(4).mr(6))
       .child(h_flex().id(`more-${side}`).h(22).px(7).items_center().rounded(11).text_size(11.5).font_medium()
