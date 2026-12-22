@@ -12,12 +12,12 @@ test("a repeated frame after an ACK outage starts one native turn and lands one 
 	const agent = fakeAgent("sess-replay", { followup: () => {} });
 	const host = await startHost({ agents: [agent] });
 	try {
-		host.hub.failAcks = true;
+		host.hub.fault = () => 503;
 		const message = host.hub.deliver({ toAgentId: "sess-replay", content: "deliver once" });
 		await waitFor(() => host.hub.ackAttempts >= 1, { label: "failed ack attempt" });
 		assert.equal(agent.calls.length, 1);
 
-		host.hub.failAcks = false;
+		host.hub.fault = undefined;
 		host.hub.redeliver(message);
 		await waitFor(() => host.hub.acksFor(message.messageId).length > 0, { label: "accepted after ACK path recovers" });
 		await sleep(100);
@@ -33,14 +33,14 @@ test("a lost ACK is reported after a socket reconnect without repeating the nati
 	const agent = fakeAgent("sess-reconnect", { followup: () => {} });
 	const host = await startHost({ agents: [agent] });
 	try {
-		host.hub.failAcks = true;
+		host.hub.fault = () => 503;
 		const message = host.hub.deliver({ toAgentId: "sess-reconnect", content: "survive the reconnect" });
 		await waitFor(() => host.hub.ackAttempts >= 1, { label: "failed ack attempt" });
 
 		// The hub loses the socket (process/network drop); the plugin reconnects
 		// and reports the receipt under its new session token.
 		host.hub.dropConnections();
-		host.hub.failAcks = false;
+		host.hub.fault = undefined;
 		await waitFor(() => host.hub.acksFor(message.messageId).length > 0, { label: "receipt after reconnect", timeout: 5_000 });
 
 		assert.equal(host.hub.hellos.length, 2);

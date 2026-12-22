@@ -5,20 +5,29 @@
 // methods (`followup`/`steer`/`inject`). The plugin, its HTTP and its WebSocket
 // are the real production code, against the in-memory Hub of `rust-hub.js`.
 
+import { randomInt } from "node:crypto";
+import { createServer } from "node:net";
 import { apply } from "../lib/plugin.js";
 import { startRustHub } from "./rust-hub.js";
 
-export function waitFor(predicate, { timeout = 4_000, interval = 20, label = "condition" } = {}) {
-	return new Promise((resolve, reject) => {
-		const deadline = Date.now() + timeout;
-		const tick = () => {
-			const value = predicate();
-			if (value) return resolve(value);
-			if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${label}`));
-			setTimeout(tick, interval);
-		};
-		tick();
-	});
+export async function waitFor(predicate, { timeout = 4_000, interval = 20, label = "condition" } = {}) {
+	for (const deadline = Date.now() + timeout; ; await sleep(interval)) {
+		const value = await predicate();
+		if (value) return value;
+		if (Date.now() > deadline) throw new Error(`timed out waiting for ${typeof label === "function" ? label() : label}`);
+	}
+}
+
+/** A free port that a later owner can bind. It lies below the range from which
+ *  systems hand out ports, so a test running in parallel is not given it too. */
+export async function freePort() {
+	for (;;) {
+		const port = randomInt(20_000, 32_000);
+		const server = createServer();
+		const free = await new Promise((resolve) => server.once("error", () => resolve(false)).listen(port, "127.0.0.1", () => resolve(true)));
+		await new Promise((resolve) => server.close(resolve));
+		if (free) return port;
+	}
 }
 
 export function sleep(ms) {
@@ -57,7 +66,7 @@ export function fakeAgent(id, { status = "idle", followup, steer, inject, whenId
 /**
  * Fake plugin context. `inject` is implemented so the real settings installer
  * runs and adopts `config`; `__configure` stores a new section, as a user edit
- * would. No production code reads test-only fields.
+ * would, and `__emit` raises a host event. No production code reads test-only fields.
  */
 export function fakeCtx(agents, config, { settings = false } = {}) {
 	const tools = [];
@@ -65,6 +74,7 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 	const warnings = [];
 	const live = new Map(agents.map((agent) => [String(agent.id), agent]));
 	const resumes = [];
+	const listeners = new Map();
 	const ctx = {
 		tools: { register: (tool) => tools.push(tool) },
 		agents: {
@@ -78,7 +88,7 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 			},
 		},
 		get: () => undefined,
-		on: () => {},
+		on: (event, listener) => listeners.set(event, listener),
 		fiber: {}, // the settings installer reads its state on every change
 		effect: (fn) => effects.push(fn),
 		logger: {
@@ -110,6 +120,7 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 		__warnings: warnings,
 		__resumes: resumes,
 		__live: live,
+		__emit: (event) => listeners.get(event)?.(),
 	};
 	return ctx;
 }

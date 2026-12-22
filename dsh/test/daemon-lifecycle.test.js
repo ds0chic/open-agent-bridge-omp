@@ -2,7 +2,7 @@ import "../test-support/isolation.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { createConnection, createServer } from "node:net";
+import { createConnection } from "node:net";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -27,19 +27,11 @@ const hooks = registerHooks({
 		return { shortCircuit: true, url: "data:text/javascript,export const spawn = (...args) => globalThis.__oabTestSpawn(...args);" };
 	},
 });
-const { apply, configFor, disposePlugin, fakeAgent, fakeCtx, sleep, startRustHub, waitFor } = await import("../test-support/host-harness.js");
+const { apply, configFor, disposePlugin, fakeAgent, fakeCtx, freePort, sleep, startRustHub, waitFor } = await import("../test-support/host-harness.js");
 hooks.deregister();
 
 test.beforeEach(() => { spawned.length = 0; });
 test.afterEach(() => { for (const { child } of spawned) child.kill("SIGKILL"); });
-
-async function freePort() {
-	const server = createServer();
-	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-	const { port } = server.address();
-	await new Promise((resolve) => server.close(resolve));
-	return port;
-}
 
 function listening(port) {
 	const { promise, resolve } = Promise.withResolvers();

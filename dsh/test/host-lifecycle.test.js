@@ -1,21 +1,12 @@
 import "../test-support/isolation.js";
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import test from "node:test";
-import { apply, configFor, disposePlugin, fakeAgent, fakeCtx, sleep, startRustHub, waitFor } from "../test-support/host-harness.js";
+import { apply, configFor, disposePlugin, fakeAgent, fakeCtx, freePort, sleep, startRustHub, waitFor } from "../test-support/host-harness.js";
 
 // D: the plugin starts while the hub is down, and the hub appears later (well
 // past the initial fast retries). It must keep retrying without a restart.
 // Disposal must cancel that retrying, so a hub that appears after shutdown is
 // never attached (no resurrection).
-
-async function freePort() {
-	const server = createServer();
-	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-	const { port } = server.address();
-	await new Promise((resolve) => server.close(resolve));
-	return port;
-}
 
 function mount(port, agents = []) {
 	const ctx = fakeCtx(agents, configFor({ url: `http://127.0.0.1:${port}` }), { settings: true });
@@ -78,13 +69,13 @@ test("disposal stops ACK work: a restored ACK path sees no late accepted receipt
 	const ctx = mount(hub.port, [agent]);
 	try {
 		await waitFor(hub.ready, { label: "plugin handshake", timeout: 5_000 });
-		hub.failAcks = true;
+		hub.fault = () => 503;
 		const { messageId } = hub.deliver({ toAgentId: "sess-shutdown", content: "no late ack" });
 		await waitFor(() => hub.ackAttempts >= 1, { label: "failed ack attempt" });
 		assert.equal(agent.calls.length, 1);
 
 		await disposePlugin(ctx);
-		hub.failAcks = false;
+		hub.fault = undefined;
 		await sleep(1_200); // past the first ACK retry delay
 		assert.deepEqual(hub.acksFor(messageId), [], "a disposed plugin wrote a late accepted receipt");
 	} finally {
