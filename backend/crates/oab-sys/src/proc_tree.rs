@@ -243,6 +243,36 @@ impl ProcessSnapshot {
     }
 }
 
+/// Keep the handles this process was started with out of its own children.
+/// Windows hands every inheritable handle to every child, so one that outlives
+/// us (the Hub, the panel) kept the pipe of whoever reads our output open:
+/// `$x = oab up` never returned. A shell in between passes its own pipe down
+/// under an unknown number, hence all handles and not only the standard three.
+/// Call once at startup. Stdio chosen for a child is duplicated by std later.
+pub fn keep_inherited_handles_private() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{GetHandleInformation, SetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let (mut open, mut flags) = (0, 0);
+        GetProcessHandleCount(GetCurrentProcess(), &mut open);
+        // Handle values are multiples of four, and inherited ones keep the
+        // value they had in the parent. Stop once every open one was seen.
+        for value in (4..=0x4_0000_usize).step_by(4) {
+            if open == 0 {
+                break;
+            }
+            let handle = value as *mut std::ffi::c_void;
+            if GetHandleInformation(handle, &mut flags) != 0 {
+                open -= 1;
+                if flags & HANDLE_FLAG_INHERIT != 0 {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn find_windows_process_entry<T>(
     mut visit: impl FnMut(&windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W) -> Option<T>,
@@ -421,6 +451,40 @@ pub fn list_named_pipes() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[expect(clippy::zombie_processes, reason = "outliving its parent is the point")]
+    fn a_child_that_outlives_us_does_not_hold_our_callers_output() {
+        use std::process::{Command, Stdio};
+        const NAME: &str = "proc_tree::tests::a_child_that_outlives_us_does_not_hold_our_callers_output";
+        const STAGE: &str = "OAB_TEST_OUTLIVED";
+        let this_test = |stage: &str| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", NAME]).env(STAGE, stage);
+            command
+        };
+        let quiet = |command: &mut Command| {
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+        };
+        match std::env::var(STAGE).as_deref() {
+            // The caller's shell: its pipe reaches the next stage as a stray handle.
+            Ok("shell") => assert!(quiet(&mut this_test("oab")).wait().unwrap().success()),
+            Ok(_) => {
+                keep_inherited_handles_private();
+                // Children that should share our output still do.
+                assert!(Command::new("cmd").args(["/c", "echo", "shared-output"]).status().unwrap().success());
+                quiet(Command::new("ping").args(["-n", "30", "127.0.0.1"]));
+            }
+            Err(_) => for stage in ["oab", "shell"] {
+                let started = std::time::Instant::now();
+                let output = this_test(stage).output().unwrap();
+                assert!(output.status.success());
+                assert_eq!(String::from_utf8_lossy(&output.stdout).contains("shared-output"), stage == "oab");
+                assert!(started.elapsed().as_secs() < 15, "{stage}: the child kept our caller's pipe open");
+            },
+        }
+    }
 
     #[test]
     fn rc10_listener_is_bound_to_its_owning_process() {
