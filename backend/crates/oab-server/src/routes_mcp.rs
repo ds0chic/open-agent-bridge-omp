@@ -259,7 +259,10 @@ async fn submission_result(state: &AppState, submission: Submission) -> Value {
             } else {
                 format!("{count} broadcast copies recorded; {failed} dispatches did not confirm delivery. Check their IDs; do not repeat the broadcast.")
             };
-            for one in skipped {
+            if skipped.is_none() {
+                text.push_str("\nThis repeats an earlier broadcast; nothing new was sent. Recipients left out at that time are not listed again.");
+            }
+            for one in skipped.iter().flatten() {
                 text.push_str(&format!(
                     "\nSkipped {}: {}",
                     one["targetAgentId"].as_str().unwrap_or_default(),

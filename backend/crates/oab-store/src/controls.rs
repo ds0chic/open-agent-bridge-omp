@@ -226,6 +226,23 @@ impl BridgeStore {
             if !exists_in_identity {
                 return Ok(false);
             }
+            // Hubs before identities were enforced let two of them share one ID.
+            // The ID has one control row, and here it belongs to the other one.
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT identity FROM oab_conversation_controls WHERE conversation_id = ?1",
+                    [conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing_identity) = owner {
+                return Err(ConversationIdentityConflict {
+                    conversation_id: conversation_id.to_owned(),
+                    existing_identity,
+                    requested_identity: identity.to_owned(),
+                }
+                .into());
+            }
             tx.execute(
                 "INSERT INTO oab_conversation_controls
                  (conversation_id, identity, paused, pause_reason, updated_at)
@@ -257,15 +274,22 @@ impl BridgeStore {
 
     /// A new task starts as an ordinary conversation: asking back needs
     /// `multiTurn` again, earlier turns no longer count, and a limit pause ends.
-    pub fn restart_conversation_turns(&self, conversation_id: &str, identity: &str) -> Result<()> {
+    /// Returns whether this call ended one.
+    pub fn restart_conversation_turns(&self, conversation_id: &str, identity: &str) -> Result<bool> {
         self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE oab_conversation_controls
-                 SET multi_turn = 0, turn_count = 0, paused = 0, pause_reason = NULL, updated_at = ?3
-                 WHERE conversation_id = ?1 AND identity = ?2 AND (paused = 0 OR pause_reason = ?4)",
-                params![conversation_id, identity, now_ms(), LIMIT],
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let lifted = tx.execute(
+                "UPDATE oab_conversation_controls SET paused = 0, pause_reason = NULL
+                 WHERE conversation_id = ?1 AND identity = ?2 AND paused = 1 AND pause_reason = ?3",
+                params![conversation_id, identity, LIMIT],
+            )? == 1;
+            tx.execute(
+                "UPDATE oab_conversation_controls SET multi_turn = 0, turn_count = 0, updated_at = ?3
+                 WHERE conversation_id = ?1 AND identity = ?2 AND paused = 0",
+                params![conversation_id, identity, now_ms()],
             )?;
-            Ok(())
+            tx.commit()?;
+            Ok(lifted)
         })
     }
 
@@ -318,7 +342,7 @@ mod tests {
         store.increment_conversation_turn("c1", "ns1").unwrap();
         store.upsert_conversation_control("c1", "ns1", true, 1).unwrap();
         assert!(!store.pause_conversation_at_limit("c1", "ns1", 1).unwrap());
-        store.restart_conversation_turns("c1", "ns1").unwrap();
+        assert!(!store.restart_conversation_turns("c1", "ns1").unwrap());
         assert!(get().paused && get().pause_reason.as_deref() == Some(PERSON));
         let refused = store.open_conversation_control("c1", "ns1").unwrap_err();
         assert!(refused.is::<ConversationPaused>());
@@ -331,7 +355,8 @@ mod tests {
         assert!(store.pause_conversation_at_limit("c1", "ns1", 1).unwrap());
         assert_eq!(get().pause_reason.as_deref(), Some(LIMIT));
         assert!(store.open_conversation_control("c1", "ns1").is_ok());
-        store.restart_conversation_turns("c1", "ns1").unwrap();
+        assert!(store.restart_conversation_turns("c1", "ns1").unwrap());
+        assert!(!store.restart_conversation_turns("c1", "ns1").unwrap(), "already open");
         assert_eq!(get(), ConversationControlView { max_turns: 1, ..Default::default() });
 
         // Existing message conversation without control row can be paused in its own identity
@@ -360,6 +385,16 @@ mod tests {
         let c2 = store.get_conversation_control("c2", "ns1").unwrap().unwrap();
         assert!(c2.paused);
         assert!(!c2.multi_turn);
+
+        // An old database can hold one ID in two identities. Only one can have the pause.
+        store
+            .exec_raw_batch("INSERT INTO channel_messages SELECT 'm3', conversation_id, 2, json_set(payload_json,'$.identity','ns2','$.messageId','m3') FROM channel_messages WHERE message_id='m2'")
+            .unwrap();
+        for paused in [true, false] {
+            let refused = store.set_conversation_paused("c2", "ns2", paused).unwrap_err();
+            assert!(refused.is::<ConversationIdentityConflict>(), "{refused:#}");
+        }
+        assert!(store.get_conversation_control("c2", "ns1").unwrap().unwrap().paused);
     }
 
     #[test]

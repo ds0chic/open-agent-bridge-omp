@@ -588,12 +588,13 @@ async fn keyed_broadcast_retries_the_result_not_a_changed_audience() {
     let (mut two, _) = omp(&base, "two", 2).await;
     let req = json!({"identity":ID,"broadcast":true,"message":"original audience","clientMessageId":"fan"});
     let path = format!("{base}/api/v1/send");
-    let (code, body) = post_status(&c, path.clone(), req.clone()).await;
+    let (code, mut body) = post_status(&c, path.clone(), req.clone()).await;
     assert_eq!(code, 201, "{body}");
     assert_eq!(body["sentCount"], 2);
     wait(&mut one, "channel.message").await;
     wait(&mut two, "channel.message").await;
     let (mut late, _) = omp(&base, "late", 2).await;
+    body["replayed"] = json!(true);
     assert_eq!(post_status(&c, path, req).await, (code, body));
     for ws in [&mut one, &mut two, &mut late] {
         assert!(channel_frames(ws, Duration::from_millis(75))

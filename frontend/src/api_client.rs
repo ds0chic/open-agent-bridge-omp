@@ -44,6 +44,9 @@ pub struct SubmissionReceipt {
     /// Broadcast targets left out, for example because their conversation is paused.
     #[serde(default)]
     pub skipped: Vec<Value>,
+    /// The Hub had this broadcast already. It no longer knows who was left out.
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1402,6 +1405,10 @@ mod tests {
                 json!({"ok":true,"broadcast":true,"sentCount":3,"failedCount":1,
                     "skipped":[{"targetAgentId":"a","conversationId":"p","error":"Conversation p is paused"}]}).to_string(),
             ),
+            (
+                "201 Created",
+                json!({"ok":true,"broadcast":true,"sentCount":3,"replayed":true}).to_string(),
+            ),
             ("500 Internal Server Error", "archive unavailable".into()),
         ])
         .await;
@@ -1437,12 +1444,14 @@ mod tests {
         let bc_key = st.draft_key(&WorkspaceTarget::Broadcast);
         st.drafts.insert(bc_key.clone(), "text".into());
         st.apply_update(
-            crate::delivery::submit(&client, "team", broadcast, None, bc_key.clone()).await,
+            crate::delivery::submit(&client, "team", broadcast.clone(), None, bc_key.clone()).await,
         );
         assert!(st.drafts.contains_key(&bc_key));
         assert_eq!(st.broadcast_history[0].failed_count, 1);
         let note = &st.toast_queue.last().unwrap().message;
         assert!(note.contains("另有 1 个会话未发送") && note.contains("is paused"), "{note}");
+        let repeated = crate::delivery::submit(&client, "team", broadcast, None, bc_key.clone()).await;
+        assert!(matches!(&repeated, crate::state::UiUpdate::SendRecorded { message, .. } if message.contains("本次没有重发")));
         st.switch_backend("http://other-hub".into());
         assert!(!st
             .drafts
@@ -1464,7 +1473,7 @@ mod tests {
         let seen = hub.await.unwrap();
         assert!(seen[0].contains("/send?includeReceipt=true"));
         assert!(seen[1].contains("/reply?includeReceipt=true"));
-        assert!(seen[3].contains("/c/revive?identity=team"));
+        assert!(seen[4].contains("/c/revive?identity=team"));
     }
 
     #[tokio::test]

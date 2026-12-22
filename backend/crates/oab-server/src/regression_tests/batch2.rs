@@ -716,6 +716,12 @@ async fn a_persons_pause_stops_every_route_until_a_person_resumes() {
     assert_eq!((&sent["skipped"][0]["targetAgentId"], &sent["skipped"][0]["conversationId"]), (&json!(b), &json!(conv)));
     let text = mcp_text(&mcp(&c, &base, "send", json!({"identity": ID, "fromAgentId": a, "broadcast": true, "message": "m"})).await);
     assert!(text.contains("1 broadcast copies recorded") && text.contains(&format!("Skipped {b}: ")), "{text}");
+    // A repeat with the same key says that it is one, not that nobody was left out.
+    let once = json!({"broadcast": true, "clientMessageId": "once"});
+    let (_, first) = post("api/v1/send", once.clone()).await;
+    assert_eq!((first["skipped"].as_array().unwrap().len(), &first["replayed"]), (1, &Value::Null), "{first}");
+    let (_, again) = post("api/v1/send", once).await;
+    assert_eq!((&again["deliveries"], &again["skipped"], &again["replayed"]), (&first["deliveries"], &Value::Null, &json!(true)), "{again}");
     let theirs = sent["deliveries"][0]["message"]["conversationId"].as_str().unwrap();
     assert_eq!(act(theirs, "pause").await.0, 200);
     let (code, none) = post("api/v1/send", json!({"broadcast": true})).await;
@@ -780,13 +786,25 @@ async fn a_limit_pause_allows_a_resend_and_ends_with_a_broadcast() {
 
     seen.clear();
     drain(&mut seen);
-    seen.clear();
+    seen.retain(|e| e.starts_with("channel.conversation."));
+    assert_eq!(std::mem::take(&mut seen), ["channel.conversation.resumed"], "the broadcast lifted the pause");
+    assert_eq!(send(json!({"target": b})).await.0, 201);
+    drain(&mut seen);
+    seen.retain(|e| e.starts_with("channel.conversation."));
+    assert!(seen.is_empty(), "nothing left to lift: {seen:?}");
     for (action, code, event) in [("pause", 200, "paused"), ("resume", 200, "resumed")] {
         let url = format!("{base}/api/v1/conversations/{conv}/{action}?identity={ID}");
         assert_eq!(post_status(&c, url, json!({})).await.0, code);
         drain(&mut seen);
         assert_eq!(std::mem::take(&mut seen), [format!("channel.conversation.{event}")]);
     }
+    // An old database can hold one ID in two identities. The second one gets a clear refusal.
+    state.store.exec_raw_batch(&format!(
+        "INSERT INTO channel_messages SELECT 'twin', conversation_id, created_at, json_set(payload_json,'$.identity','twin') FROM channel_messages WHERE conversation_id='{conv}' LIMIT 1"
+    )).unwrap();
+    let (code, refused) = post_status(&c, format!("{base}/api/v1/conversations/{conv}/pause?identity=twin"), json!({})).await;
+    assert_eq!(code, 409, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains(&format!("belongs to identity `{ID}`")), "{refused}");
     // Without a control row the Hub still answers, or a client would take it for an old Hub.
     let (_, plain) = send(json!({"target": b, "conversationId": "conv-l-plain"})).await;
     assert_eq!(plain["message"]["conversationId"], "conv-l-plain");

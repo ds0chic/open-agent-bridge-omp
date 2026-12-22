@@ -121,9 +121,9 @@ impl AppState {
     pub(super) async fn broadcast_result(
         self: &Arc<Self>,
         saved: Vec<ChannelMessage>,
-        routes: Option<Vec<Route>>,
-        skipped: Vec<Value>,
+        created: Option<(Vec<Route>, Vec<Value>)>,
     ) -> Outcome {
+        let (routes, skipped) = created.unzip();
         let mut failed = 0;
         let mut deliveries = Vec::with_capacity(saved.len());
         for (i, msg) in saved.into_iter().enumerate() {
@@ -172,7 +172,7 @@ impl AppState {
                 .map_err(store_write_error)?;
             if let Some(messages) = messages {
                 return self
-                    .broadcast_result(messages, None, Vec::new())
+                    .broadcast_result(messages, None)
                     .await
                     .map(Some);
             }

@@ -118,7 +118,7 @@ oab conversations pause <conversationId>
 oab conversations resume <conversationId>
 ```
 
-`--identity`, `--profile` and `--backend-url` work as in the other commands. The panel and `POST /api/v1/conversations/{id}/pause` or `/resume` (`?identity=`) do the same. Both reset the turn count. An ID that this identity does not have is a 404.
+`--identity`, `--profile` and `--backend-url` work as in the other commands. The panel and `POST /api/v1/conversations/{id}/pause` or `/resume` (`?identity=`) do the same. Both reset the turn count. An ID that this identity does not have is a 404. An old database can hold one ID in two identities; only the identity that has the turn count and pause may change them, the other gets a 409.
 
 | Route | A person paused it | The turn limit paused it |
 | :--- | :--- | :--- |
@@ -129,12 +129,12 @@ oab conversations resume <conversationId>
 | `resend_message`, or a peer's retry | 409 | Allowed: it repeats a message that was already admitted. It does not count and the pause stays |
 | `POST /channel/messages` (V1) | 409 | Allowed, and the pause stays. V1 has no turns |
 
-- A broadcast response lists recipients that were left out in `skipped`, each with `targetAgentId`, `conversationId` and `error`. Without such recipients the field is absent. They are not in `sentCount`. If nobody is left, as with an explicit `conversationId` that is paused, the broadcast is a 409 and nothing is stored. Repeating a keyed broadcast returns its recorded copies; it does not send to the skipped ones later.
+- A broadcast response lists recipients that were left out in `skipped`, each with `targetAgentId`, `conversationId` and `error`. Without such recipients the field is absent. They are not in `sentCount`. If nobody is left, as with an explicit `conversationId` that is paused, the broadcast is a 409 and nothing is stored. Repeating a keyed broadcast returns its recorded copies with `"replayed": true` and without `skipped`: the Hub does not store who was left out, so only the first response says it. It does not send to them later.
 - The Hub checks the pause again in the transaction that stores the message or the new attempt. Once a pause is confirmed, nothing more is stored.
 - A pause does not recall a message that was stored before it. Its delivery and receipts continue, and it can still be read in the inbox. The Hub never redelivers by itself, not on a reconnect either. An exact retry of a keyed request still returns the original message.
-- A pause belongs to one Hub. A peer Hub learns of it from the 409.
+- A pause belongs to one Hub. A peer Hub learns of it from the 409. The resume command in that answer must be run on the device that has the pause.
 
-`GET /api/v1/conversations`, `/api/v1/conversations/{id}` and their `/channel` counterparts carry `control` with `paused`, `pauseReason` (`person` or `limit`), `multiTurn`, `maxTurns` and `turnCount`. Only Hubs before 2.5.0 leave `control` out. A pause without `pauseReason` comes from Hub 2.4.0 or older and counts as a person's. Event subscribers get `channel.conversation.paused` and `channel.conversation.resumed`.
+`GET /api/v1/conversations`, `/api/v1/conversations/{id}` and their `/channel` counterparts carry `control` with `paused`, `pauseReason` (`person` or `limit`), `multiTurn`, `maxTurns` and `turnCount`. Only Hubs before 2.5.0 leave `control` out. A pause without `pauseReason` comes from Hub 2.4.0 or older and counts as a person's. Event subscribers get `channel.conversation.paused` and `channel.conversation.resumed`, also when the turn limit pauses a conversation and a new task lifts that pause.
 
 ## DSH delivery
 

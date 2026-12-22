@@ -1,5 +1,5 @@
 use crate::state::submissions::client_key;
-use crate::state::AppState;
+use crate::state::{store_write_error, AppState};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -78,7 +78,7 @@ async fn handle_dsh_inbox(
         .await
     {
         Ok(messages) => Json(messages).into_response(),
-        Err(error) => internal(error),
+        Err(error) => store_error(error),
     }
 }
 
@@ -121,7 +121,7 @@ async fn mark_inbox_read(
         .await
     {
         Ok(marked) => Json(json!({ "marked": marked })).into_response(),
-        Err(error) => internal(error),
+        Err(error) => store_error(error),
     }
 }
 
@@ -178,7 +178,7 @@ async fn handle_status(
     let identity = q.identity.as_deref().unwrap_or("global");
     match state.status_snapshot(identity, q.include_sessions).await {
         Ok(status) => Json(status).into_response(),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -242,7 +242,7 @@ async fn handle_list_sessions(
         .await
     {
         Ok(s) => s,
-        Err(e) => return internal(e),
+        Err(e) => return store_error(e),
     };
     if let Some(wanted) = q.state {
         sessions.retain(|s| s.lifecycle.is_some_and(|l| l.state == wanted));
@@ -436,7 +436,7 @@ async fn handle_heal(State(state): State<Arc<AppState>>, Json(req): Json<HealReq
         .await
     {
         Ok(r) => r,
-        Err(e) => return internal(e),
+        Err(e) => return store_error(e),
     };
     if let Some(gc_rep) = gc_report {
         Json(json!({
@@ -466,12 +466,9 @@ async fn handle_gc(
     Json(state.run_gc(identity).await).into_response()
 }
 
-fn internal(e: anyhow::Error) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": e.to_string() })),
-    )
-        .into_response()
+fn store_error(e: anyhow::Error) -> Response {
+    let (code, error) = store_write_error(e);
+    (code, Json(json!({ "error": error }))).into_response()
 }
 
 fn not_found(what: &str) -> Response {
@@ -498,7 +495,7 @@ async fn handle_list_conversations(
         .await
     {
         Ok(list) => Json(list).into_response(),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -515,7 +512,7 @@ async fn handle_get_conversation(
     {
         Ok(Some(snap)) => Json(snap).into_response(),
         Ok(None) => not_found("Conversation not found"),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -531,7 +528,7 @@ async fn handle_suppress_conv(
     {
         Ok(true) => Json(json!({ "suppressed": true })).into_response(),
         Ok(false) => not_found("Conversation not found"),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -547,7 +544,7 @@ async fn handle_revive_conv(
     {
         Ok(true) => Json(json!({ "revived": true })).into_response(),
         Ok(false) => not_found("Conversation not suppressed"),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -560,7 +557,7 @@ async fn handle_pause_conv(
     match state.set_conversation_paused(&id, identity, true).await {
         Ok(true) => Json(json!({ "paused": true })).into_response(),
         Ok(false) => not_found("Conversation not found"),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -573,6 +570,6 @@ async fn handle_resume_conv(
     match state.set_conversation_paused(&id, identity, false).await {
         Ok(true) => Json(json!({ "resumed": true, "paused": false })).into_response(),
         Ok(false) => not_found("Conversation not found"),
-        Err(e) => internal(e),
+        Err(e) => store_error(e),
     }
 }

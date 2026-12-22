@@ -146,6 +146,9 @@ pub async fn submit(
                 return fail("广播未确认有效收件人，草稿已保留，请先核对记录。".into());
             }
             let skipped = match receipt.skipped.as_slice() {
+                _ if receipt.replayed => {
+                    "Hub 此前已记录这条广播，本次没有重发；当时如有未发送的会话，这里不再列出。".into()
+                }
                 [] => String::new(),
                 [first, ..] => format!(
                     "另有 {} 个会话未发送：{}",

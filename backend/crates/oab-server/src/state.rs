@@ -125,7 +125,8 @@ impl Turn {
 /// JSON by default and expose the immediate dispatch result only on request.
 pub(crate) enum Submission {
     Direct { body: Value, state: ChannelDeliveryState },
-    Broadcast { deliveries: Vec<Value>, failed: usize, skipped: Vec<Value> },
+    /// `skipped` is None for a repeated request: only the first answer has the list.
+    Broadcast { deliveries: Vec<Value>, failed: usize, skipped: Option<Vec<Value>> },
 }
 
 impl Submission {
@@ -186,8 +187,10 @@ impl Submission {
                     "ok": true, "broadcast": true,
                     "sentCount": deliveries.len(), "deliveries": deliveries
                 });
-                if !skipped.is_empty() {
-                    body["skipped"] = json!(skipped);
+                match skipped {
+                    Some(skipped) if skipped.is_empty() => {}
+                    Some(skipped) => body["skipped"] = json!(skipped),
+                    None => body["replayed"] = json!(true),
                 }
                 if include_receipt {
                     body["failedCount"] = json!(failed);
@@ -1734,9 +1737,13 @@ impl AppState {
         if turn == Turn::Send && !explicit {
             self.check_conv_rate_limit(identity, conv_id)?;
             let (cid, ident) = key();
-            self.db(move |db| db.restart_conversation_turns(&cid, &ident))
+            if self
+                .db(move |db| db.restart_conversation_turns(&cid, &ident))
                 .await
-                .map_err(store_write_error)?;
+                .map_err(store_write_error)?
+            {
+                self.publish_paused(conv_id, identity, false);
+            }
             return Ok(false);
         }
         // Any pause that is still on here comes from the limit.
@@ -1919,7 +1926,7 @@ impl AppState {
             let routes = messages.iter().map(|(_,route)|*route).collect::<Vec<_>>();
             let (saved, created) = self.db(move |s| s.create_broadcast_once(messages, request.as_ref()))
                 .await.map_err(store_write_error)?;
-            return self.broadcast_result(saved,created.then_some(routes),skipped).await;
+            return self.broadcast_result(saved,created.then_some((routes,skipped))).await;
         }
 
         let remote_pair = req
@@ -3557,18 +3564,34 @@ fn check_peer_message_sender(msg: &ChannelMessage, sender: &str) -> Result<(), (
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn a_peers_resume_command_names_its_device() {
+    let refused = |text: &str| classify_peer_deliver_err("node-b", 1, Ok((StatusCode::CONFLICT, text.into())));
+    let (_, _, detail, (_, error)) = refused(&oab_store::ConversationPaused { conversation_id: "c".into(), identity: "global".into() }.to_string());
+    for text in [detail, error] {
+        assert!(text.contains("`oab conversations resume c`") && text.ends_with("on the device of this peer, not here."), "{text}");
+    }
+    assert!(!refused("no such session").3 .1.contains("command"));
+}
+
 fn classify_peer_deliver_err(
     remote_peer_id: &str,
     attempt: u32,
     err: Result<(StatusCode, String), reqwest::Error>,
 ) -> (ChannelDeliveryState, Option<RefusalProof>, String, (StatusCode, String)) {
     match err {
-        Ok((status, peer_err)) if status.is_client_error() => (
-            ChannelDeliveryState::Failed,
-            Some(RefusalProof::NotQueued(attempt)),
-            format!("{PRE_NATIVE_FAILURE} remote peer rejected ({status}): {peer_err}"),
-            (status, format!("Peer `{remote_peer_id}` refused it: {peer_err}")),
-        ),
+        Ok((status, peer_err)) if status.is_client_error() => {
+            // The resume command of a pause works only where the pause is.
+            let place = if peer_err.contains("`oab ") { " Run that command on the device of this peer, not here." } else { "" };
+            let peer_err = peer_err + place;
+            (
+                ChannelDeliveryState::Failed,
+                Some(RefusalProof::NotQueued(attempt)),
+                format!("{PRE_NATIVE_FAILURE} remote peer rejected ({status}): {peer_err}"),
+                (status, format!("Peer `{remote_peer_id}` refused it: {peer_err}")),
+            )
+        }
         Ok((status, peer_err)) => (
             ChannelDeliveryState::Unknown,
             None,
