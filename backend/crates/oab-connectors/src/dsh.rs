@@ -33,7 +33,7 @@ impl HarnessConnector for DshConnector {
             display_name: "DeepSeek Harness (DSH)".into(),
             connector_mode: ConnectorMode::DirectWsPlugin,
             plain_mcp_supported: false,
-            plain_mcp_limitation: "DSH 窗口/网页客户端支持离线目录恢复 (agents.resume)，需要 Cordis 插件直连后端 WebSocket 接收 deliver 帧。".into(),
+            plain_mcp_limitation: "DSH 窗口/网页客户端需要 Cordis 插件直连后端 WebSocket 接收 deliver 帧。".into(),
             wake_mechanism: "Cordis 插件 (`dsh/`) 通过 WebSocket 连入后端 :4999/ws (`hello` / `catalog` / `deliver` / `ack`)。".into(),
             setup_command: "dsh plugin add <repo>/dsh".into(),
             installed: false, // A bundled plugin is not evidence of a host installation.

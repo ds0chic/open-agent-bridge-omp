@@ -33,7 +33,7 @@ function assertBackend(config) {
 	if (backend === "v2") return;
 	const reason = backend === "standalone" ? "was removed together with the Node dsh-bridge Hub" : "is not supported";
 	throw Object.assign(
-		new Error(`backend "${backend}" ${reason}. Delete the plugin's backend setting (or DSH_BRIDGE_BACKEND) to use the Rust OAB Hub`),
+		new Error(`backend "${backend}" ${reason}. Delete the "backend" key from the plugin's stored settings (the settings form no longer shows it) or unset DSH_BRIDGE_BACKEND to use the Rust OAB Hub`),
 		{ code: "UNSUPPORTED_BACKEND" },
 	);
 }

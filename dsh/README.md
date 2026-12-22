@@ -28,7 +28,7 @@ An explicit `registryUrl` overrides the environment. The plugin checks the produ
 
 ### Moving from the standalone Hub
 
-The Node `dsh-bridge` Hub, its CLI and its stdio MCP adapter were removed. A profile that still sets `backend: standalone` (or `DSH_BRIDGE_BACKEND=standalone`) stays disconnected and reports that error until the setting is deleted. `backend: v2` and `autoResumeOffline` are ignored.
+The Node `dsh-bridge` Hub, its CLI and its stdio MCP adapter were removed. A profile that still sets `backend: standalone` (or `DSH_BRIDGE_BACKEND=standalone`) stays disconnected and reports that error until the setting is deleted. The settings form no longer shows `backend`, so remove the key from the stored settings by hand. `backend: v2` and `autoResumeOffline` are ignored.
 
 - Point other MCP clients at the Rust Hub with `oab setup <client>` instead of `dsh-bridge mcp`.
 - The Rust Hub refuses offline recipients. It does not queue for them or resume an unloaded session.

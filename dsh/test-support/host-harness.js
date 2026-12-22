@@ -77,13 +77,7 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 				return { agent: resumed, dispose: async () => {} };
 			},
 		},
-		get: (key) =>
-			key === "sessionQuery"
-				? {
-						readSession: async (id) => ({ session: { header: { id } }, events: [] }),
-						listSessions: async () => [],
-					}
-				: undefined,
+		get: () => undefined,
 		on: () => {},
 		fiber: {}, // the settings installer reads its state on every change
 		effect: (fn) => effects.push(fn),
