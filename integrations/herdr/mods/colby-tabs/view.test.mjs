@@ -201,7 +201,7 @@ test("the counts match the tabs cut on each side at every offset, the active one
     for (let off = 0; off <= copy.scroll.max; off += 4) {
       const row = scrollTo(copy, off, options);
       assert.equal(copy.scroll.off, off);
-      assert.deepEqual(row.pills, wanted(row), `offset ${off}, active ${active}, compact ${compact}, zoom ${zoom}`);
+      assert.deepEqual(row.pills, compact ? [null, null] : wanted(row), `offset ${off}, active ${active}, compact ${compact}, zoom ${zoom}`);
       assert.equal(`${copy.view.edges.left}|${copy.view.edges.right}`, `${row.left}|${row.right}`);
     }
   }
@@ -217,8 +217,25 @@ test("the active tab is scrolled into view with its feet, and the row settles be
     const row = settle(copy, { room: 360 });
     const box = place(row.root, () => 100).boxes.find(b => b.slot === "abcdefgh"[active]);
     assert.ok(box.left >= copy.scroll.off && box.right <= copy.scroll.off + copy.scroll.view, `active ${active}, compact ${compact}`);
-    assert.deepEqual(row.pills, wanted(row));
+    assert.deepEqual(row.pills, compact ? [null, null] : wanted(row));
     assert.ok(row.left.length + row.right.length > 0);
+  }
+});
+
+test("the counts never push the active tab's end out, and a short row settles without them", async () => {
+  for (let row = 200; row <= 1300; row += 10) for (let active = 0; active < 7; active++) {
+    const copy = await open({ tabs: strip(7, active), buttons: true });
+    copy.render().handlers.on_size_change({ width: row }, copy.cx);
+    // What the row leaves for the strip: edges, window buttons, + and the power button, then the panels.
+    const free = row - (copy.render(), copy.view.compact ? 4 + 4 + 68 : 11 + 12 + 116) - 28 - 29;
+    const room = Math.max(0, free - (free >= 260 ? 150 : free >= 174 ? 64 : 0));
+    const id = "abcdefg"[active];
+    // A long title: the active tab is as wide as it may be.
+    const width = slot => slot === id ? Math.min(236, find(copy.view.render(copy.cx), `tab-${id}`).style.max_w[0]) : 120;
+    const done = settle(copy, { room, width, pill: 38 });
+    const box = place(done.root, width).boxes.find(b => b.slot === id);
+    assert.ok(box.size <= copy.scroll.view + 0.01 || !room, `row ${row}, active ${active}: ${box.size} in ${copy.scroll.view}`);
+    assert.ok(!done.left.includes(id) && !done.right.includes(id), `row ${row}, active ${active}`);
   }
 });
 
