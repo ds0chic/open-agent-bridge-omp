@@ -1,0 +1,147 @@
+name: Upgrade gate scratch
+on: {push: {branches: [ci/upgrade-gate-scratch]}}
+permissions: {contents: read}
+jobs:
+  gate:
+    # This is the real-process, headless gate. It deliberately does not claim
+    # that an interactive panel retained its HWND. Use the same verified inputs
+    # with scripts/v4_windows.py --headed on the separate desktop gate.
+    strategy: {fail-fast: false, matrix: {case: [good, no-inheritance-fix, version-mismatch, no-native-insertion]}}
+    runs-on: windows-latest
+    # Usually 6 minutes, 40 s of them the gate, whose steps have their own limits.
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gate
+          workspaces: |
+            backend
+            frontend
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check plugin package contracts
+        run: python -I -S -B scripts/test_plugin_packages.py
+      - name: Native adapter contract and pure parts of the gate
+        run: |
+          node --test connectors/omp/agent-bridge.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -S -B scripts/test_v4_gate.py
+      - if: matrix.case == 'no-inheritance-fix'
+        shell: bash
+        run: |
+          sed -i '/keep_inherited_handles_private();/d' backend/crates/oab-cli/src/lib.rs
+          git diff --stat --exit-code && exit 1 || true
+      - name: Build two different real Hubs from the same source and lock
+        run: |
+          cargo build --locked --manifest-path backend/Cargo.toml -p oab-cli -p oab-server --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item backend/target/debug/oab-server.exe backend/target/debug/server-A.exe
+          cargo rustc --locked --manifest-path backend/Cargo.toml -p oab-server --bin oab-server -- -C opt-level=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --manifest-path frontend/Cargo.toml --bin oab-panel
+      - if: matrix.case == 'version-mismatch'
+        shell: bash
+        run: |
+          sed -i -E 's/^(pub const SCHEMA_VERSION: u32 = )[0-9]+;/\177;/' backend/crates/oab-store/src/migration.rs
+          sed -i -E 's/^(pub const PROTOCOL: u32 = )[0-9]+;/\178;/' backend/crates/oab-sys/src/hub.rs
+          git diff | grep '^[+-]pub'
+      - if: matrix.case == 'no-native-insertion'
+        shell: bash
+        run: |
+          sed -i 's/if (id \&\& item.watching === watch) finish(item, "native_inserted", undefined, id);//' connectors/omp/agent-bridge.ts
+          git diff --stat --exit-code && exit 1 || true
+      - name: Verify official OMP 19.6.0 asset, then exercise dual-session upgrade and crash
+        env:
+          OAB_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}  # only for the API rate limit below
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP ('oab-verified-' + [guid]::NewGuid().ToString('N')))
+          try {
+            $repo = 'can1357/oh-my-pi'
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/v19.6.0" -UserAgent 'OAB-V4-CI' -Headers @{Authorization="Bearer $env:GH_TOKEN"}
+            Remove-Item Env:GH_TOKEN
+            $asset = @($release.assets | Where-Object name -CEQ 'omp-windows-x64.exe')
+            if ($release.tag_name -cne 'v19.6.0' -or $release.draft -or $release.prerelease -or $asset.Count -ne 1) {
+              throw 'Wrong OMP release or asset'
+            }
+            $asset = $asset[0]
+            $url = "https://github.com/$repo/releases/download/v19.6.0/omp-windows-x64.exe"
+            if ($asset.browser_download_url -cne $url -or $asset.digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+              throw 'Official asset URL or SHA-256 unavailable; do not run an unverified host'
+            }
+            $omp = Join-Path $dir.FullName 'omp-windows-x64.exe'
+            Invoke-WebRequest -Uri $url -OutFile $omp
+            $pins = @{}
+            foreach ($item in (@{
+              oab = 'backend/target/debug/oab.exe'
+              A = 'backend/target/debug/server-A.exe'
+              B = 'backend/target/debug/oab-server.exe'
+              panel = 'frontend/target/debug/oab-panel.exe'
+              extension = 'connectors/omp/agent-bridge.ts'
+              omp = $omp
+            }).GetEnumerator()) {
+              $file = Get-FileHash -LiteralPath $item.Value -Algorithm SHA256
+              $pins[$item.Key] = @{path=$file.Path; sha256=$file.Hash.ToLowerInvariant()}
+              Write-Host "$($item.Key) sha256=$($file.Hash)"
+            }
+            if ("sha256:$($pins.omp.sha256)" -cne $asset.digest -or (Get-Item $omp).Length -ne $asset.size) {
+              throw 'OMP asset failed integrity check'
+            }
+            $manifest = Join-Path $dir.FullName 'inputs.json'
+            $pins | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM $manifest
+            python -I -S -B scripts/v4_windows.py --manifest $manifest
+            # The gate has already named the failed step and its cause.
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $dir.FullName -Force -Recurse
+          }
+      - name: Install and reinstall Herdr on Windows PowerShell 5.1
+        shell: powershell
+        env:
+          HTTP_PROXY: http://127.0.0.1:10808
+          HTTPS_PROXY: http://127.0.0.1:10808
+          NO_PROXY: ""
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'PowerShell 5.1 required' }
+          & .\integrations\herdr\test-install.ps1
+          python -B -m unittest discover -s integrations/herdr/herdr-bridge -p test_relay.py
+
+  product:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_INCREMENTAL: "0"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@stable
+        with: {components: clippy}
+      - uses: Swatinem/rust-cache@v2
+        with: {workspaces: "backend\nfrontend", shared-key: gate}
+      - run: cargo build --locked --manifest-path backend/Cargo.toml -p oab-cli -p oab-server --bins
+      - run: python -I -S -B scripts/probe.py
+        timeout-minutes: 5
+      - run: cargo test --locked --manifest-path backend/Cargo.toml -p oab-sys -p oab-cli --no-fail-fast
+      - if: always()
+        run: cargo clippy --locked --manifest-path backend/Cargo.toml -p oab-sys --all-targets
+      - if: always()
+        shell: bash
+        run: |
+          python - <<'P'
+          p='backend/crates/oab-sys/src/proc_tree.rs'; s=open(p,encoding='utf-8').read()
+          s=s.replace('                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);\n','')
+          open(p,'w',encoding='utf-8',newline='\n').write(s)
+          P
+          git diff --stat
+          cargo test --locked --manifest-path backend/Cargo.toml -p oab-sys outlives && exit 1 || echo "test catches the missing fix"
