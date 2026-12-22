@@ -242,6 +242,8 @@ pub struct ChannelConversationSnapshot {
     pub conversation_id: String,
     pub messages: Vec<ChannelMessage>,
     pub acknowledgements: Vec<ChannelAck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ConversationControlView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +263,8 @@ pub struct ChannelConversationListEntry {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ConversationControlView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

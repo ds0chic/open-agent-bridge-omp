@@ -579,6 +579,7 @@ mod tests {
             pending_message_ids: None,
             status: None,
             suppressed: None,
+            control: None,
         };
         let out = build_stop_output(&[entry], true);
         assert_eq!(out["decision"], "continue");

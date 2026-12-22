@@ -362,12 +362,11 @@ impl BridgeStore {
                 }
             }
 
-            let messages = payloads(conn,
+            let messages: Vec<ChannelMessage> = payloads(conn,
                 "SELECT message_id, payload_json FROM channel_messages WHERE conversation_id = ?1 ORDER BY created_at, rowid",
                 params![conversation_id])?;
-            if messages.is_empty() {
-                return Ok(None);
-            }
+            let Some(last) = messages.last() else { return Ok(None) };
+            let control = controls::control_in(conn, conversation_id, last.identity.as_deref().unwrap_or("global"))?;
 
             let acknowledgements = payloads(conn,
                 "SELECT ack_id, payload_json FROM oab_receipt_source WHERE conversation_id = ?1 ORDER BY timestamp, seq",
@@ -377,6 +376,7 @@ impl BridgeStore {
                 conversation_id: conversation_id.to_string(),
                 messages,
                 acknowledgements,
+                control,
             }))
         })
     }
@@ -396,9 +396,10 @@ impl BridgeStore {
     pub fn conversation_page(&self, identity: Option<&str>, agent: Option<&str>, pending_only: bool,
         include_suppressed: bool, limit: u32, offset: u32) -> Result<Vec<ChannelConversationListEntry>> {
         self.with_conn(|conn| {
-            let mut sql = String::from("SELECT m.message_id, m.payload_json, s.conversation_id IS NOT NULL
+            let mut sql = format!("SELECT m.message_id, m.payload_json, s.conversation_id IS NOT NULL, {}
                 FROM channel_heads h JOIN channel_messages m ON m.message_id=h.message_id
-                LEFT JOIN channel_suppressed_conversations s ON s.conversation_id=h.conversation_id WHERE 1");
+                LEFT JOIN oab_conversation_controls c ON c.conversation_id=h.conversation_id AND c.identity=h.identity
+                LEFT JOIN channel_suppressed_conversations s ON s.conversation_id=h.conversation_id WHERE 1", controls::CONTROL_COLUMNS);
             if identity.is_some() { sql.push_str(" AND h.identity=?1"); }
             if agent.is_some() { sql.push_str(" AND (h.sender=?2 OR h.recipient IS NULL OR h.recipient=?2)"); }
             if pending_only || !include_suppressed { sql.push_str(" AND s.conversation_id IS NULL"); }
@@ -423,7 +424,8 @@ impl BridgeStore {
                 let last_ack_state = status.last_ack_state;
                 entries.push(ChannelConversationListEntry { conversation_id: last.conversation_id.clone(), last_message: last,
                     pending_reply, expired, last_ack_state, pending_count: Some(pending_ids.len()),
-                    pending_message_ids: Some(pending_ids), status: Some(status.state), suppressed: archived.then_some(true) });
+                    pending_message_ids: Some(pending_ids), status: Some(status.state), suppressed: archived.then_some(true),
+                    control: controls::read_control(row, 3)? });
             }
             Ok(entries)
         })
