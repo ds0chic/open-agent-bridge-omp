@@ -1,21 +1,21 @@
-From 7bce0087cc532cfb48acb4d3aab00c8703c0e364 Mon Sep 17 00:00:00 2001
+From e6478ba8070765ed21780bc725d697c4a2801622 Mon Sep 17 00:00:00 2001
 From: Herdr local sync <herdr-sync@localhost>
 Date: Mon, 7 Dec 2026 13:44:59 +0800
 Subject: [PATCH] feat: drag panes across tabs and onto blank tab bar space
 
 ---
  crates/herdr-shell/src/engine/quickjs/mod.rs |   4 +-
- defaults/AGENTS.md                           |   4 +
+ defaults/AGENTS.md                           |   7 +-
  docs/mods.md                                 |   6 +
  src/main.rs                                  |   3 +-
- src/model.rs                                 | 159 ++++++++++++++++++-
+ src/model.rs                                 | 165 ++++++++++++++++++-
  src/mods.rs                                  |   2 +-
  src/mods/render_tests.rs                     |   2 +-
- src/pane_drop_tab.rs                         |  62 ++++++++
+ src/pane_drop_tab.rs                         |  62 +++++++
  src/window.rs                                |   7 +-
- src/window/pane_drag.rs                      |  75 +++++++--
- src/window/pane_drag_tests.rs                | 157 ++++++++++++++++++
- 11 files changed, 455 insertions(+), 26 deletions(-)
+ src/window/pane_drag.rs                      |  78 +++++++--
+ src/window/pane_drag_tests.rs                | 160 ++++++++++++++++++
+ 11 files changed, 469 insertions(+), 27 deletions(-)
  create mode 100644 src/pane_drop_tab.rs
  create mode 100644 src/window/pane_drag_tests.rs
 
@@ -35,7 +35,7 @@ index 440631b..98ea5f5 100644
          Ok(runtime)
      }
 diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
-index 272d5f9..426f60d 100644
+index 272d5f9..17bc07a 100644
 --- a/defaults/AGENTS.md
 +++ b/defaults/AGENTS.md
 @@ -50,6 +50,10 @@ https://gpui-kit.com. The Herdr app carries its own copy with additions
@@ -49,6 +49,16 @@ index 272d5f9..426f60d 100644
  ## Changing things safely
  
  - Edits apply at once. If a file is invalid, the app keeps the last good
+@@ -309,7 +313,8 @@ Properties any node can have:
+   tab tree and then the layout's tab block and its ancestors. Root `"movable": false`
+   opts the layout out. Composition terminal blocks aren't tab panes and never drag.
+   Center drop swaps panes; an edge drop places beside it. Escape or dropping outside
+-  another pane cancels. Zoomed tabs and one-pane tabs don't drag. The grip appears
++  another pane cancels. Zoomed tabs don't drag; a one-pane tab does when its
++  space has another tab to drop on. The grip appears
+   on top-edge hover, regardless of the header's position or presence. Only the grip
+   starts dragging; header mods don't need drag handlers. `panes()` exposes `movable`.
+ - `floating`: blocks over this node (below).
 diff --git a/docs/mods.md b/docs/mods.md
 index dbfb502..e5ef66c 100644
 --- a/docs/mods.md
@@ -88,7 +98,7 @@ index 87b64aa..68fb637 100644
      }
      if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
 diff --git a/src/model.rs b/src/model.rs
-index c27edee..8a5dca6 100644
+index c27edee..7d335a8 100644
 --- a/src/model.rs
 +++ b/src/model.rs
 @@ -347,16 +347,61 @@ impl Model {
@@ -156,7 +166,7 @@ index c27edee..8a5dca6 100644
          let mut root = tab.root.clone();
          if let Some(edge) = edge {
              use crate::layout::Edge;
-@@ -380,6 +425,30 @@ impl Model {
+@@ -380,6 +425,34 @@ impl Model {
          true
      }
  
@@ -168,6 +178,12 @@ index c27edee..8a5dca6 100644
 +            || (tab.root.panes().len() == 1 && space.tabs.len() == 1)
 +        { return None; }
 +        let (source_tab, space_id, machine) = (tab.id.clone(), space.id.clone(), space.machine.clone());
++        if tab.root.panes().len() == 1 {
++            // Its tab is already its own: that goes last, name and all.
++            self.move_tab(&source_tab, usize::MAX);
++            self.select_tab(&source_tab);
++            return Some(source_tab);
++        }
 +        let tab_id = self.fresh_id_on("tb", machine.as_deref());
 +        let original = self.tab_mut(&source_tab).unwrap();
 +        let mut pane = original.root.remove(source)?;
@@ -177,9 +193,7 @@ index c27edee..8a5dca6 100644
 +        if original.focused.as_deref() == Some(source) {
 +            original.focused = original.before.pop().or_else(|| original.root.panes().first().map(|n| n.id.clone()));
 +        }
-+        let empty = original.root.panes().is_empty();
 +        self.add_tab(&space_id, Tab::with_pane(&tab_id, "", pane));
-+        if empty { self.remove_tab(&source_tab); }
 +        self.select_tab(&tab_id);
 +        Some(tab_id)
 +    }
@@ -187,7 +201,7 @@ index c27edee..8a5dca6 100644
      pub fn swap_panes(&mut self, pane: &str, target: &str) -> Result<(), String> {
          let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
          if !is_pane(self, pane) {
-@@ -922,6 +991,43 @@ mod tests {
+@@ -922,6 +995,43 @@ mod tests {
          }
      }
  
@@ -231,7 +245,7 @@ index c27edee..8a5dca6 100644
      #[test]
      fn cross_axis_pane_moves_split_equally_not_with_the_old_slot_size() {
          use crate::layout::{Edge, Size};
-@@ -941,12 +1047,27 @@ mod tests {
+@@ -941,12 +1051,27 @@ mod tests {
          let mut m = model_with_one();
          m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
          let before = format!("{:?}", m.spaces);
@@ -260,7 +274,7 @@ index c27edee..8a5dca6 100644
      #[test]
      fn new_tabs_go_after_the_selected_one() {
          let mut m = model_with_one();
-@@ -1141,4 +1262,34 @@ mod tests {
+@@ -1141,4 +1266,36 @@ mod tests {
          assert_eq!(m.focused_pane().as_deref(), Some("x1"));
          assert_eq!(m.active_tab().map(|c| addresses(c.shown())).unwrap_or_default(), ["t1"]);
      }
@@ -283,14 +297,16 @@ index c27edee..8a5dca6 100644
 +    }
 +
 +    #[test]
-+    fn blank_drop_replaces_an_empty_source_tab_but_keeps_a_lone_pane() {
++    fn blank_drop_moves_a_lone_panes_own_tab_last_and_keeps_its_name() {
 +        let mut m = model_with_one();
 +        assert!(m.move_pane_to_new_tab("x1").is_none());
 +        m.add_tab("p1", Tab::new("c2", "other", "x2", "t2"));
-+        let tab = m.move_pane_to_new_tab("x1").unwrap();
-+        assert!(m.tab("c1").is_none());
-+        assert_eq!(m.space("p1").unwrap().tabs.len(), 2);
-+        assert_eq!(m.tab_of("x1").unwrap().id, tab);
++        let name = m.tab("c1").unwrap().name.clone();
++        assert_eq!(m.move_pane_to_new_tab("x1").as_deref(), Some("c1"));
++        assert_eq!(m.space("p1").unwrap().tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c2", "c1"]);
++        assert_eq!(m.tab("c1").unwrap().name, name);
++        assert_eq!(m.active_tab().unwrap().id, "c1");
++        assert_eq!(m.focused_pane().as_deref(), Some("x1"));
 +        assert_eq!(m.all_addresses().into_iter().collect::<std::collections::BTreeSet<_>>(), ["t1".to_owned(), "t2".to_owned()].into());
 +        assert!(m.move_pane_to_new_tab("missing").is_none());
 +    }
@@ -429,7 +445,7 @@ index 6a83add..763a651 100644
      /// What a `{"command":"tab.move","args":{"by":-1}}` key runs.
      #[test]
 diff --git a/src/window/pane_drag.rs b/src/window/pane_drag.rs
-index aca54ae..de6d07b 100644
+index aca54ae..9e9cad7 100644
 --- a/src/window/pane_drag.rs
 +++ b/src/window/pane_drag.rs
 @@ -8,6 +8,9 @@ pub(super) struct PaneDrag {
@@ -442,19 +458,20 @@ index aca54ae..de6d07b 100644
  }
  
  /// The outer quarter of a pane chooses its nearest edge; the middle swaps.
-@@ -36,8 +39,9 @@ fn inherited_movable(root: &Node, id: &str) -> Option<bool> {
+@@ -36,8 +39,10 @@ fn inherited_movable(root: &Node, id: &str) -> Option<bool> {
  
  impl AppWindow {
      pub(super) fn pane_movable(&self, pane: &str) -> bool {
 -        let Some(tab) = self.model.active_tab() else { return false };
 -        if tab.zoomed.is_some() || tab.root.panes().len() < 2 || !tab.root.find(pane).is_some_and(Node::is_pane) {
 +        let Some(tab) = self.model.tab_of(pane) else { return false };
-+        let other_tab = self.model.tabs().any(|t| t.id != tab.id && self.model.space_of(&t.id).unwrap().machine == self.model.space_of(pane).unwrap().machine);
++        // The tab bar shows one space: a lone pane needs another tab there to go to.
++        let other_tab = self.model.space_of(pane).is_some_and(|s| s.tabs.len() > 1);
 +        if tab.zoomed.is_some() || (tab.root.panes().len() < 2 && !other_tab) || !tab.root.find(pane).is_some_and(Node::is_pane) {
              return false;
          }
          let owner = self.shown_chrome().visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Context { .. })));
-@@ -91,7 +95,7 @@ impl AppWindow {
+@@ -91,7 +96,7 @@ impl AppWindow {
          if self.pane_movable(pane) {
              self.pane_drag = Some(PaneDrag {
                  pane: pane.to_owned(), tab: self.model.active_tab().unwrap().id.clone(),
@@ -463,7 +480,7 @@ index aca54ae..de6d07b 100644
              });
              cx.notify();
          }
-@@ -99,29 +103,65 @@ impl AppWindow {
+@@ -99,29 +104,65 @@ impl AppWindow {
  
      fn pane_target(&self, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
          let d = self.pane_drag.as_ref()?;
@@ -534,7 +551,7 @@ index aca54ae..de6d07b 100644
              cx.notify();
          }
      }
-@@ -133,10 +173,17 @@ impl AppWindow {
+@@ -133,10 +174,19 @@ impl AppWindow {
              cx.notify();
              return true;
          }
@@ -551,12 +568,14 @@ index aca54ae..de6d07b 100644
 +            target.is_some_and(|(target, edge)| self.model.move_pane(&d.pane, &target, edge))
 +        };
 +        if moved {
++            // The panes left behind are hidden now: size them again before they're shown.
++            self.hidden_fit = Default::default();
 +            self.sync(window, cx);
 +        } else if self.model.select_tab(&d.tab) {
              self.sync(window, cx);
          }
          cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));
-@@ -164,11 +211,11 @@ impl AppWindow {
+@@ -164,11 +214,11 @@ impl AppWindow {
              |_, _, _| {},
              move |_, _, window, _| {
                  let t = this.clone();
@@ -572,10 +591,10 @@ index aca54ae..de6d07b 100644
                  });
 diff --git a/src/window/pane_drag_tests.rs b/src/window/pane_drag_tests.rs
 new file mode 100644
-index 0000000..1aba40a
+index 0000000..70c5bd2
 --- /dev/null
 +++ b/src/window/pane_drag_tests.rs
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,160 @@
 +#[test]
 +fn cross_tab_drag_previews_and_commits_only_on_release() {
 +    in_own_process("cross_tab_drag");
@@ -606,8 +625,11 @@ index 0000000..1aba40a
 +        let pane = |id: &str| crate::layout::Node::block(id, crate::layout::Content::Mod {
 +            name: "drag-probe".into(), props: json!({"body": id})
 +        });
++        this.model.add_space("s0", "alone", "", crate::model::Tab::with_pane("z", "alone", pane("pz")));
 +        this.model.add_space("s1", "test", "", crate::model::Tab::with_pane("a", "source", pane("pa")));
++        assert!(!this.pane_movable("pa") && !this.pane_movable("pz"), "another space's tab is nowhere to drop on");
 +        this.model.add_tab("s1", crate::model::Tab::with_pane("b", "target", pane("pb")));
++        assert!(this.pane_movable("pa") && !this.pane_movable("pz"));
 +        this.model.select_tab("a");
 +        this.sync(window, cx);
 +        // A fresh VM must still materialize the tab markers used by the gesture below.
