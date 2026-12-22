@@ -24,6 +24,8 @@ fn stub_backend(responses: Vec<(u16, Value)>, wait: Duration) -> (String, JoinHa
                     Err(error) => panic!("accepting local hook request: {error}"),
                 }
             };
+            // Winsock inherits the listener's nonblocking mode on accept.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request = [0_u8; 4096];
             let read = stream.read(&mut request).unwrap();
@@ -192,6 +194,8 @@ fn explicit_attach_does_not_query_language_server_histories() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     count += 1;
+                    // Winsock inherits the listener's nonblocking mode on accept.
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     let mut request = [0_u8; 4096];
                     let _ = stream.read(&mut request).unwrap();
