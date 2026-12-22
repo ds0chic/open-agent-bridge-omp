@@ -145,6 +145,14 @@ pub async fn submit(
             if sent == 0 || failed > sent {
                 return fail("广播未确认有效收件人，草稿已保留，请先核对记录。".into());
             }
+            let skipped = match receipt.skipped.as_slice() {
+                [] => String::new(),
+                [first, ..] => format!(
+                    "另有 {} 个会话未发送：{}",
+                    receipt.skipped.len(),
+                    first["error"].as_str().unwrap_or("Hub 未说明原因")
+                ),
+            };
             return UiUpdate::SendRecorded {
                 confirmation: key,
                 submitted_text,
@@ -162,10 +170,10 @@ pub async fn submit(
                 }),
                 message: if failed > 0 {
                     format!(
-                        "已提交 {sent} 条广播，其中 {failed} 条投递失败。请核对回执，勿重复广播。"
+                        "已提交 {sent} 条广播，其中 {failed} 条投递失败。请核对回执，勿重复广播。{skipped}"
                     )
                 } else {
-                    format!("已提交 {sent} 条广播，送达以回执为准。")
+                    format!("已提交 {sent} 条广播，送达以回执为准。{skipped}")
                 },
             };
         }

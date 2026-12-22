@@ -41,6 +41,9 @@ pub struct SubmissionReceipt {
     pub sent_count: Option<u64>,
     #[serde(default)]
     pub failed_count: u64,
+    /// Broadcast targets left out, for example because their conversation is paused.
+    #[serde(default)]
+    pub skipped: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1396,7 +1399,8 @@ mod tests {
             ),
             (
                 "201 Created",
-                json!({"ok":true,"broadcast":true,"sentCount":3,"failedCount":1}).to_string(),
+                json!({"ok":true,"broadcast":true,"sentCount":3,"failedCount":1,
+                    "skipped":[{"targetAgentId":"a","conversationId":"p","error":"Conversation p is paused"}]}).to_string(),
             ),
             ("500 Internal Server Error", "archive unavailable".into()),
         ])
@@ -1437,6 +1441,8 @@ mod tests {
         );
         assert!(st.drafts.contains_key(&bc_key));
         assert_eq!(st.broadcast_history[0].failed_count, 1);
+        let note = &st.toast_queue.last().unwrap().message;
+        assert!(note.contains("另有 1 个会话未发送") && note.contains("is paused"), "{note}");
         st.switch_backend("http://other-hub".into());
         assert!(!st
             .drafts
