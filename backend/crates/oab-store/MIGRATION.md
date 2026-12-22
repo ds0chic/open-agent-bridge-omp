@@ -9,12 +9,18 @@
 - 一个 `BEGIN IMMEDIATE` 事务重建视图、触发器、会话头、待回复表及 ACK 去重索引，最后提交 `PRAGMA user_version=4`。原消息、ACK、元数据和已读标记不按新键删重。历史冲突保留，精确重试比对参与者、状态、尝试次数和凭证。带 `_oabExpiryV1` 的行只影响到期待办，不作为投递回执。
 - 提交前出错，原 schema 仍有效；提交后即使还没有新消息，也不能启动只支持旧 schema 的二进制。遇到更高或不可读的版本，一律停止，不猜测、不自动降级。后续兼容 V4 热切换使用相同的现库，而非自动恢复备份。
 
+## Schema 5 → 6（2.3.0 / 2.4.0 之后的版本）
+
+`oab_conversation_controls` 新增 `pause_reason`：`person`（人暂停）、`limit`（轮次上限）或 `NULL`（未暂停，或旧版没有记录原因）。迁移只加这一列，并把旧库中 `paused=1`、`multi_turn=1` 且 `turn_count>=max_turns` 的行标为 `limit`，新任务可以解开；其他已暂停的行保持 `NULL`，按人的暂停处理，要由人恢复。
+
+过程与首次迁移相同：持有写锁，先写出并核对 `<db>.v5.bak`（已有有效备份时另写 `<db>.v5.<时间戳>.bak`），再在一个事务内改表并提交 `user_version=6`。`--no-migrate` 和客户端自动启动不会迁移，`oab upgrade-hub` 也不能跨 schema 切换。命令见 [Hub 升级说明](../../../docs/hub-upgrade.md#from-230-or-240-database-schema-5--6)。
+
 ## 明确要返回旧版时
 
 恢复时间点以备份为准。**备份之后的消息、ACK 和会话修改不会出现在旧库里**；先确认可接受这个差异。下面使用 SQLite 命令行工具，路径替换成实际绝对路径。也可以使用 SQLite 的 Restore API 执行同一操作。
 
 1. 停止对应 profile 的所有 Hub 和会自动启动它的客户端。确认端口、profile 及数据库写锁均已释放。不要在运行中的库上替换文件。
-2. 只读打开选定的 `.v2.bak` 或 `.v3.bak`，执行 `PRAGMA user_version;` 和 `PRAGMA quick_check;`，应分别得到旧二进制支持的版本及 `ok`。核对关键会话和消息。若该备份旁有活动的 WAL/SHM/journal，先关闭占用该备份的连接并检查完整性。
+2. 只读打开选定的备份（如 `.v2.bak`、`.v3.bak` 或 `.v5.bak`），执行 `PRAGMA user_version;` 和 `PRAGMA quick_check;`，应分别得到旧二进制支持的版本及 `ok`。核对关键会话和消息。若该备份旁有活动的 WAL/SHM/journal，先关闭占用该备份的连接并检查完整性。
 3. 用 `sqlite3 "全新临时路径.sqlite"` 打开同目录下**全新**的临时库，然后执行：
 
    ```text

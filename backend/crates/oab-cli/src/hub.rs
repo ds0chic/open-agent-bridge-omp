@@ -186,6 +186,15 @@ fn verify_drain(body: &Value, r: &Runtime, before: &PriorBackups) -> Result<Path
     Ok(path.to_owned())
 }
 
+/// The schema of `what` differs from the one that this CLI's release uses.
+fn schema_mismatch(what: &str, schema: &Value) -> String {
+    format!(
+        "{what} uses database schema {schema}, this oab uses {SCHEMA_VERSION}. A running Hub cannot be switched across schemas: \
+         stop it with `oab down`, then run `oab up --binary <oab-server of the same release as this oab> --sha256 <its SHA-256>`. \
+         That backs up the database and migrates it"
+    )
+}
+
 fn rollback_compatible(previous: u32, current: u32) -> bool {
     previous == SCHEMA_VERSION && current == previous
 }
@@ -267,7 +276,6 @@ impl Target {
             r.port == self.port
                 && r.database == self.db
                 && r.profile == hub::profile_name()
-                && r.schema == SCHEMA_VERSION
                 && owner_current(r),
             "runtime owner, profile, database or endpoint does not match the selected Hub"
         );
@@ -343,10 +351,13 @@ impl Target {
             .context("candidate version missing")?;
         let effective: Settings = serde_json::from_value(body["settings"].clone())?;
         ensure!(
+            body["schema"] == SCHEMA_VERSION,
+            schema_mismatch(&path.display().to_string(), &body["schema"])
+        );
+        ensure!(
             String::from_utf8(version.stdout)?.trim() == format!("oab-server {v}")
                 && body["product"] == "open-agent-bridge"
                 && body["protocol"] == PROTOCOL
-                && body["schema"] == SCHEMA_VERSION
                 && body["sha256"] == sha256
                 && body["profile"] == hub::profile_name()
                 && body["port"] == self.port
@@ -608,6 +619,10 @@ pub(super) async fn run(
                 .as_ref()
                 .context("endpoint has no local runtime binding for the selected profile")?;
             target.verify(&body, current)?;
+            ensure!(
+                current.schema == SCHEMA_VERSION || matches!(action, Action::Down),
+                schema_mismatch("the running Hub", &current.schema.into())
+            );
             match action {
                 Action::Up { package: None, .. } => {}
                 Action::Up {
@@ -662,7 +677,7 @@ pub(super) async fn run(
                 None
             };
             ensure!(!no_migrate || before.is_none_or(|v| v == SCHEMA_VERSION),
-                "automatic startup cannot migrate this database; stop the V2/V3 Hub and run oab up explicitly during offline maintenance");
+                "automatic startup cannot migrate this database; run `oab up` yourself while the old Hub is stopped, which backs it up first");
             let pkg = target
                 .preflight(&path, digest.as_deref(), prior.map(|r| &r.settings))
                 .await?;

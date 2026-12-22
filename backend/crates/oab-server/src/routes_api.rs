@@ -556,11 +556,8 @@ async fn handle_pause_conv(
     Path(id): Path<String>,
     Query(q): Query<ConvQuery>,
 ) -> Response {
-    let identity = q.identity.as_deref().unwrap_or("global").to_string();
-    match state
-        .db(move |db| db.set_conversation_paused(&id, &identity, true))
-        .await
-    {
+    let identity = q.identity.as_deref().unwrap_or("global");
+    match state.set_conversation_paused(&id, identity, true).await {
         Ok(true) => Json(json!({ "paused": true })).into_response(),
         Ok(false) => not_found("Conversation not found"),
         Err(e) => internal(e),
@@ -572,11 +569,8 @@ async fn handle_resume_conv(
     Path(id): Path<String>,
     Query(q): Query<ConvQuery>,
 ) -> Response {
-    let identity = q.identity.as_deref().unwrap_or("global").to_string();
-    match state
-        .db(move |db| db.set_conversation_paused(&id, &identity, false))
-        .await
-    {
+    let identity = q.identity.as_deref().unwrap_or("global");
+    match state.set_conversation_paused(&id, identity, false).await {
         Ok(true) => Json(json!({ "resumed": true, "paused": false })).into_response(),
         Ok(false) => not_found("Conversation not found"),
         Err(e) => internal(e),

@@ -223,6 +223,19 @@ pub struct ChannelAck {
     pub refusal: Option<RefusalProof>,
 }
 
+/// Whether messages may flow in a conversation, and why not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConversationControlView {
+    pub paused: bool,
+    /// `person` or `limit`; absent when not paused or paused by an older Hub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    pub multi_turn: bool,
+    pub max_turns: u32,
+    pub turn_count: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelConversationSnapshot {

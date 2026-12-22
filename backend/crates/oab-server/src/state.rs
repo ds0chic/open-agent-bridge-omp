@@ -386,6 +386,26 @@ impl AppState {
         Ok(changed)
     }
 
+    /// A person pauses or resumes a conversation of `identity`. False when there is none.
+    pub async fn set_conversation_paused(
+        &self,
+        conv_id: &str,
+        identity: &str,
+        paused: bool,
+    ) -> anyhow::Result<bool> {
+        let (id, ns) = (conv_id.to_owned(), identity.to_owned());
+        let found = self.db(move |db| db.set_conversation_paused(&id, &ns, paused)).await?;
+        if found {
+            self.publish_paused(conv_id, identity, paused);
+        }
+        Ok(found)
+    }
+
+    fn publish_paused(&self, conv_id: &str, identity: &str, paused: bool) {
+        let event = if paused { "channel.conversation.paused" } else { "channel.conversation.resumed" };
+        self.publish(identity, None, event, json!({ "conversationId": conv_id }));
+    }
+
     /// Prepare storage before entering the short registry critical section.
     /// A reconnect may supply defaults; only explicit metadata writes replace
     /// an existing name or remarks.
@@ -1701,15 +1721,9 @@ impl AppState {
         let key = || (conv_id.to_string(), identity.to_string());
         let (cid, ident) = key();
         let ctrl = self
-            .db(move |db| db.get_conversation_control(&cid, &ident))
+            .db(move |db| db.open_conversation_control(&cid, &ident))
             .await
-            .map_err(internal_error)?;
-        if ctrl.as_ref().is_some_and(|c| c.paused && !c.at_limit()) {
-            return Err((
-                StatusCode::CONFLICT,
-                "Conversation is paused; resume it before sending.".into(),
-            ));
-        }
+            .map_err(store_write_error)?;
         if req_multi_turn != Some(true) && !ctrl.as_ref().is_some_and(|c| c.multi_turn) {
             return Ok(false);
         }
@@ -1722,6 +1736,7 @@ impl AppState {
                 .map_err(store_write_error)?;
             return Ok(false);
         }
+        // Any pause that is still on here comes from the limit.
         let limited = ctrl.as_ref().filter(|c| c.paused).map(|c| c.max_turns);
         let effective_max = limited
             .or(req_max_turns)
@@ -1730,15 +1745,20 @@ impl AppState {
             .clamp(1, 200);
         if turn != Turn::Answer && ctrl.as_ref().is_some_and(|c| c.turn_count >= effective_max) {
             let (cid, ident) = key();
-            if let Err(e) = self
+            match self
                 .db(move |db| db.pause_conversation_at_limit(&cid, &ident, effective_max))
                 .await
             {
-                tracing::warn!("failed to pause conversation {conv_id} at its turn limit: {e}");
+                Ok(true) => self.publish_paused(conv_id, identity, true),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("failed to pause conversation {conv_id} at its turn limit: {e}"),
             }
             return Err((
                 StatusCode::CONFLICT,
-                format!("Conversation reached maxTurns limit ({effective_max}); paused. Give the last answer with `reply` and no `expectsResponse`. A person can resume the conversation; do not work around the limit."),
+                format!(
+                    "Conversation {conv_id} reached maxTurns limit ({effective_max}); paused. Give the last answer with `reply` and no `expectsResponse`. {}",
+                    oab_store::resume_hint(conv_id, identity)
+                ),
             ));
         }
         if ctrl.is_none() || (explicit && turn != Turn::Answer) {
@@ -3605,8 +3625,9 @@ fn internal_error(e: anyhow::Error) -> (StatusCode, String) {
 }
 
 fn store_write_error(e: anyhow::Error) -> (StatusCode, String) {
-    if e.is::<oab_store::RequestConflict>() || e.downcast_ref::<oab_store::ConversationIdentityConflict>()
-        .is_some()
+    if e.is::<oab_store::RequestConflict>()
+        || e.is::<oab_store::ConversationIdentityConflict>()
+        || e.is::<oab_store::ConversationPaused>()
     {
         (StatusCode::CONFLICT, e.to_string())
     } else {

@@ -589,7 +589,6 @@ async fn turn_limit_ends_one_exchange_and_never_locks_the_default_conversation()
     assert_eq!(post("send", a, start).await.0, 201);
 
     // A person's pause also stops ordinary messages, even at the limit.
-    assert!(control(other).at_limit());
     c.post(format!("{base}/api/v1/conversations/{other}/pause?identity={ID}")).send().await.unwrap();
     assert_eq!(post("send", a, json!({"target": b, "conversationId": other})).await.0, 409);
     assert!(control(other).paused);

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 fn version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -196,11 +196,14 @@ fn open_owned(path: &Path, migrate: bool, fresh: bool) -> Result<Connection> {
         "Database changed during backup; stop the old Hub before migrating"
     );
     tx.execute_batch(ACTIVITY_DDL)?;
-    let has_floor: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_activity') WHERE name='idle_floor_ms')",
-        [], |r| r.get(0),
-    )?;
-    if !has_floor {
+    let has_column = |table: &str, column: &str| {
+        tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    if !has_column("oab_activity", "idle_floor_ms")? {
         tx.execute_batch(
             "ALTER TABLE oab_activity ADD COLUMN idle_floor_ms INTEGER NOT NULL DEFAULT 0",
         )?;
@@ -208,17 +211,15 @@ fn open_owned(path: &Path, migrate: bool, fresh: bool) -> Result<Connection> {
     initialize_base_schema(&tx)?;
     tx.execute_batch(include_str!("schema_v2.sql"))?;
     tx.execute_batch(include_str!("schema_v4.sql"))?;
-    let has_req_created_at: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('oab_client_requests') WHERE name='created_at')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_req_created_at {
+    if !has_column("oab_client_requests", "created_at")? {
         tx.execute_batch(
             "ALTER TABLE oab_client_requests ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
         )?;
     }
     tx.execute_batch(include_str!("schema_v5.sql"))?;
+    if !has_column("oab_conversation_controls", "pause_reason")? {
+        tx.execute_batch(include_str!("schema_v6.sql"))?;
+    }
     rebuild_ack_index(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     validate_current(&tx)?;
@@ -276,7 +277,7 @@ pub(crate) fn validate_current(conn: &Connection) -> Result<()> {
         ("table", "oab_client_requests", "identity, actor_id, client_message_id, intent, kind, message_id, created_at"),
         ("table", "oab_broadcast_rows", "root_id, ordinal, message_id"),
         ("table", "oab_delivery_bindings", "conversation_id, message_id, attempt, identity, actor_id, session_id, session_epoch, delivery_token"),
-        ("table", "oab_conversation_controls", "conversation_id, identity, multi_turn, max_turns, turn_count, paused, updated_at"),
+        ("table", "oab_conversation_controls", "conversation_id, identity, multi_turn, max_turns, turn_count, paused, pause_reason, updated_at"),
         ("index", "idx_client_requests_created_at", ""),
         ("index", "idx_messages_conv_created", ""),
         ("view", "oab_receipt_source", "ack_id, conversation_id, message_id, timestamp, payload_json, seq"),

@@ -28,7 +28,26 @@ For OMP, install in the intended scope, e.g. `oab setup omp --project . --profil
 
 **Rollback depends on the committed schema, not the number of new messages.** Before commit, verify the old schema offline before restarting the old package. After commit, never run that package against the V4 file. To return to the old version, follow [offline restore](../backend/crates/oab-store/MIGRATION.md). Preserve the complete current database and side files separately. Restoration loses changes since the backup; never mix WAL files or replace a live database.
 
+## From 2.3.0 or 2.4.0 (database schema 5 → 6)
+
+This release stores who paused a conversation, so it changes the database. `upgrade-hub` cannot cross a schema change: it refuses and leaves the old Hub running. Neither can a client that starts the Hub by itself. Take a short offline step instead. Use the `oab` of the new package for all of it, and your own profile and port:
+
+```powershell
+# Close the clients first, or one of them may start the old Hub again in between.
+oab down --profile default --port 4999
+$server = "C:\OAB\new\bin\oab-server.exe"
+oab up --profile default --port 4999 --binary $server --sha256 (Get-FileHash $server).Hash
+oab conversations list --paused
+```
+
+- `--binary` and `--sha256` are needed once. Without them `oab up` starts the package that this profile used last, which is the old one, and refuses. Compare the digest with the package manifest first.
+- `oab up` first writes a verified copy, `<db>.v5.bak`. `oab down` already wrote one, so expect a second, `<db>.v5.<timestamp>.bak`. Messages, receipts and turn counts do not change.
+- A pair of agents that 2.4.0 locked at its turn limit opens with the next plain message. Every other paused conversation stays paused until you resume it, because 2.4.0 did not record who paused it. That includes a limit that a request had set lower than the stored one.
+- To go back, stop the new Hub, restore the newest `.v5` backup as described in [offline restore](../backend/crates/oab-store/MIGRATION.md), then run `oab up` of the old package with its own `--binary` and `--sha256`. 2.4.0 refuses a schema 6 file and does not damage it. Messages sent since the upgrade are not in the backup.
+
 ## Compatible V4 replacement
+
+Both packages must use the same database schema. `oab-server --check-config` prints it.
 
 Keep both complete packages in different directories. Verify the candidate's provenance first. `--sha256` is the trusted SHA-256 of the **server executable**, not the ZIP; a locally calculated digest alone does not establish provenance.
 
@@ -43,12 +62,12 @@ oab down --profile dev --port 5002
 - The CLI holds switch locks for this operation only, verifies the running generation and preflights both packages. The Hub holds the profile and database leases while it owns them. Lock files remain on disk; don't delete them.
 - `POST /admin/drain` and `POST /admin/shutdown` require a direct local request and the current admin bearer token. Use the CLI. No public shutdown alias is supported.
 - During drain, new work receives HTTP 503 (`hub_draining`, `Retry-After: 1`). The five-second idle budget covers admitted work and queued database writes, not the drain request itself, idle sockets, external model turns, backup or total switch time. A timeout or failed backup aborts the switch.
-- The CLI requires positive drain confirmation for the original generation, exit, released leases and a verified `<db>.v4.bak`. It starts the candidate without migration. Before activation it checks the provisional listener against the expected binary digest, version, process creation identity, instance, profile, database, schema and port. It checks readiness again against the published runtime. A PID or a responding `/health` endpoint alone is insufficient.
+- The CLI requires positive drain confirmation for the original generation, exit, released leases and a verified `<db>.v<schema>.bak`. It starts the candidate without migration. Before activation it checks the provisional listener against the expected binary digest, version, process creation identity, instance, profile, database, schema and port. It checks readiness again against the published runtime. A PID or a responding `/health` endpoint alone is insufficient.
 
 ## Interrupted switch
 
 - Missing drain confirmation: no replacement is launched. A canceled request can still complete. Check which generation actually owns the endpoint before retrying; never kill an unrelated PID or seize a port.
-- Candidate failed: automatic restart of the previous package requires free leases and the unchanged compatible V4 schema. It reuses the current database; it does not roll back data. If the CLI reports that the old Hub restarted, the upgrade still failed.
+- Candidate failed: automatic restart of the previous package requires free leases and the unchanged schema. It reuses the current database; it does not roll back data. If the CLI reports that the old Hub restarted, the upgrade still failed.
 - If offline, resolve any conflict and retry `oab up --profile dev --port 5002 --no-migrate`. It reuses the last bound executable and digest. If that package moved, pass `--binary` and `--sha256` together for a trusted compatible replacement. A missing database or unverified schema requires offline investigation, not a fresh empty database.
 
 `<root>/profiles/<name>/runtime.json` describes the last published owner and contains a **plaintext admin token**. It is not a lock or proof of liveness. Protect it, the database, backups and `logs/` (`hub.log`, `mcp-<client>.log`) as private data. Startup errors can include the last 30 log lines. Redact before sharing. This is a single-OS-user design, not isolation from other processes running as that user.

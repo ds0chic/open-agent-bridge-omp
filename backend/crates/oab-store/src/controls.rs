@@ -1,57 +1,103 @@
+//! Whether a conversation may take new messages: its turn count, its pause and
+//! who paused it. The transaction that stores a message or a new attempt checks
+//! the pause again, so no route can miss it or race with it.
 use crate::{now_ms, BridgeStore, ConversationIdentityConflict};
-use anyhow::Result;
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use anyhow::{ensure, Result};
+use oab_protocol::compat::ConversationControlView;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::fmt;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationControl {
+const PERSON: &str = "person";
+/// The only pause that a new task lifts and that still lets a last answer through.
+const LIMIT: &str = "limit";
+
+/// A person paused this conversation, or an older Hub did without a reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationPaused {
     pub conversation_id: String,
     pub identity: String,
-    pub multi_turn: bool,
-    pub max_turns: u32,
-    pub turn_count: u32,
-    pub paused: bool,
-    pub updated_at: i64,
 }
 
-impl ConversationControl {
-    /// The turn limit paused this conversation, not a person: a manual pause
-    /// clears the count.
-    pub fn at_limit(&self) -> bool {
-        self.multi_turn && self.turn_count >= self.max_turns
+impl fmt::Display for ConversationPaused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Conversation {} is paused, so nothing was sent. {}",
+            self.conversation_id,
+            resume_hint(&self.conversation_id, &self.identity)
+        )
     }
 }
 
-/// `paused` after a write that ends a limit pause. A manual pause has no turns on it.
-const LIFT_LIMIT_PAUSE: &str = "CASE WHEN turn_count >= max_turns THEN 0 ELSE paused END";
+impl std::error::Error for ConversationPaused {}
 
-fn read_control_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationControl> {
-    Ok(ConversationControl {
-        conversation_id: row.get(0)?,
-        identity: row.get(1)?,
-        multi_turn: row.get::<_, i64>(2)? != 0,
-        max_turns: row.get::<_, i64>(3)?.max(1) as u32,
-        turn_count: row.get::<_, i64>(4)?.max(0) as u32,
-        paused: row.get::<_, i64>(5)? != 0,
-        updated_at: row.get(6)?,
-    })
+/// Agents read this too, and they choose conversation IDs. Never print one
+/// into a command that a shell would read as more than a plain word.
+pub fn resume_hint(conversation_id: &str, identity: &str) -> String {
+    let word = |value: &str, name: &str| {
+        let plain = value.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c));
+        if plain && !value.starts_with('-') { value.to_owned() } else { format!("<{name}>") }
+    };
+    let mut command = format!("oab conversations resume {}", word(conversation_id, "conversationId"));
+    if identity != "global" {
+        command.push_str(&format!(" --identity {}", word(identity, "identity")));
+    }
+    let profile = oab_sys::hub::profile_name();
+    if profile != oab_sys::hub::DEFAULT_PROFILE {
+        command.push_str(&format!(" --profile={profile}"));
+    }
+    format!("Only a person may resume it, in the panel or with `{command}`. Agents: tell the user, and do not resume it or work around it.")
 }
 
-fn select_control_in(
-    tx: &Transaction<'_>,
+/// Columns of `oab_conversation_controls c` in the order that `read_control` takes.
+pub(crate) const CONTROL_COLUMNS: &str =
+    "c.paused, c.pause_reason, c.multi_turn, c.max_turns, c.turn_count";
+
+/// None where an outer join found no control row.
+pub(crate) fn read_control(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<Option<ConversationControlView>> {
+    let Some(paused) = row.get(first)? else { return Ok(None) };
+    Ok(Some(ConversationControlView {
+        paused,
+        pause_reason: row.get(first + 1)?,
+        multi_turn: row.get(first + 2)?,
+        max_turns: row.get(first + 3)?,
+        turn_count: row.get(first + 4)?,
+    }))
+}
+
+pub(crate) fn control_in(
+    conn: &Connection,
     conversation_id: &str,
     identity: &str,
-) -> Result<Option<ConversationControl>> {
-    Ok(tx
-        .query_row(
-            "SELECT conversation_id, identity, multi_turn, max_turns, turn_count, paused, updated_at
-             FROM oab_conversation_controls
-             WHERE conversation_id = ?1 AND identity = ?2",
-            params![conversation_id, identity],
-            read_control_row,
-        )
-        .optional()?)
+) -> Result<Option<ConversationControlView>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {CONTROL_COLUMNS} FROM oab_conversation_controls c
+             WHERE c.conversation_id = ?1 AND c.identity = ?2"
+        ))?
+        .query_row(params![conversation_id, identity], |row| read_control(row, 0))
+        .optional()?
+        .flatten())
+}
+
+/// Refuse while a person's pause, or one of unknown origin, is on.
+pub(crate) fn open_control(
+    conn: &Connection,
+    conversation_id: &str,
+    identity: &str,
+) -> Result<Option<ConversationControlView>> {
+    let control = control_in(conn, conversation_id, identity)?;
+    ensure!(
+        control.as_ref().is_none_or(|c| !c.paused || c.pause_reason.as_deref() == Some(LIMIT)),
+        ConversationPaused {
+            conversation_id: conversation_id.to_owned(),
+            identity: identity.to_owned(),
+        }
+    );
+    Ok(control)
 }
 
 impl BridgeStore {
@@ -59,18 +105,17 @@ impl BridgeStore {
         &self,
         conversation_id: &str,
         identity: &str,
-    ) -> Result<Option<ConversationControl>> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT conversation_id, identity, multi_turn, max_turns, turn_count, paused, updated_at
-                     FROM oab_conversation_controls
-                     WHERE conversation_id = ?1 AND identity = ?2",
-                    params![conversation_id, identity],
-                    read_control_row,
-                )
-                .optional()?)
-        })
+    ) -> Result<Option<ConversationControlView>> {
+        self.with_conn(|conn| control_in(conn, conversation_id, identity))
+    }
+
+    /// The same, but `ConversationPaused` unless new messages may be admitted.
+    pub fn open_conversation_control(
+        &self,
+        conversation_id: &str,
+        identity: &str,
+    ) -> Result<Option<ConversationControlView>> {
+        self.with_conn(|conn| open_control(conn, conversation_id, identity))
     }
 
     pub fn upsert_conversation_control(
@@ -79,7 +124,7 @@ impl BridgeStore {
         identity: &str,
         multi_turn: bool,
         max_turns: u32,
-    ) -> Result<ConversationControl> {
+    ) -> Result<()> {
         let clamped_max = max_turns.clamp(1, 200);
         let now = now_ms();
         self.with_conn(|conn| {
@@ -101,11 +146,9 @@ impl BridgeStore {
                     .into());
                 }
                 tx.execute(
-                    &format!(
-                        "UPDATE oab_conversation_controls
-                         SET multi_turn = ?3, max_turns = ?4, updated_at = ?5
-                         WHERE conversation_id = ?1 AND identity = ?2"
-                    ),
+                    "UPDATE oab_conversation_controls
+                     SET multi_turn = ?3, max_turns = ?4, updated_at = ?5
+                     WHERE conversation_id = ?1 AND identity = ?2",
                     params![
                         conversation_id,
                         identity,
@@ -145,10 +188,8 @@ impl BridgeStore {
                     ],
                 )?;
             }
-            let ctrl = select_control_in(&tx, conversation_id, identity)?
-                .ok_or_else(|| anyhow::anyhow!("failed to reload conversation control"))?;
             tx.commit()?;
-            Ok(ctrl)
+            Ok(())
         })
     }
 
@@ -161,13 +202,14 @@ impl BridgeStore {
         paused: bool,
     ) -> Result<bool> {
         let now = now_ms();
+        let reason = paused.then_some(PERSON);
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let rows = tx.execute(
                 "UPDATE oab_conversation_controls
-                 SET paused = ?3, turn_count = 0, updated_at = ?4
+                 SET paused = ?3, pause_reason = ?4, turn_count = 0, updated_at = ?5
                  WHERE conversation_id = ?1 AND identity = ?2",
-                params![conversation_id, identity, i64::from(paused), now],
+                params![conversation_id, identity, paused, reason, now],
             )?;
             if rows == 1 {
                 tx.commit()?;
@@ -186,72 +228,57 @@ impl BridgeStore {
             }
             tx.execute(
                 "INSERT INTO oab_conversation_controls
-                 (conversation_id, identity, multi_turn, max_turns, turn_count, paused, updated_at)
-                 VALUES (?1, ?2, 0, 20, 0, ?3, ?4)",
-                params![conversation_id, identity, i64::from(paused), now],
+                 (conversation_id, identity, paused, pause_reason, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![conversation_id, identity, paused, reason, now],
             )?;
             tx.commit()?;
             Ok(true)
         })
     }
 
-    /// The turn limit pauses the conversation. The spent turns stay on record.
+    /// The turn limit pauses the conversation, unless a person was faster.
+    /// The spent turns stay on record. Returns whether this call paused it.
     pub fn pause_conversation_at_limit(
         &self,
         conversation_id: &str,
         identity: &str,
         max_turns: u32,
-    ) -> Result<()> {
-        let now = now_ms();
+    ) -> Result<bool> {
         self.with_conn(|conn| {
-            conn.execute(
+            Ok(conn.execute(
                 "UPDATE oab_conversation_controls
-                 SET paused = 1, max_turns = ?3, updated_at = ?4
-                 WHERE conversation_id = ?1 AND identity = ?2 AND turn_count >= ?3",
-                params![conversation_id, identity, i64::from(max_turns), now],
-            )?;
-            Ok(())
+                 SET paused = 1, pause_reason = ?5, max_turns = ?3, updated_at = ?4
+                 WHERE conversation_id = ?1 AND identity = ?2 AND paused = 0 AND turn_count >= ?3",
+                params![conversation_id, identity, max_turns, now_ms(), LIMIT],
+            )? == 1)
         })
     }
 
     /// A new task starts as an ordinary conversation: asking back needs
     /// `multiTurn` again, earlier turns no longer count, and a limit pause ends.
     pub fn restart_conversation_turns(&self, conversation_id: &str, identity: &str) -> Result<()> {
-        let now = now_ms();
         self.with_conn(|conn| {
             conn.execute(
-                &format!(
-                    "UPDATE oab_conversation_controls
-                     SET multi_turn = 0, turn_count = 0, updated_at = ?3, paused = {LIFT_LIMIT_PAUSE}
-                     WHERE conversation_id = ?1 AND identity = ?2"
-                ),
-                params![conversation_id, identity, now],
+                "UPDATE oab_conversation_controls
+                 SET multi_turn = 0, turn_count = 0, paused = 0, pause_reason = NULL, updated_at = ?3
+                 WHERE conversation_id = ?1 AND identity = ?2 AND (paused = 0 OR pause_reason = ?4)",
+                params![conversation_id, identity, now_ms(), LIMIT],
             )?;
             Ok(())
         })
     }
 
-    /// A pause that lands while a message is on its way keeps its count, or the
-    /// late turn would make a person's pause look like a limit pause.
-    pub fn increment_conversation_turn(
-        &self,
-        conversation_id: &str,
-        identity: &str,
-    ) -> Result<ConversationControl> {
-        let now = now_ms();
+    pub fn increment_conversation_turn(&self, conversation_id: &str, identity: &str) -> Result<()> {
         self.with_conn(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let rows = tx.execute(
+            let rows = conn.execute(
                 "UPDATE oab_conversation_controls
-                 SET turn_count = turn_count + (paused = 0), updated_at = ?3
+                 SET turn_count = turn_count + 1, updated_at = ?3
                  WHERE conversation_id = ?1 AND identity = ?2",
-                params![conversation_id, identity, now],
+                params![conversation_id, identity, now_ms()],
             )?;
-            anyhow::ensure!(rows == 1, "missing conversation control record");
-            let ctrl = select_control_in(&tx, conversation_id, identity)?
-                .ok_or_else(|| anyhow::anyhow!("missing conversation control record"))?;
-            tx.commit()?;
-            Ok(ctrl)
+            ensure!(rows == 1, "missing conversation control record");
+            Ok(())
         })
     }
 }
@@ -273,41 +300,39 @@ mod tests {
         assert!(store.get_conversation_control("c1", "ns1").unwrap().is_none());
         assert!(!store.set_conversation_paused("c1", "ns1", true).unwrap());
 
-        let ctrl = store.upsert_conversation_control("c1", "ns1", true, 5).unwrap();
-        assert!(ctrl.multi_turn);
-        assert_eq!(ctrl.max_turns, 5);
-        assert_eq!(ctrl.turn_count, 0);
-        assert!(!ctrl.paused);
-
+        store.upsert_conversation_control("c1", "ns1", true, 5).unwrap();
+        let get = || store.get_conversation_control("c1", "ns1").unwrap().unwrap();
+        let fresh = ConversationControlView { multi_turn: true, max_turns: 5, ..Default::default() };
+        assert_eq!(get(), fresh);
         assert!(store.get_conversation_control("c1", "ns2").unwrap().is_none());
         assert!(store.upsert_conversation_control("c1", "ns2", true, 5).is_err());
 
-        let inc = store.increment_conversation_turn("c1", "ns1").unwrap();
-        assert_eq!(inc.turn_count, 1);
+        store.increment_conversation_turn("c1", "ns1").unwrap();
+        assert_eq!(get().turn_count, 1);
 
+        // A person's pause starts a fresh count. Neither a new task, a higher
+        // limit, late turns nor the limit itself changes it into anything else.
         assert!(store.set_conversation_paused("c1", "ns1", true).unwrap());
         assert!(!store.set_conversation_paused("c1", "ns2", false).unwrap());
-        assert!(store.get_conversation_control("c1", "ns1").unwrap().unwrap().paused);
-
-        assert!(store.set_conversation_paused("c1", "ns1", false).unwrap());
-        assert!(!store.get_conversation_control("c1", "ns1").unwrap().unwrap().paused);
-
-        // A person's pause or resume starts a fresh count, and no new task lifts the pause.
-        assert_eq!(store.get_conversation_control("c1", "ns1").unwrap().unwrap().turn_count, 0);
-        store.set_conversation_paused("c1", "ns1", true).unwrap();
-        assert_eq!(store.increment_conversation_turn("c1", "ns1").unwrap().turn_count, 0);
-        store.restart_conversation_turns("c1", "ns1").unwrap();
-        assert!(store.upsert_conversation_control("c1", "ns1", true, 1).unwrap().paused);
-        store.set_conversation_paused("c1", "ns1", false).unwrap();
-
-        // A limit pause keeps its count until a new task lifts it.
+        assert_eq!(get().turn_count, 0);
         store.increment_conversation_turn("c1", "ns1").unwrap();
-        store.pause_conversation_at_limit("c1", "ns1", 1).unwrap();
-        let limited = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
-        assert!(limited.paused && limited.at_limit());
+        store.upsert_conversation_control("c1", "ns1", true, 1).unwrap();
+        assert!(!store.pause_conversation_at_limit("c1", "ns1", 1).unwrap());
         store.restart_conversation_turns("c1", "ns1").unwrap();
-        let lifted = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
-        assert!(!lifted.paused && !lifted.multi_turn && lifted.turn_count == 0);
+        assert!(get().paused && get().pause_reason.as_deref() == Some(PERSON));
+        let refused = store.open_conversation_control("c1", "ns1").unwrap_err();
+        assert!(refused.is::<ConversationPaused>());
+        assert!(store.set_conversation_paused("c1", "ns1", false).unwrap());
+        assert!(!get().paused && get().pause_reason.is_none() && get().turn_count == 0);
+
+        // A limit pause stays until a new task lifts it.
+        assert!(!store.pause_conversation_at_limit("c1", "ns1", 1).unwrap(), "no turn was used");
+        store.increment_conversation_turn("c1", "ns1").unwrap();
+        assert!(store.pause_conversation_at_limit("c1", "ns1", 1).unwrap());
+        assert_eq!(get().pause_reason.as_deref(), Some(LIMIT));
+        assert!(store.open_conversation_control("c1", "ns1").is_ok());
+        store.restart_conversation_turns("c1", "ns1").unwrap();
+        assert_eq!(get(), ConversationControlView { max_turns: 1, ..Default::default() });
 
         // Existing message conversation without control row can be paused in its own identity
         store
@@ -335,5 +360,15 @@ mod tests {
         let c2 = store.get_conversation_control("c2", "ns1").unwrap().unwrap();
         assert!(c2.paused);
         assert!(!c2.multi_turn);
+    }
+
+    #[test]
+    fn the_resume_command_never_repeats_an_unsafe_id() {
+        let hint = resume_hint("conv-1:a_b.c", "team");
+        assert!(hint.contains("`oab conversations resume conv-1:a_b.c --identity team`"), "{hint}");
+        for id in ["x; rm -rf ~", "$(id)", "--all", "a`b"] {
+            let hint = resume_hint(id, "global");
+            assert!(hint.contains("resume <conversationId>`") && !hint.contains(id), "{hint}");
+        }
     }
 }
