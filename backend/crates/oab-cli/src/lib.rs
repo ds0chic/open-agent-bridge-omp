@@ -895,6 +895,7 @@ fn mcp_log_writer() -> Box<dyn std::io::Write> {
 pub async fn run_cli() -> Result<()> {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
     let mut cli = Cli::parse();
+    oab_sys::proc_tree::keep_inherited_handles_private();
     oab_sys::hub::select_profile(&cli.profile)?;
     cli.command.resolve_backend()?;
     // Reserved stdout is the JSON-RPC stream; only tracing goes to the log.
