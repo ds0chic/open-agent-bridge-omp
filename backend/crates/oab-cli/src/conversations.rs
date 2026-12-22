@@ -45,7 +45,10 @@ async fn call(request: RequestBuilder, backend_url: &str) -> Result<Response> {
 }
 
 fn state(control: Option<&ConversationControlView>) -> String {
-    let Some(control) = control.filter(|c| c.paused) else { return "open".into() };
+    let Some(control) = control else { return "pause state unknown".into() };
+    if !control.paused {
+        return "open".into();
+    }
     match control.pause_reason.as_deref() {
         Some("person") => "paused by a person".into(),
         Some("limit") => format!("paused at the turn limit ({})", control.max_turns),
@@ -70,7 +73,9 @@ async fn list(backend_url: &str, identity: &str, paused_only: bool, json: bool) 
             break;
         }
     }
+    let unknown = entries.iter().any(|e| e.control.is_none());
     if paused_only {
+        ensure!(!unknown, "The Hub at {backend_url} is older than 2.5.0 and does not say which conversations are paused. Update it first");
         entries.retain(|e| e.control.as_ref().is_some_and(|c| c.paused));
     }
     if json {
@@ -90,6 +95,9 @@ async fn list(backend_url: &str, identity: &str, paused_only: bool, json: bool) 
             state(entry.control.as_ref()),
             if entry.suppressed == Some(true) { " (archived)" } else { "" }
         );
+    }
+    if unknown {
+        println!("This Hub is older than 2.5.0 and does not say which conversations are paused.");
     }
     Ok(())
 }

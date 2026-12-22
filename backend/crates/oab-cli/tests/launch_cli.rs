@@ -814,7 +814,6 @@ fn conversations_show_who_paused_them_and_pause_by_exact_id() {
         entry("by-limit", json!({"paused": true, "pauseReason": "limit", "multiTurn": true, "maxTurns": 6, "turnCount": 6})),
         entry("by-old-hub", json!({"paused": true})),
         entry("resumed", json!({"paused": false})),
-        entry("plain", serde_json::Value::Null),
     ]);
     let (request, out) = run_against_local_stub(&["conversations", "list", "--paused", "--identity", "team a"], rows);
     assert!(request.starts_with("GET /api/v1/conversations?identity=team+a&limit=200&offset=0&includeSuppressed=true "), "{request}");
@@ -822,6 +821,13 @@ fn conversations_show_who_paused_them_and_pause_by_exact_id() {
         String::from_utf8(out.stdout).unwrap(),
         "  by-person  a -> b  paused by a person\n  by-limit  a -> b  paused at the turn limit (6)\n  by-old-hub  a -> b  paused, reason not recorded\n"
     );
+    // A Hub before 2.5.0 leaves `control` out. That does not mean "open".
+    let old = json!([entry("old", serde_json::Value::Null)]);
+    let (_, out) = run_against_local_stub(&["conversations", "list"], old.clone());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("  old  a -> b  pause state unknown\n") && !text.contains("open"), "{text}");
+    let (_, out) = run_against_local_stub(&["conversations", "list", "--paused"], old);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("older than 2.5.0"));
     for action in ["pause", "resume"] {
         let (request, out) = run_against_local_stub(&["conversations", action, "a/b ?c", "--identity", "team"], json!({"paused": true}));
         assert!(request.starts_with(&format!("POST /api/v1/conversations/a%2Fb%20%3Fc/{action}?identity=team ")), "{request}");
