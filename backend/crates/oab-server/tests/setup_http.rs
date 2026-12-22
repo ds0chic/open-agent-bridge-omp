@@ -4,6 +4,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -18,7 +19,13 @@ impl Drop for ServerProcess {
     }
 }
 
+/// Copy and start one server at a time. A process forked by a parallel test while
+/// the copy is open for writing inherits that handle until it calls exec, and
+/// Linux does not start a file that is open for writing (ETXTBSY).
+static START: Mutex<()> = Mutex::new(());
+
 fn start_server(root: &TempDir, sibling_cli: bool) -> (ServerProcess, String, PathBuf) {
+    let _one_at_a_time = START.lock().unwrap_or_else(|e| e.into_inner());
     let bin_dir = root.path().join("bin");
     let cwd = root.path().join("cwd");
     fs::create_dir_all(&bin_dir).unwrap();
