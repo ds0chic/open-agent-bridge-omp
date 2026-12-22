@@ -44,3 +44,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Threading",
 ] }
+
+# Every Hub start and `oab up` hashes an executable. Unoptimized, a debug build
+# needs 5 s for its own 180 MB, which is also the limit for a preflight.
+[profile.dev.package.sha2]
+opt-level = 3
