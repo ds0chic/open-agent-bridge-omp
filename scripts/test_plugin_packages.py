@@ -69,11 +69,16 @@ class Packages(unittest.TestCase):
         retired = {"session_info", "list_agents", "message_client_session", "wake_session",
                    "channel_clear", "manage_connectors", "agent_bridge_guide"}
         self.assertFalse(published & retired)
-        files = [ROOT / "AGENTS.md", *(ROOT / "connectors").rglob("*.md"),
-                 *(p for p in (ROOT / "integrations/herdr/mods").rglob("*.js"))]
-        for file in files:
+        # Names in the same `snake_case` that are not tools. A new one goes here or is a stale tool.
+        states = {"surrogate_online", "delivered_to_bridge", "native_inserted"}
+        prompts = [ROOT / "AGENTS.md", *(ROOT / "connectors").rglob("*.md"), *(ROOT / ".opencode").rglob("*.md")]
+        code = [*(ROOT / "integrations/herdr/mods").rglob("*.js"),
+                ROOT / "backend/crates/oab-connectors/src/prompt.rs", ROOT / "backend/crates/oab-cli/src/antigravity.rs"]
+        for file in prompts + code:
             text = file.read_text(encoding="utf-8")
             with self.subTest(file=file.relative_to(ROOT).as_posix()):
+                if file in prompts:
+                    self.assertLessEqual(set(re.findall(r"`([a-z]+(?:_[a-z]+)+)\b", text)), published | states)
                 self.assertLessEqual(set(re.findall(r"mcp__open-agent-bridge__(\w+)", text)), published)
                 self.assertFalse(retired & set(re.findall(r"\w+", text)))
 
