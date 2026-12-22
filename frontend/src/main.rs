@@ -3,17 +3,10 @@
 mod api_client;
 mod delivery;
 mod refresh;
+mod rune_app;
 mod state;
 mod timeline;
-#[cfg(feature = "rune-ui")]
-#[path = "rune_ui/mod.rs"]
 mod ui;
-#[cfg(not(feature = "rune-ui"))]
-mod ui;
-#[cfg(not(feature = "rune-ui"))]
-mod legacy;
-#[cfg(feature = "rune-ui")]
-mod rune_app;
 mod worker;
 
 use anyhow::Result;
@@ -143,8 +136,5 @@ fn main() -> Result<()> {
         return rt.block_on(run_self_check(&args.backend_url, &args.identity));
     }
 
-    #[cfg(feature = "rune-ui")]
-    return rune_app::run(args, rt);
-    #[cfg(not(feature = "rune-ui"))]
-    return legacy::run(args, rt);
+    rune_app::run(args, rt)
 }

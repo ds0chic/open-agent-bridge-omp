@@ -531,11 +531,6 @@ impl PanelState {
         Some(delay)
     }
 
-    #[cfg(not(feature = "rune-ui"))]
-    pub fn composer_id(draft_key: &str) -> egui::Id {
-        egui::Id::unique(("workspace_composer", draft_key))
-    }
-
     pub fn draft_key(&self, target: &WorkspaceTarget) -> String {
         // URL and identity are independent scopes, even for a local broadcast.
         format!("{}\0{}\0{}", self.backend_url, self.identity, target.draft_suffix())
@@ -1951,7 +1946,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "rune-ui")]
     #[test]
     fn rune_modal_keeps_draft_through_maintenance_until_explicit_confirmation() {
         use crate::ui::app_state::OabRuneState;

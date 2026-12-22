@@ -11,7 +11,7 @@ A headless Rust Hub, optional desktop panel and multi-harness MCP gateway.
 1. **Strict Backend / Frontend Separation (Backend-Only Mode Supported)**:
    - `backend/` (`oab-server.exe`, `oab.exe`, `open-agent-bridge.exe`) compiles with **zero GUI dependencies**.
    - Use `oab up` with the intended profile and port on servers, headless terminals, or orchestrators to expose REST `/api/v1/*`, V1/Herdr compat, WebSocket `/ws`, and **Streamable HTTP MCP (`POST /mcp`)**.
-   - `frontend/` (`oab-panel.exe`) is a standalone desktop panel (Rune by default) that uses HTTP/WS. Select its Hub with `--profile` and `--backend-url`.
+   - `frontend/` (`oab-panel.exe`) is a standalone desktop panel (built with Rune) that uses HTTP/WS. Select its Hub with `--profile` and `--backend-url`.
 2. **Panel, CLI and MCP**:
    - Both MCP transports (`POST /mcp` and `oab mcp start`) publish the same tools via `tools/list`. See the [REST/MCP operation map](docs/api-contract.md#2-panel-rest-and-mcp-operations).
 3. **Explicit Tool Plane vs. Wake Plane Across 7 Harnesses + Pure HTTP MCP**:
@@ -46,29 +46,3 @@ dist\bin\oab-panel.exe --profile dev --backend-url http://127.0.0.1:5002
 ```
 
 See [Architecture](docs/architecture.md), [API & receipts](docs/api-contract.md), [Harness Connectors](docs/harness-connectors.md) and [SQLite backup & restore](backend/crates/oab-store/MIGRATION.md).
-
-### Linux panel font check
-
-The panel needs system CJK and symbol fonts (tested with Noto Sans CJK and Noto Sans Symbols 2).
-For 🥧 (U+1F967), egui's bundled Noto Emoji 1.05 lacks the glyph, and bitmap-only
-Noto Color Emoji cannot supply its outline. Without a suitable monochrome face,
-that character may be missing and the strict glyph test will fail.
-
-To reproduce the Linux check offline, start with cached Rust dependencies and a local
-copy of [Noto Emoji 3.002, SIL OFL 1.1](https://github.com/google/fonts/tree/b979dba422e445492b0eb9951ac52ee0b4d648c3/ofl/notoemoji).
-From the repository root, set `FONT` to the path of `NotoEmoji[wght].ttf` and run:
-
-```sh
-(
-  set -eu
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  mkdir -p "$tmp/data/fonts" "$tmp/cache"
-  cp -- "$FONT" "$tmp/data/fonts/NotoEmoji[wght].ttf"
-  printf '%s  %s\n' de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551 "$tmp/data/fonts/NotoEmoji[wght].ttf" | sha256sum -c -
-  XDG_DATA_HOME="$tmp/data" XDG_CACHE_HOME="$tmp/cache" cargo test --locked --offline --manifest-path frontend/Cargo.toml --bin oab-panel font_tests::all_ui_icons_symbols_cjk_and_emojis_have_real_glyphs -- --exact
-)
-```
-
-The test uses the same font search order as the panel: a system
-`/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf` takes precedence over the per-user file.

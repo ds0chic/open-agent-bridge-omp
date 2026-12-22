@@ -19,7 +19,7 @@ open-agent-bridge/
 │   └── src/
 │       ├── api_client.rs        # Pure reqwest + tokio-tungstenite HTTP/WS client
 │       ├── state.rs             # Panel state & filter/parity helpers
-│       └── ui/                  # egui tabs (Sessions, Conversations, Harness Center)
+│       └── ui/                  # Rune views (Sessions, Conversations, Harness Center)
 │
 ├── connectors/                  # Connector assets copied beside backend binaries
 ├── dsh/                         # DSH Electron/Node bridge client
@@ -27,7 +27,7 @@ open-agent-bridge/
 ```
 
 ### Verification of Isolation
-- `backend/` never pulls `eframe`, `egui`, or windowing crates; `oab-server.exe` runs headless. Use [profile-aware startup](hub-upgrade.md) for servers, orchestrators, CI and CLI-only users.
+- `backend/` never pulls GUI or windowing crates; `oab-server.exe` runs headless. Use [profile-aware startup](hub-upgrade.md) for servers, orchestrators, CI and CLI-only users.
 - `frontend/` shares `oab-protocol` DTOs and `oab-sys` profile selection. It talks to the selected Hub over HTTP/WS. Pass matching `--profile` and `--backend-url`; the panel shows maintenance during drain rather than treating it as an empty session list.
 
 ## 2. Why Two Planes? (Tool Plane vs. Wake Plane)

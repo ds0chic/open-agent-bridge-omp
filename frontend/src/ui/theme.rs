@@ -1,494 +1,563 @@
 use crate::timeline::{AckStepStatus, AckStepperModel};
-use eframe::egui;
-use lucide_icons::Icon;
+use crate::ui::app_state::OabRuneState;
 use oab_protocol::api::{BridgeState, DiscoveredSession, LifecycleState, PeerBridgeState};
+use rune::tok::motion;
+use rune::{
+    Anim, Color, Curve, Easing, Edge, Effect, El, Icon, LoopSpec, Shadow, Spring, SpringPair,
+    TextStyle, Transition, Tx, Vec2, el, icon, row, text,
+};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, RollingText};
 
-/// Linear-inspired neutral obsidian & crisp paper palette.
-/// Separation comes from subtle tonal steps + whisper-thin 1px hairlines,
-/// never harsh black/dark-gray borders or neon chrome.
+#[inline]
+pub fn with_alpha(c: Color, alpha: f32) -> Color {
+    Color {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: alpha,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    pub canvas: egui::Color32,
-    pub sidebar: egui::Color32,
-    pub elevated: egui::Color32,
-    pub hover_fill: egui::Color32,
-    pub active_fill: egui::Color32,
-    pub hairline: egui::Color32,
-    pub hairline_strong: egui::Color32,
-    pub accent: egui::Color32,
-    pub accent_soft: egui::Color32,
-    pub ink: egui::Color32,
-    pub ink_muted: egui::Color32,
-    pub ink_dim: egui::Color32,
-    pub success: egui::Color32,
-    pub info: egui::Color32,
-    pub warning: egui::Color32,
-    pub danger: egui::Color32,
+    pub bg_deep: Color,
+    pub bg_base: Color,
+    pub layer_01: Color,
+    pub layer_02: Color,
+    pub layer_03: Color,
+    pub elevated: Color,
+    pub hover_fill: Color,
+    pub active_fill: Color,
+    pub hairline: Color,
+    pub hairline_strong: Color,
+    pub brand: Color,
+    pub accent: Color,
+    pub accent_bg: Color,
+    pub submit_bg: Color,
+    pub submit_icon: Color,
+    pub ink: Color,
+    pub ink_muted: Color,
+    pub ink_dim: Color,
+    pub success: Color,
+    pub success_bg: Color,
+    pub info: Color,
+    pub info_bg: Color,
+    pub warning: Color,
+    pub warning_bg: Color,
+    pub danger: Color,
+    pub danger_bg: Color,
+    pub scrim: Color,
 }
 
 pub fn palette(dark_mode: bool) -> Palette {
-    if dark_mode {
-        Palette {
-            canvas: egui::Color32::from_rgb(13, 14, 17),        // #0D0E11
-            sidebar: egui::Color32::from_rgb(18, 19, 23),       // #121317
-            elevated: egui::Color32::from_rgb(24, 26, 31),      // #181A1F
-            hover_fill: egui::Color32::from_rgb(31, 34, 41),    // #1F2229
-            active_fill: egui::Color32::from_rgb(38, 41, 50),   // #262932
-            hairline: egui::Color32::from_rgb(33, 36, 43),      // #21242B (whisper-soft!)
-            hairline_strong: egui::Color32::from_rgb(48, 52, 62), // #30343E
-            accent: egui::Color32::from_rgb(94, 106, 210),      // #5E6AD2 Linear indigo
-            accent_soft: egui::Color32::from_rgba_unmultiplied(94, 106, 210, 28),
-            ink: egui::Color32::from_rgb(242, 243, 246),        // #F2F3F6
-            ink_muted: egui::Color32::from_rgb(154, 160, 172),  // #9AA0AC
-            ink_dim: egui::Color32::from_rgb(102, 108, 120),    // #666C78
-            success: egui::Color32::from_rgb(56, 193, 114),
-            info: egui::Color32::from_rgb(96, 165, 250),
-            warning: egui::Color32::from_rgb(230, 174, 58),
-            danger: egui::Color32::from_rgb(235, 87, 87),
-        }
-    } else {
-        Palette {
-            canvas: egui::Color32::from_rgb(255, 255, 255),     // #FFFFFF
-            sidebar: egui::Color32::from_rgb(246, 247, 249),    // #F6F7F9
-            elevated: egui::Color32::from_rgb(255, 255, 255),   // #FFFFFF
-            hover_fill: egui::Color32::from_rgb(236, 238, 242), // #ECEEF2
-            active_fill: egui::Color32::from_rgb(228, 231, 238), // #E4E7EE
-            hairline: egui::Color32::from_rgb(234, 236, 240),   // #EAECEF (zero harsh black lines!)
-            hairline_strong: egui::Color32::from_rgb(213, 217, 224), // #D5D9E0
-            accent: egui::Color32::from_rgb(94, 106, 210),      // #5E6AD2
-            accent_soft: egui::Color32::from_rgba_unmultiplied(94, 106, 210, 22),
-            ink: egui::Color32::from_rgb(20, 22, 26),           // #14161A
-            ink_muted: egui::Color32::from_rgb(92, 98, 110),    // #5C626E
-            ink_dim: egui::Color32::from_rgb(142, 148, 160),    // #8E94A0
-            success: egui::Color32::from_rgb(26, 137, 68),
-            info: egui::Color32::from_rgb(37, 99, 235),
-            warning: egui::Color32::from_rgb(184, 125, 16),
-            danger: egui::Color32::from_rgb(212, 46, 46),
-        }
+    let k = rune_theme_opencode::kit(dark_mode);
+    let c = &k.c;
+    Palette {
+        bg_deep: c.bg_deep,
+        bg_base: c.bg_base,
+        layer_01: c.layer_01,
+        layer_02: c.layer_02,
+        layer_03: c.layer_03,
+        elevated: c.surface_float,
+        hover_fill: c.hover,
+        active_fill: c.pressed,
+        hairline: c.border_muted,
+        hairline_strong: c.border_base,
+        brand: rune_theme_opencode::brand(dark_mode),
+        accent: c.text_accent,
+        accent_bg: c.bg_accent,
+        submit_bg: c.bg_inverse,
+        submit_icon: c.submit_icon,
+        ink: c.text_base,
+        ink_muted: c.text_muted,
+        ink_dim: c.text_faint,
+        success: c.success.fg,
+        success_bg: c.success.bg,
+        info: c.info.fg,
+        info_bg: c.info.bg,
+        warning: c.warning.fg,
+        warning_bg: c.warning.bg,
+        danger: c.danger.fg,
+        danger_bg: c.danger.bg,
+        scrim: c.scrim,
     }
 }
 
-pub fn lucide_family() -> egui::FontFamily {
-    egui::FontFamily::Name("lucide".into())
+pub fn elevate(el: El, kit: &Kit, layers: &[Shadow]) -> El {
+    kit.elevate(el, layers)
 }
 
-pub fn lucide_font(size: f32) -> egui::FontId {
-    egui::FontId::new(size, lucide_family())
-}
-
-/// Single Lucide icon glyph rendered strictly in the isolated `lucide` font family.
-pub fn ic_rich(icon: Icon, size: f32, color: egui::Color32) -> egui::RichText {
-    egui::RichText::new(char::from(icon).to_string())
-        .font(lucide_font(size))
+pub fn rolling_count(
+    key: impl Into<String>,
+    val: impl Into<String>,
+    font: TextStyle,
+    color: Color,
+    kit: &Kit,
+) -> El {
+    RollingText::new(key, val)
+        .duration(0.36)
+        .font(font)
         .color(color)
+        .trailing()
+        .build(kit)
 }
 
-/// Lucide icon + proportional text combined in a vertically centered `LayoutJob`
-/// (immune to Windows seguisym / emoji-icon-font PUA collisions).
-pub fn ic_job(icon: Icon, label: &str, size: f32, color: egui::Color32) -> egui::text::LayoutJob {
-    ic_job_split(icon, label, size, color, color)
-}
-
-/// Lucide icon + proportional text with independent icon and text colors.
-pub fn ic_job_split(
-    icon: Icon,
-    label: &str,
-    size: f32,
-    icon_color: egui::Color32,
-    text_color: egui::Color32,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let mut ic_fmt = egui::TextFormat::simple(lucide_font(size), icon_color);
-    ic_fmt.valign = egui::Align::Center;
-    job.append(&char::from(icon).to_string(), 0.0, ic_fmt);
-
-    let mut txt_fmt = egui::TextFormat::simple(egui::FontId::proportional(size), text_color);
-    txt_fmt.valign = egui::Align::Center;
-    job.append(&format!("  {label}"), 0.0, txt_fmt);
-    job
-}
-
-/// Leading Lucide icon + label + trailing chevron (for topbar dropdown triggers).
-pub fn ic_chevron_job(
-    icon: Icon,
-    label: &str,
-    size: f32,
-    icon_color: egui::Color32,
-    text_color: egui::Color32,
-    chev_color: egui::Color32,
-) -> egui::text::LayoutJob {
-    let mut job = ic_job_split(icon, label, size, icon_color, text_color);
-    let mut sp_fmt = egui::TextFormat::simple(egui::FontId::proportional(size), text_color);
-    sp_fmt.valign = egui::Align::Center;
-    job.append(" ", 0.0, sp_fmt);
-    let mut chev_fmt = egui::TextFormat::simple(lucide_font((size - 1.0).max(10.0)), chev_color);
-    chev_fmt.valign = egui::Align::Center;
-    job.append(&char::from(Icon::ChevronDown).to_string(), 0.0, chev_fmt);
-    job
-}
-
-/// Crisp visible checkbox (explicit subtle 1px border so it stays clear on elevated cards & light mode).
-pub fn checkbox(
-    ui: &mut egui::Ui,
-    checked: &mut bool,
-    text: impl Into<egui::WidgetText>,
-    p: &Palette,
-) -> egui::Response {
-    ui.scope(|ui| {
-        let v = &mut ui.style_mut().visuals;
-        v.widgets.inactive.bg_fill = p.canvas;
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.hairline_strong);
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.accent);
-        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, p.accent);
-        ui.checkbox(checked, text)
-    })
-    .inner
-}
-
-pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
-    ctx.set_theme(if dark_mode {
-        egui::ThemePreference::Dark
+pub fn live_dot(color: Color, size: f32, breathing: bool) -> El {
+    let dot = el()
+        .size(size, size)
+        .radius(size * 0.5)
+        .fill(color)
+        .motion(motion::SNAP)
+        .a11y_hidden();
+    if breathing {
+        dot.looping(LoopSpec::opacity(2.4, 0.0, 0.45, 1.0))
     } else {
-        egui::ThemePreference::Light
-    });
-
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(7.0, 6.0);
-        style.spacing.button_padding = egui::vec2(9.0, 5.0);
-        style.spacing.window_margin = egui::Margin::same(14);
-        style.spacing.menu_margin = egui::Margin::same(8);
-        style.spacing.scroll.bar_width = 5.0;
-        style.spacing.scroll.bar_inner_margin = 2.0;
-
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::new(16.0, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::new(13.5, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::new(13.0, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Small,
-            egui::FontId::new(11.5, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Monospace,
-            egui::FontId::new(12.5, egui::FontFamily::Monospace),
-        );
-
-        let r6 = egui::CornerRadius::same(6);
-        style.visuals.window_corner_radius = egui::CornerRadius::same(10);
-        style.visuals.menu_corner_radius = egui::CornerRadius::same(8);
-        style.visuals.widgets.noninteractive.corner_radius = r6;
-        style.visuals.widgets.inactive.corner_radius = r6;
-        style.visuals.widgets.hovered.corner_radius = r6;
-        style.visuals.widgets.active.corner_radius = r6;
-        style.visuals.widgets.open.corner_radius = r6;
-    });
-
-    for (theme_kind, is_dark) in [(egui::Theme::Dark, true), (egui::Theme::Light, false)] {
-        let p = palette(is_dark);
-        ctx.style_mut_of(theme_kind, |style| {
-            style.visuals.panel_fill = p.canvas;
-            style.visuals.window_fill = p.elevated;
-            style.visuals.extreme_bg_color = if is_dark { p.canvas } else { p.sidebar };
-            style.visuals.faint_bg_color = if is_dark {
-                egui::Color32::from_rgb(20, 22, 27)
-            } else {
-                egui::Color32::from_rgb(249, 250, 252)
-            };
-            style.visuals.window_stroke = egui::Stroke::new(1.0, p.hairline);
-            style.visuals.override_text_color = Some(p.ink);
-            style.visuals.weak_text_alpha = 0.62;
-
-            // Whisper-soft hairline instead of egui's harsh default gray/black borders!
-            style.visuals.widgets.noninteractive.bg_fill = p.canvas;
-            style.visuals.widgets.noninteractive.weak_bg_fill = p.sidebar;
-            style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.hairline);
-            style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.ink_muted);
-
-            // Clean modern borderless/subtle buttons by default
-            style.visuals.widgets.inactive.bg_fill = p.elevated;
-            style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-            style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-            style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.ink);
-
-            style.visuals.widgets.hovered.bg_fill = p.hover_fill;
-            style.visuals.widgets.hovered.weak_bg_fill = p.hover_fill;
-            style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-            style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.ink);
-            style.visuals.widgets.hovered.expansion = 0.0;
-
-            style.visuals.widgets.active.bg_fill = p.active_fill;
-            style.visuals.widgets.active.weak_bg_fill = p.active_fill;
-            style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
-            style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, p.ink);
-            style.visuals.widgets.active.expansion = 0.0;
-
-            style.visuals.widgets.open.bg_fill = p.active_fill;
-            style.visuals.widgets.open.weak_bg_fill = p.active_fill;
-            style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, p.hairline_strong);
-            style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, p.ink);
-
-            // Restrained neutral selection highlight (no garish blue blocks everywhere!)
-            style.visuals.selection.bg_fill = p.active_fill;
-            style.visuals.selection.stroke = egui::Stroke::new(1.0, p.ink);
-
-            style.visuals.popup_shadow = egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 18,
-                spread: 0,
-                color: egui::Color32::from_black_alpha(if is_dark { 110 } else { 24 }),
-            };
-            style.visuals.window_shadow = style.visuals.popup_shadow;
-        });
+        dot
     }
 }
 
-pub fn sidebar_frame(p: &Palette, border_right: bool, border_left: bool) -> egui::Frame {
-    let _ = (border_right, border_left);
-    egui::Frame::new()
-        .fill(p.sidebar)
-        .inner_margin(egui::Margin::symmetric(10, 8))
+pub fn matched_highlight(id: &'static str, radius: f32, fill: Color) -> El {
+    el().key(id)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(radius)
+        .fill(fill)
+        .matched(id)
+        .matched_in_place()
+        .matched_motion(motion::SNAP)
+        .a11y_hidden()
 }
 
-pub fn canvas_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(p.canvas)
-        .inner_margin(egui::Margin::symmetric(16, 10))
+pub const SIDE_SPRING: Spring = Spring::new(0.3, 0.0);
+pub const ROW_GLIDE: Spring = Spring::new(0.26, 0.0);
+
+pub fn dim_veil_anim() -> Anim {
+    Anim::new(Curve::tween(0.22, Easing::EASE_OUT))
 }
 
-pub fn topbar_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(p.sidebar)
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 6,
-            top: 6,
-            bottom: 6,
-        })
+pub fn matched_pill_slot(id: &'static str, active: bool, radius: f32, fill: Color) -> El {
+    let mut slot = el()
+        .key("_pill_slot")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .transition(Transition::none())
+        .a11y_hidden();
+    if active {
+        slot = slot.child(matched_highlight(id, radius, fill));
+    }
+    slot
 }
 
-pub fn paint_rect_bottom_hairline(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left(), rect.bottom()),
-            egui::pos2(rect.right(), rect.bottom()),
-        ],
-        egui::Stroke::new(1.0, p.hairline),
-    );
+pub fn page_edge_transition(from_right: bool) -> Transition {
+    let dx = if from_right { 28.0 } else { -28.0 };
+    Transition {
+        insertion: Effect {
+            offset: Vec2::new(dx, 0.0),
+            opacity: 0.0,
+            opacity_window: (0.22, 1.0),
+            ..Effect::IDENTITY
+        },
+        removal: Effect {
+            offset: Vec2::new(dx, 0.0),
+            opacity: 0.0,
+            opacity_window: (0.40, 1.0),
+            ..Effect::IDENTITY
+        },
+        pop_layout: true,
+        springs: SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.14, 0.0)),
+    }
 }
 
-pub fn paint_rect_right_hairline(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.right(), rect.top()),
-            egui::pos2(rect.right(), rect.bottom()),
-        ],
-        egui::Stroke::new(1.0, p.hairline),
-    );
+pub fn page_middle_transition(dir: f32) -> Transition {
+    let d = if dir < 0.0 { -1.0 } else { 1.0 };
+    Transition {
+        insertion: Effect {
+            offset: Vec2::new(28.0 * d, 0.0),
+            opacity: 0.0,
+            opacity_window: (0.22, 1.0),
+            ..Effect::IDENTITY
+        },
+        removal: Effect {
+            scale: 0.985,
+            opacity: 0.0,
+            opacity_window: (0.40, 1.0),
+            ..Effect::IDENTITY
+        },
+        pop_layout: true,
+        springs: SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.14, 0.0)),
+    }
 }
 
-pub fn paint_rect_left_hairline(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left(), rect.top()),
-            egui::pos2(rect.left(), rect.bottom()),
-        ],
-        egui::Stroke::new(1.0, p.hairline),
-    );
+pub fn content_swap_transition() -> Transition {
+    Transition {
+        insertion: Effect {
+            offset: Vec2::new(0.0, 10.0),
+            opacity: 0.0,
+            opacity_window: (0.22, 1.0),
+            ..Effect::IDENTITY
+        },
+        removal: Effect {
+            offset: Vec2::new(0.0, -6.0),
+            opacity: 0.0,
+            opacity_window: (0.40, 1.0),
+            ..Effect::IDENTITY
+        },
+        pop_layout: true,
+        springs: SpringPair::new(Spring::new(0.20, 0.0), Spring::new(0.13, 0.0)),
+    }
 }
 
-pub fn soft_separator(ui: &mut egui::Ui, p: &Palette) {
-    ui.add_space(3.0);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(1.0), 1.0),
-        egui::Sense::hover(),
-    );
-    ui.painter().line_segment(
-        [rect.left_center(), rect.right_center()],
-        egui::Stroke::new(1.0, p.hairline),
-    );
-    ui.add_space(3.0);
+pub fn fold_transition() -> Transition {
+    Transition::reveal(Edge::Top)
+        .combined(Transition::opacity())
+        .hold_layout()
+        .springs(SpringPair::new(Spring::new(0.26, 0.0), Spring::new(0.22, 0.0)))
 }
 
-pub fn vertical_hairline(ui: &mut egui::Ui, p: &Palette, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, height), egui::Sense::hover());
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.center().x, rect.top() + 2.0),
-            egui::pos2(rect.center().x, rect.bottom() - 2.0),
-        ],
-        egui::Stroke::new(1.0, p.hairline_strong),
-    );
+pub fn row_fade_transition() -> Transition {
+    Transition::scale(0.96)
+        .combined(Transition::opacity())
+        .hold_layout()
+        .springs(SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.20, 0.0)))
 }
 
-/// Ghost pill button: transparent when idle, soft fill on hover or when active.
-pub fn ghost_pill<'a>(label: impl Into<egui::WidgetText>, active: bool, p: &Palette) -> egui::Button<'a> {
-    egui::Button::new(label)
-        .fill(if active {
-            p.active_fill
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(6))
+pub fn popover_anchored_transition(anchor: Vec2, dx: f32, dy: f32) -> Transition {
+    Transition::scale_anchor(0.95, anchor)
+        .combined(Transition::offset(dx, dy))
+        .combined(Transition::opacity())
+        .springs(SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.11, 0.0)))
 }
 
-/// Subtle bordered secondary button (used sparingly in headers & modals).
-pub fn subtle_button<'a>(label: impl Into<egui::WidgetText>, p: &Palette) -> egui::Button<'a> {
-    egui::Button::new(label)
-        .fill(p.elevated)
-        .stroke(egui::Stroke::new(1.0, p.hairline_strong))
-        .corner_radius(egui::CornerRadius::same(6))
+pub fn modal_transition() -> Transition {
+    Transition::scale(0.96)
+        .combined(Transition::opacity())
+        .springs(SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.15, 0.0)))
 }
 
-/// Single primary CTA style (Linear indigo `#5E6AD2`).
-pub fn primary_button<'a>(label: impl Into<egui::WidgetText>, p: &Palette) -> egui::Button<'a> {
-    egui::Button::new(label)
-        .fill(p.accent)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(7))
+pub fn modal_scrim_transition() -> Transition {
+    Transition::opacity()
+        .springs(SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.15, 0.0)))
 }
 
-/// Primary CTA with crisp white Lucide icon + white label.
-pub fn ic_primary_button<'a>(icon: Icon, label: &str, p: &Palette) -> egui::Button<'a> {
-    primary_button(ic_job(icon, label, 13.0, egui::Color32::WHITE), p)
+pub fn card_enter_transition() -> Transition {
+    Transition::offset(0.0, 8.0)
+        .combined(Transition::opacity())
+        .springs(motion::pair::SETTLE)
+}
+
+pub fn ts_body(size: f32) -> TextStyle {
+    TextStyle::new(size, 400.0).lh((size * 1.42).round())
+}
+
+pub fn ts_medium(size: f32) -> TextStyle {
+    TextStyle::new(size, 500.0).lh((size * 1.42).round())
+}
+
+pub fn ts_strong(size: f32) -> TextStyle {
+    TextStyle::new(size, 600.0).lh((size * 1.42).round())
+}
+
+pub fn ts_mono(size: f32) -> TextStyle {
+    TextStyle::new(size, 400.0).mono().lh((size * 1.42).round())
+}
+
+pub fn ic(i: &'static Icon, size: f32, color: Color) -> El {
+    icon(i, size).color(color).a11y_hidden()
+}
+
+pub fn hairline_h(p: &Palette) -> El {
+    el().w_full().h(1.0).fill(p.hairline).a11y_hidden()
+}
+
+/// OpenCode-style rounded square monogram badge (`[A]`, `[C]`, `[O]`, etc.)
+pub fn monogram_badge(harness: &str, project: &str, dark_mode: bool, size: f32) -> El {
+    let lower = harness.trim().to_ascii_lowercase();
+    let (ch, scale_name) = match lower.as_str() {
+        "antigravity" | "agy" => ("A", "lilac"),
+        "claude" | "claude-code" => ("C", "ember"),
+        "omp" | "oh-my-pi" => ("O", "mint"),
+        "opencode" => ("OC", "cobalt"),
+        "codex" => ("X", "amber"),
+        "dsh" => ("D", "blue"),
+        "grok" => ("G", "solaris"),
+        _ => {
+            let scales = ["cobalt", "mint", "lilac", "amber", "coral", "blue"];
+            let hash = project
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            let s = scales[hash % scales.len()];
+            let first = project
+                .chars()
+                .find(|c| c.is_ascii_alphanumeric())
+                .or_else(|| harness.chars().find(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or('?');
+            let mut buf = [0u8; 4];
+            let ch_str = first.to_ascii_uppercase().encode_utf8(&mut buf);
+            let bg = rune_theme_opencode::scale(s, dark_mode, if dark_mode { 4 } else { 3 });
+            let fg = rune_theme_opencode::scale(s, dark_mode, 11);
+            let font_sz = if size <= 18.0 { 10.0 } else { 11.0 };
+            return el()
+                .size(size, size)
+                .radius((size * 0.25).clamp(4.0, 6.0))
+                .center()
+                .fill(bg)
+                .border(1.0, with_alpha(fg, 0.22))
+                .child(text(ch_str).font(ts_strong(font_sz)).color(fg).a11y_hidden());
+        }
+    };
+
+    let bg = rune_theme_opencode::scale(scale_name, dark_mode, if dark_mode { 4 } else { 3 });
+    let fg = rune_theme_opencode::scale(scale_name, dark_mode, 11);
+    let font_sz = if ch.len() > 1 {
+        (size * 0.44).max(8.5)
+    } else if size <= 18.0 {
+        10.0
+    } else {
+        11.0
+    };
+    el()
+        .size(size, size)
+        .radius((size * 0.25).clamp(4.0, 6.0))
+        .center()
+        .fill(bg)
+        .border(1.0, with_alpha(fg, 0.22))
+        .child(text(ch).font(ts_strong(font_sz)).color(fg).a11y_hidden())
+}
+
+pub fn ghost_pill_row(
+    key: impl Into<String>,
+    active: bool,
+    p: &Palette,
+    content: El,
+) -> El {
+    row()
+        .key(key.into())
+        .center_y()
+        .gap(5.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if active { p.layer_02 } else { Color::TRANSPARENT })
+        .hover(if active { p.layer_02 } else { p.hover_fill })
+        .press(p.active_fill)
+        .press_scale(0.97)
+        .motion(motion::SNAP)
+        .focusable(true)
+        .child(content)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ghost_pill_label(
+    key: impl Into<String>,
+    ic_ref: Option<&'static Icon>,
+    label: &str,
+    size: f32,
+    active: bool,
+    ic_color: Color,
+    txt_color: Color,
+    p: &Palette,
+) -> El {
+    let mut inner = row().center_y().gap(5.0);
+    if let Some(i) = ic_ref {
+        inner = inner.child(ic(i, size, ic_color));
+    }
+    if !label.is_empty() {
+        inner = inner.child(
+            text(label)
+                .font(if active { ts_strong(size) } else { ts_body(size) })
+                .color(txt_color)
+                .a11y_hidden(),
+        );
+    }
+    ghost_pill_row(key, active, p, inner).label(label)
+}
+
+pub fn subtle_button(
+    key: impl Into<String>,
+    ic_ref: Option<&'static Icon>,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+) -> El {
+    let kit = rune_theme_opencode::kit(p.bg_base.r < 0.2);
+    let mut b = Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .disabled(!enabled);
+    if let Some(i) = ic_ref {
+        b = b.icon(i);
+    }
+    el().key(key.into()).child(b.build(kit))
+}
+
+pub fn primary_button(
+    key: impl Into<String>,
+    ic_ref: Option<&'static Icon>,
+    label: &str,
+    enabled: bool,
+    fill_color: Color,
+) -> El {
+    let mut inner = row().center_y().gap(5.0);
+    let fg = rune::Color::WHITE;
+    if let Some(i) = ic_ref {
+        inner = inner.child(ic(i, 12.5, fg));
+    }
+    inner = inner.child(text(label).font(ts_medium(12.5)).color(fg).a11y_hidden());
+    let mut b = row()
+        .key(key.into())
+        .center_y()
+        .px(11.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(fill_color)
+        .label(label)
+        .child(inner);
+    if enabled {
+        b = b
+            .hover(with_alpha(fill_color, 0.86))
+            .press(with_alpha(fill_color, 0.74))
+            .press_scale(0.97)
+            .motion(motion::SNAP)
+            .focusable(true);
+    } else {
+        b = b.opacity(0.45);
+    }
+    b
+}
+
+pub fn checkbox_row(
+    key: impl Into<String>,
+    checked: bool,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    on_toggle: impl Fn(&mut OabRuneState, &mut Tx) + 'static,
+) -> El {
+    let kit = rune_theme_opencode::kit(p.bg_base.r < 0.2);
+    el().key(key.into()).child(
+        Checkbox::new(checked)
+            .label(label)
+            .aria_disabled(!enabled)
+            .on_toggle_tx(on_toggle)
+            .build(kit),
+    )
 }
 
 pub fn bridge_glyph_and_color(
     state: &BridgeState,
     dark_mode: bool,
-) -> (&'static str, &'static str, egui::Color32) {
+) -> (&'static str, &'static str, Color) {
     let p = palette(dark_mode);
     match state {
         BridgeState::Online => ("●", "在线", p.success),
-        BridgeState::SurrogateOnline => ("◆", "替身在线", p.info),
-        BridgeState::DroppedRecoverable => ("↻", "可恢复", p.warning),
-        BridgeState::NeedsAttach => ("▲", "需 Attach", p.warning),
+        BridgeState::SurrogateOnline => ("◐", "替身在线", p.info),
+        BridgeState::DroppedRecoverable => ("◔", "可恢复", p.warning),
+        BridgeState::NeedsAttach => ("◑", "待Attach", p.warning),
         BridgeState::Unbridged => ("○", "未桥接", p.ink_dim),
     }
 }
 
 pub fn session_glyph_and_color(
-    session: &DiscoveredSession,
+    s: &DiscoveredSession,
     dark_mode: bool,
-) -> (&'static str, &'static str, egui::Color32) {
+) -> (&'static str, &'static str, Color) {
     let p = palette(dark_mode);
-    match crate::state::dormant_state(session) {
-        Some(LifecycleState::Sleeping) => ("◐", "休眠", p.ink_muted),
-        Some(LifecycleState::DeepSleep) => ("◌", "深睡", p.ink_dim),
-        _ => bridge_glyph_and_color(&session.bridge_state, dark_mode),
+    match s.lifecycle.as_ref().map(|life| life.state) {
+        Some(LifecycleState::Sleeping) => return ("◐", "休眠", p.warning),
+        Some(LifecycleState::DeepSleep) => return ("○", "深睡", p.ink_dim),
+        Some(LifecycleState::Active) | None => {}
     }
+    bridge_glyph_and_color(&s.bridge_state, dark_mode)
 }
 
-pub fn status_pill(ui: &mut egui::Ui, session: &DiscoveredSession, dark_mode: bool, compact: bool) {
-    let (glyph, label, color) = session_glyph_and_color(session, dark_mode);
-    let text = if compact {
-        glyph.to_string()
-    } else {
-        format!("{glyph} {label}")
-    };
-    let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
-    let pill = egui::Frame::new()
-        .fill(bg)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(99))
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(egui::RichText::new(text).small().strong().color(color))
-                    .selectable(false),
-            );
-        });
-    if let Some(last) = session.lifecycle.as_ref().and_then(|l| {
-        chrono::DateTime::from_timestamp_millis(l.last_activity_at)
-    }) {
-        pill.response.on_hover_text(format!(
-            "最近实际活动：{}",
-            last.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
-        ));
-    }
+pub fn status_dot(s: &DiscoveredSession, dark_mode: bool) -> El {
+    let (_glyph, _label, col) = session_glyph_and_color(s, dark_mode);
+    let breathing = s.lifecycle.as_ref().is_none_or(|l| l.state == LifecycleState::Active)
+        && matches!(
+            s.bridge_state,
+            BridgeState::Online | BridgeState::SurrogateOnline
+        );
+    live_dot(col, 7.0, breathing)
 }
 
-pub fn peer_state_badge(state: &PeerBridgeState, dark_mode: bool) -> (&'static str, egui::Color32) {
+pub fn status_pill(s: &DiscoveredSession, dark_mode: bool) -> El {
+    let (glyph, label, col) = session_glyph_and_color(s, dark_mode);
+    row()
+        .center_y()
+        .gap(4.0)
+        .px(7.0)
+        .py(2.0)
+        .radius(6.0)
+        .fill(with_alpha(col, if dark_mode { 0.14 } else { 0.11 }))
+        .border(1.0, with_alpha(col, 0.22))
+        .child(text(glyph).font(ts_body(10.0)).color(col))
+        .child(text(label).font(ts_medium(11.0)).color(col))
+}
+
+pub fn peer_state_badge(state: &PeerBridgeState, dark_mode: bool) -> (&'static str, Color) {
     let p = palette(dark_mode);
     match state {
-        PeerBridgeState::BridgeReady => ("● OAB 就绪", p.success),
-        PeerBridgeState::TailscaleOnlineNoOab => ("○ 在线(未启OAB)", p.ink_muted),
-        PeerBridgeState::PeerUnauthorized => ("✕ 未授权账号", p.danger),
-        PeerBridgeState::TailscaleOffline => ("· 离线", p.ink_dim),
+        PeerBridgeState::BridgeReady => ("● 就绪", p.success),
+        PeerBridgeState::PeerUnauthorized => ("◔ 需登录", p.warning),
+        PeerBridgeState::TailscaleOnlineNoOab => ("○ 未开Bridge", p.ink_dim),
+        PeerBridgeState::TailscaleOffline => ("✕ 离线", p.danger),
     }
 }
 
 pub fn device_tag(
-    ui: &mut egui::Ui,
     peer_id: Option<&str>,
-    peer_display: Option<&str>,
+    peer_name: Option<&str>,
     dark_mode: bool,
-) {
+) -> El {
     let p = palette(dark_mode);
-    let (icon, name, col) = match peer_id {
-        Some(pid) => {
-            let disp = peer_display.filter(|s| !s.trim().is_empty()).unwrap_or(pid);
-            (Icon::Globe, disp.to_string(), p.info)
-        }
-        None => (Icon::Monitor, "本机".to_string(), p.ink_muted),
+    let (label, col, bg) = if let Some(pid) = peer_id {
+        let name = peer_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(pid);
+        (name.to_string(), p.info, p.info_bg)
+    } else {
+        ("本机".to_string(), p.ink_muted, p.layer_02)
     };
-    ui.add(
-        egui::Label::new(ic_job(icon, &name, 11.5, col)).selectable(false),
-    );
+    row()
+        .center_y()
+        .px(7.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(bg)
+        .child(text(label).font(ts_body(11.0)).color(col))
 }
 
-pub fn ack_stepper(ui: &mut egui::Ui, model: &AckStepperModel, dark_mode: bool) {
+pub fn ack_stepper(model: &AckStepperModel, dark_mode: bool) -> El {
     let p = palette(dark_mode);
-    ui.horizontal_wrapped(|ui| {
-        if model.attempt_count > 1 {
-            ui.label(
-                egui::RichText::new(format!("#重试{}", model.attempt_count))
-                    .small()
-                    .strong()
-                    .color(p.accent),
-            );
+    let mut r = row().center_y().gap(6.0).flex_wrap();
+    for (idx, (label, status)) in model.steps.iter().enumerate() {
+        if idx > 0 {
+            r = r.child(text("›").font(ts_body(11.0)).color(p.ink_dim));
         }
-        for (idx, (label, status)) in model.steps.iter().enumerate() {
-            if idx > 0 {
-                ui.label(egui::RichText::new("—").small().color(p.hairline_strong));
-            }
-            let resp = match status {
-                AckStepStatus::Reached => ui.label(ic_job(Icon::Check, label, 11.5, p.success)),
-                AckStepStatus::Current => {
-                    ui.label(egui::RichText::new(format!("● {label}")).small().color(p.accent))
-                }
-                AckStepStatus::Unknown => ui.label(ic_job(Icon::TriangleAlert, label, 11.5, p.warning)),
-                AckStepStatus::Failed => ui.label(ic_job(Icon::X, label, 11.5, p.danger)),
-                AckStepStatus::Pending => {
-                    ui.label(egui::RichText::new(format!("· {label}")).small().color(p.ink_dim))
-                }
-            };
-            if matches!(status, AckStepStatus::Failed | AckStepStatus::Unknown) {
-                if let Some(det) = &model.failure_detail {
-                    if !det.is_empty() {
-                        resp.on_hover_text(det);
-                    }
-                }
-            }
-        }
-    });
-    if let Some(det) = &model.failure_detail {
-        if !det.is_empty() {
-            let short: String = det.chars().take(88).collect();
-            let uncertain = model.steps.iter().any(|s| s.1 == AckStepStatus::Unknown);
-            ui.label(
-                egui::RichText::new(format!("原因: {short}"))
-                    .small()
-                    .color(if uncertain { p.warning } else { p.danger }),
-            ).on_hover_text(det);
-        }
+        let (glyph, col) = match status {
+            AckStepStatus::Reached => ("✓", p.success),
+            AckStepStatus::Current => ("●", p.info),
+            AckStepStatus::Pending => ("…", p.ink_dim),
+            AckStepStatus::Unknown => ("?", p.warning),
+            AckStepStatus::Failed => ("✕", p.danger),
+        };
+        r = r.child(
+            row()
+                .center_y()
+                .gap(3.0)
+                .motion(motion::SNAP)
+                .child(text(glyph).font(ts_strong(11.0)).color(col).motion(motion::SNAP))
+                .child(text(*label).font(ts_body(11.5)).color(col).motion(motion::SNAP)),
+        );
     }
+    if let Some(detail) = &model.failure_detail {
+        r = r.child(
+            text(format!("· {detail}"))
+                .font(ts_body(11.5))
+                .color(p.danger),
+        );
+    }
+    r
 }
