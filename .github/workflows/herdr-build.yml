@@ -1,0 +1,85 @@
+# Temporary: builds the patched Herdr App and checks the Colby layer on it.
+name: herdr-build
+on:
+  push:
+    branches: [qa/herdr-0.1.21-build]
+permissions:
+  contents: read
+env:
+  HERDR_APP: 4e6c8b3b3a146925aeae9069d4c06d328c2c44a1 # v0.1.21
+  HERDR_CORE: v0.1.23
+  RUST_TOOLCHAIN: 1.95.0
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      OPT: --config profile.dev.package."*".opt-level=0 --config profile.dev.package.herdr-shell.opt-level=0
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: oab, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: herdrdev/herdr-app, ref: "${{ env.HERDR_APP }}", path: app, submodules: true, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with: { version: 0.16.0 }
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config clang libclang-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev weston xwayland imagemagick python3-xlib fonts-dejavu fonts-noto-cjk
+      - if: runner.os == 'Windows'
+        run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+      - name: Official build
+        working-directory: app
+        run: |
+          cargo build --locked $OPT
+          mkdir -p ../bin && cp target/debug/herdr-app* ../bin/ && cd ../bin && for f in herdr-app herdr-app.exe; do [ -f $f ] && mv $f official-$f; done; ls
+      - name: Patched build
+        working-directory: app
+        run: |
+          git config user.name ci && git config user.email ci@example.invalid
+          git am ../oab/integrations/herdr/patches/*.patch
+          cargo build --locked $OPT
+      - name: Colby mods load on both builds
+        run: |
+          set +e; bad=0
+          for b in bin/official-herdr-app* app/target/debug/herdr-app app/target/debug/herdr-app.exe; do
+            [ -f "$b" ] && [ "${b%.d}" = "$b" ] || continue
+            for m in oab/integrations/herdr/mods/*/; do
+              case "$b" in *.exe) ;; *) [ "$RUNNER_OS" = Windows ] && continue;; esac
+              out=$(timeout 120 "$b" check "$m" 2>&1); c=$?
+              echo "== $b $m -> $c"; echo "$out" | tail -8
+              [ $c = 0 ] || bad=1
+            done
+          done
+          exit $bad
+      - name: Patched tests
+        if: ${{ !cancelled() }}
+        working-directory: app
+        run: cargo test --locked -p herdr-app --bins $OPT -- --test-threads 4
+      - name: Core for the live check
+        if: runner.os == 'Linux'
+        run: |
+          git clone -q --depth 1 --branch "$HERDR_CORE" --recurse-submodules --shallow-submodules https://github.com/herdrdev/herdr-core core
+          cd core && cargo build --locked && ls target/debug | head -20
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: linux-bins
+          retention-days: 3
+          path: |
+            bin/official-herdr-app
+            app/target/debug/herdr-app
+            core/target/debug/hc
