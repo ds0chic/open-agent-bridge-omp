@@ -30,7 +30,7 @@ On Windows, `scripts/build-backend.ps1` or `scripts/build-all.ps1` puts a runnab
 
 ## Checks
 
-Run what your change touches, from the repository root. [CI](.github/workflows/ci.yml) runs all of it.
+Run what your change touches, from the repository root. [CI](.github/workflows/ci.yml) runs all of it except the lifecycle smoke.
 
 ```sh
 # Backend and panel
@@ -52,11 +52,12 @@ python3 -I -S -B scripts/test_v4_gate.py
 cargo build --locked --manifest-path backend/Cargo.toml --bins
 node scripts/smoke-lifecycle.mjs backend/target/debug
 
-# Herdr mods
+# Herdr mods and relay
 node --experimental-vm-modules --test "integrations/herdr/mods/**/*.test.mjs"
+python3 -B -m unittest discover -s integrations/herdr/herdr-bridge -p test_relay.py
 ```
 
-CI also runs `scripts/v4_windows.py`, which upgrades and restarts real Hub processes on Windows. CI does not run the OpenCode test and the lifecycle smoke; run them yourself.
+The DSH tests also use `backend/target/debug/oab-server`; without it they skip the real Hub. On Windows, CI also runs the Herdr installer test and `scripts/v4_windows.py`, which upgrades and restarts real Hub processes.
 
 ### Writing tests
 
