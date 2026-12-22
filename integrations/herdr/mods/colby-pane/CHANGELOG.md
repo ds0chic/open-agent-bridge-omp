@@ -1,5 +1,9 @@
 # Changes
 
+## 2026-12-22
+
+- Compared with Herdr 0.1.21 `sheet-pane`: unchanged since 0.1.20, so only the recorded version moves.
+
 ## 2026-12-07
 
 Forked again from Herdr 0.1.20 `sheet-pane`; icons come from the shipped `pane` folder.

@@ -1,5 +1,16 @@
 # Changes
 
+## 2026-12-22
+
+Ported from Herdr 0.1.21 `sheet-tabs`; compare the next version with `git diff v0.1.21 <new-tag> -- defaults/mods/sheet-tabs`.
+
+- Tabs scrolled out of view are counted on each side (`‹ 2`, `3 ›`); a click lists them under the same titles as the row. The cut edges fade; the scrollbar is gone.
+- The counts use Colby's geometry: the active slot reports its feet (18 px) but takes no room for them, and tabs start 9 px in, or at 0 in the compact row. The 9 px at each end are now real children of the strip, not padding, so a row that fits no longer scrolls by 9–18 px. `scroll_to_item` counts the first one.
+- The list is a second copy of this mod and never listens for commands, so 「全部关闭」 still runs once.
+- The mod loads on the official binary: without the native `herdr-ui` module, the import falls back to `herdr-ui.js` here, whose markers draw nothing. Only dragging a pane across tabs is missing.
+
+Verification: `view.test.mjs` lays the strip out by GPUI's rules and compares the counts at every offset, with and without the compact row. Not exercised: `herdr-app check`, either binary, a live window.
+
 ## 2026-12-07
 
 Forked again from Herdr 0.1.20 `sheet-tabs`; its icons come from the shipped `sheet-tabs`, `tabs` and `pane` folders.

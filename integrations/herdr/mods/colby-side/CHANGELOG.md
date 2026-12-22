@@ -1,5 +1,9 @@
 # Changes
 
+## 2026-12-22
+
+- Ported from Herdr 0.1.21 `sheet-side`: the dot on Settings also shows for an update that waits to be downloaded, except while automatic updates are fetching it. Nothing else changed upstream; compare the next version with `git diff v0.1.21 <new-tag> -- defaults/mods/sheet-side`.
+
 ## 2026-12-07
 
 Forked from Herdr 0.1.20 `sheet-side`; replaces `colby-spaces`, `colby-agents` and `colby-workspace-status`. It is no longer updated by Herdr: after an upstream sync, compare with `git diff v0.1.20 <new-tag> -- defaults/mods/sheet-side` and port what matters.

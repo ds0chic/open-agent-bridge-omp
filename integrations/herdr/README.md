@@ -6,18 +6,18 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `mods/colby-tabs` | 标签栏。确认「全部关闭」后，`hc server stop` 先停放会话，脚本再结束残留 core、所有 `omp.exe`、本机 relay 及其传输子进程，最后关闭 Herdr。共享 Hub 不在关闭名单内。日志在 `%TEMP%\herdr-close-all.log`。 |
+| `mods/colby-tabs` | 标签栏。放不下的标签在两侧显示数量（`‹ 2`、`3 ›`），点开是列表。确认「全部关闭」后，`hc server stop` 先停放会话，脚本再结束残留 core、所有 `omp.exe`、本机 relay 及其传输子进程，最后关闭 Herdr。共享 Hub 不在关闭名单内。日志在 `%TEMP%\herdr-close-all.log`。 |
 | `mods/colby-side` | Sheet 侧栏。Space 用官方标记和菜单；Agents 保留 Pinned、状态 → Space → Tab → 终端与 peek。侧栏底部监视 OAB，异常时显示 `N bridge`，并负责中继和角色协调。 |
 | `mods/colby-pane`、`mods/colby-pane-name` | Sheet pane 标题、悬停操作、双击重命名。 |
 | `mods/files-plus`、`mods/preview-plus` | 右侧栏共用一个 Files stack，保留文件树、Markdown/图片预览和已开预览复用。 |
-| `layouts/colby.json` | 从 v0.1.20 的 `main` 派生；保留 sheet 布局选项和官方 Changes。 |
+| `layouts/colby.json` | 从 v0.1.21 的 `main` 派生；保留 sheet 布局选项和官方 Changes。 |
 | `herdr-bridge/` | `relay.py` 随 herdr-core 运行 `bridge.py`（127.0.0.1:47000）及到 VPS 的 `ssh -R` 隧道。启动时只检查一次本机 Hub，不负责持续拉起或关闭它。 |
 
-`colby` 不再显示底部状态行。跨 Tab 拖放 pane（悬停 Tab 切过去再放下；放到 Tab 栏空白处新建 Tab）靠原生补丁，见下面的“前提”。 独立的 `colby-tabs` 保留自己的标签栏交互，不会被新版官方 `sheet-tabs` 替换。
+`colby` 不再显示底部状态行。跨 Tab 拖放 pane（悬停 Tab 切过去再放下；放到 Tab 栏空白处新建 Tab）靠原生补丁，见下面的“前提”。标签栏正常但不能跨 Tab 拖放时，查 `~/.config/herdr-app/gpui-kit.d.ts`（每次启动重写）里有没有 `PaneDropTab`：没有，就是当前运行的 Herdr 没打补丁。独立的 `colby-tabs` 保留自己的标签栏交互，不会被新版官方 `sheet-tabs` 替换。
 
 ## 前提
 
-- **打过补丁的** Herdr 桌面版 v0.1.21：以 [官方 App v0.1.21](https://github.com/herdrdev/herdr-app/releases/tag/v0.1.21) 的提交 `4e6c8b3b3a146925aeae9069d4c06d328c2c44a1` 为基线，在独立的 Herdr App 源码检出中应用 `git am <本目录>/patches/*.patch` 后构建。补丁提供 `herdr-ui` 模块；官方二进制缺少该模块，不能加载 `colby-tabs`。未启用上游发布配置的常规源码构建，不会自动更新 App 或 Core。
+- **打过补丁的** Herdr 桌面版 v0.1.21：以 [官方 App v0.1.21](https://github.com/herdrdev/herdr-app/releases/tag/v0.1.21) 的提交 `4e6c8b3b3a146925aeae9069d4c06d328c2c44a1` 为基线，在独立的 Herdr App 源码检出中应用 `git am <本目录>/patches/*.patch` 后构建。补丁提供 `herdr-ui` 模块。官方二进制没有该模块，`colby-tabs` 会改用自带的空实现 `herdr-ui.js`：标签栏照常可用，只是不能跨 Tab 拖放 pane。未启用上游发布配置的常规源码构建，不会自动更新 App 或 Core。
 - 兼容同代协议及所需方法的 herdr-core（`%LOCALAPPDATA%\Programs\herdr-core\hc.exe`）。Herdr App v0.1.21 声明的最低 Core 版本为 v0.1.11；应用补丁不会安装或升级 Core。
 - PATH 中的 PowerShell 7（`pwsh.exe`，不回退到 Windows PowerShell 5.1），供「全部关闭」使用。
 - 准备同一次 Windows OAB V4 构建的 `dist/bin/oab.exe` 和 `dist/bin/oab-server.exe`（可从匹配的 GitHub 构建产物解包）。安装脚本不会构建后端，也不需要 Panel。
