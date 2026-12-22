@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+RETIRED = {"session_info", "list_agents", "message_client_session", "wake_session",
+           "channel_clear", "manage_connectors", "agent_bridge_guide"}
 
 
 def read_json(path):
@@ -66,9 +68,7 @@ class Packages(unittest.TestCase):
         source = (ROOT / "backend/crates/oab-protocol/src/mcp.rs").read_text(encoding="utf-8")
         published = set(re.findall(r'"name": "(\w+)",\s+"description"', source))
         self.assertIn("find_sessions", published)
-        retired = {"session_info", "list_agents", "message_client_session", "wake_session",
-                   "channel_clear", "manage_connectors", "agent_bridge_guide"}
-        self.assertFalse(published & retired)
+        self.assertFalse(published & RETIRED)
         # Names in the same `snake_case` that are not tools. A new one goes here or is a stale tool.
         states = {"surrogate_online", "delivered_to_bridge", "native_inserted"}
         prompts = [ROOT / "AGENTS.md", *(ROOT / "connectors").rglob("*.md"), *(ROOT / ".opencode").rglob("*.md")]
@@ -80,7 +80,22 @@ class Packages(unittest.TestCase):
                 if file in prompts:
                     self.assertLessEqual(set(re.findall(r"`([a-z]+(?:_[a-z]+)+)\b", text)), published | states)
                 self.assertLessEqual(set(re.findall(r"mcp__open-agent-bridge__(\w+)", text)), published)
-                self.assertFalse(retired & set(re.findall(r"\w+", text)))
+                self.assertFalse(RETIRED & set(re.findall(r"\w+", text)))
+
+    def test_documents_link_to_files_and_do_not_describe_v1(self):
+        """People and agents follow these pages. Archives and changelogs may name what is gone."""
+        skipped = {"node_modules", "target", "dist", ".worktrees"}
+        pages = [file for file in ROOT.rglob("*.md") if not skipped & set(file.relative_to(ROOT).parts)]
+        self.assertIn(ROOT / "docs/cli.md", pages)
+        for file in pages:
+            text = file.read_text(encoding="utf-8")
+            with self.subTest(file=file.relative_to(ROOT).as_posix()):
+                for link in re.findall(r"\]\(([^)#\s]+)[^)]*\)", text):
+                    if not re.match(r"[a-z]+:", link):
+                        self.assertTrue((file.parent / link).exists(), link)
+                if "archive" not in file.parts and file.name != "CHANGELOG.md":
+                    self.assertFalse(RETIRED & set(re.findall(r"\w+", text)))
+                    self.assertNotIn("dist/cli", text)
 
     def test_codex_direct_directory(self):
         self.check_codex(ROOT / "connectors/codex", "oab")
