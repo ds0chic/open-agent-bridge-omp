@@ -1,5 +1,6 @@
 """Offline package contract checks. No harness, Hub or installed plugins required."""
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -54,11 +55,27 @@ class Packages(unittest.TestCase):
             self.assertIn("fromAgentId", body)
         for key in ("pendingMessageIds", "conversationId", "replyTo", "messageId"):
             self.assertIn(key, bodies["inbox"])
-        for name in ("list_agents", "message_client_session", "channel_inbox", "reply"):
+        for name in ("find_sessions", "send", "channel_inbox", "reply"):
             self.assertIn(name, skill)
         for stale in ("replyWith", "peerType", "oab codex start", "pnpm build", "npm install -g"):
             self.assertNotIn(stale, "\n".join([skill, *bodies.values()]))
         self.assertIn("oab setup antigravity --desktop", bodies["setup"])
+
+    def test_instructions_name_only_published_tools(self):
+        """An agent can only call what tools/list returns, whatever a prompt says."""
+        source = (ROOT / "backend/crates/oab-protocol/src/mcp.rs").read_text(encoding="utf-8")
+        published = set(re.findall(r'"name": "(\w+)",\s+"description"', source))
+        self.assertIn("find_sessions", published)
+        retired = {"session_info", "list_agents", "message_client_session", "wake_session",
+                   "channel_clear", "manage_connectors", "agent_bridge_guide"}
+        self.assertFalse(published & retired)
+        files = [ROOT / "AGENTS.md", *(ROOT / "connectors").rglob("*.md"),
+                 *(p for p in (ROOT / "integrations/herdr/mods").rglob("*.js"))]
+        for file in files:
+            text = file.read_text(encoding="utf-8")
+            with self.subTest(file=file.relative_to(ROOT).as_posix()):
+                self.assertLessEqual(set(re.findall(r"mcp__open-agent-bridge__(\w+)", text)), published)
+                self.assertFalse(retired & set(re.findall(r"\w+", text)))
 
     def test_codex_direct_directory(self):
         self.check_codex(ROOT / "connectors/codex", "oab")

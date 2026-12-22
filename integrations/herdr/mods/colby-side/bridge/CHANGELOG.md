@@ -1,5 +1,9 @@
 # Changes
 
+## 2026-12-22
+
+- The first prompt of a started role claims it with `manage_session(action="update", …)`. It asked for `session_info`, which the Hub stopped publishing in 2.3.0, so a started role stayed in `starting` and got no card.
+
 ## 2026-11-24
 
 - Keep Topology available in the status bar even when the bridge is healthy, so the layout can use the shipped tab bar. The button still shows unresolved bridge alerts.

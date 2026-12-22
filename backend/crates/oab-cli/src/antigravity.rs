@@ -307,7 +307,7 @@ pub fn build_session_start_output_with_cascade(
         notes.push(format!(
             "open-agent-bridge: this conversation's session id is `{cid}`. \
              When multiple Antigravity conversations are open, pass this window's `fromAgentId: \"{cid}\"` \
-             on send, reply, channel_inbox and session_info. It identifies you, not the recipient."
+             on send, reply, channel_inbox and manage_session. It identifies you, not the recipient."
         ));
     }
     if pending > 0 {

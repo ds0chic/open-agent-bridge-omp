@@ -69,7 +69,7 @@ pub fn build_injection_prompt(message: &ChannelMessage, reply_tool: &str, relaye
         }
         lines.extend([
             "Do the work the message asks for first and put the result in `message`.".to_string(),
-            "Use `reply`, not `send` / `message_client_session`. Earlier turns:".to_string(),
+            "Use `reply`, not `send`. Earlier turns:".to_string(),
             "`channel_inbox(pendingOnly=false)`.".to_string(),
         ]);
         lines.join("\n")

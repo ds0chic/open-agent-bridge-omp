@@ -14,6 +14,6 @@ For Codex CLI this requires a wrapper bound to the intended thread.
   `messageId` with `message_status`; do not send it again automatically.
 - Use `channel_inbox` to find a conversation. Read it by `conversationId`
   before using `reply`; never infer the addressee from the project directory.
-- Use `hub_status` for the configured Hub and `manage_connectors` with
-  `action: doctor` for connector information. Neither proves a specific
-  session can receive a message.
+- Use `hub_status` for the configured Hub and `oab doctor` in the terminal
+  for connector information. Neither proves a specific session can receive
+  a message.

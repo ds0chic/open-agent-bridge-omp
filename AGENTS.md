@@ -28,9 +28,9 @@ Claude 必须通过 CCR 启动，模型路由由 CCR 自己配置。首次供应
 
 ## 会话发现与收发
 
-1. 每端调用 `session_info(name="<任务 ID>:<角色>", remarks="<职责>")`，记录原生 session id。任务书维护角色、Herdr 终端、完整原生 session id 和精确 clientId 的对应表；名字不是地址。
-2. 调用 `list_agents(includeClients=true)`，核对同一 identity 下的目标。`sessionStatus: unbound` 不能收信。
-3. 调用 `message_client_session(sessionId="<完整原生 ID>", message="...", expectsResponse=true)`，或使用完整精确 `clientId`；不能用 `project=` 给这三端寻址。
+1. 每端调用 `manage_session(action="update", name="<任务 ID>:<角色>", remarks="<职责>")`，记录原生 session id。任务书维护角色、Herdr 终端、完整原生 session id 和精确 clientId 的对应表；名字不是地址。
+2. 调用 `find_sessions(view="pick")`，核对同一 identity 下的目标。`bridgeState` 须为 `online` 或 `surrogate_online` 才能收信。
+3. 调用 `send(sessionId="<完整原生 ID>", message="...", expectsResponse=true)`，或用 `target` 传完整精确 agentId；名字、项目目录不能用来寻址。
 4. 来信触发接收客户端的原生新一轮输入；忙碌的 OMP 会排在当前工作之后。用来信中的 `agentId`、`conversationId`、`replyTo` 调用 `reply`。`channel_inbox` 用于查看记录和待答，不是离线重放队列。
 5. 保存发送结果的 `conversationId`、`messageId`。结果不明用 `message_status` 查询；`delivered_to_bridge` 不代表客户端已收到。只有 `resendable: true` 时调用 `resend_message`，沿用原 messageId；`unknown` 可能已经投递，禁止重发。
 

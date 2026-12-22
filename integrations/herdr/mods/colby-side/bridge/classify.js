@@ -221,7 +221,7 @@ export function pendingCards(topology, agents, files = new Map()) {
 export function spawnArgs(role, launcher, card, space, profile = "default") {
   const { nonce, folder, task } = role.spawn;
   const slug = role.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 26);
-  const first = `先调用 open-agent-bridge 的 session_info，参数 name="${role.name}"，remarks="bind:${nonce}"。然后开始工作。\n\n${task || "等待上游分配任务。"}`;
+  const first = `先调用 open-agent-bridge 的 manage_session，参数 action="update"，name="${role.name}"，remarks="bind:${nonce}"。然后开始工作。\n\n${task || "等待上游分配任务。"}`;
   const argv = [...launcher.argv];
   const codex = argv.length === 3 && /(?:^|[\\/])oab(?:\.exe)?$/i.test(argv[0]) &&
     ((argv[1] === "wrap" && argv[2] === "codex") || (argv[1] === "codex" && argv[2] === "start"));

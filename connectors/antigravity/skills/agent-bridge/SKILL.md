@@ -9,8 +9,8 @@ Use the Hub in this session's configured profile and identity. MCP gives access 
 
 ## Find and send
 
-1. Browse `find_sessions(view="pick")` for the target's exact `agentId`, harness and availability. The compatibility tool `list_agents(includeClients=true)` lists registrations; use names and paths only to find candidates. Do not guess an ID from them or substitute a sibling window.
-2. Send once with `send(target, message)`, or the compatibility tool `message_client_session(clientId, message)`. Use the exact destination ID. In a shared Antigravity host pass **this window's** bound `fromAgentId` (or exact native cascade ID from its hook), never the recipient's. If you cannot identify the caller or the destination, stop. Do not wake, heal or retry automatically.
+1. Browse `find_sessions(view="pick")` for the target's exact `agentId`, harness and availability. Use names and paths only to find candidates. Do not guess an ID from them or substitute a sibling window.
+2. Send once with `send(target, message)`. Use the exact destination ID. In a shared Antigravity host pass **this window's** bound `fromAgentId` (or exact native cascade ID from its hook), never the recipient's. If you cannot identify the caller or the destination, stop. Do not wake, heal or retry automatically.
 3. Report the returned receipt. A Hub submission, `queued`, `delivered_to_bridge` or `accepted` is not proof of native insertion. `native_inserted` is not a read receipt; only `answered` confirms a reply. For an uncertain outcome inspect `message_status` on the original message; do not send it again.
 
 ## Inbox and reply

@@ -147,7 +147,7 @@ impl AppState {
             asleep(entry)
         };
         Self::finish_clocks(jobs).await;
-        sleeping.then(|| format!("Session {aid} is sleeping. Use wake_session(target=\"{aid}\") on this Hub first; no automatic wake or replay."))
+        sleeping.then(|| format!("Session {aid} is sleeping; this message was not delivered and is not replayed. A new `send` addressed to it reactivates it."))
     }
 
     pub(crate) async fn touch_trusted_activity(&self, agent_id: &str, identity: &str) {

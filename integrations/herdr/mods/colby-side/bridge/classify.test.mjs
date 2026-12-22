@@ -201,7 +201,7 @@ test("a new terminal gets its card as a system prompt and a one-off claim", () =
   assert.match(args[5], /^[a-z0-9_-]{1,32}$/);
   assert.ok(args.includes("--append-system-prompt=CARD"));
   assert.ok(args.includes("herdr.space=sp1"));
-  assert.match(args.at(-1), /remarks="bind:abcd1234"[\s\S]*看 src/);
+  assert.match(args.at(-1), /manage_session，参数 action="update"，name="[^"]+"，remarks="bind:abcd1234"[\s\S]*看 src/);
   assert.equal(spawnArgs(role, R.launchers.codex, "CARD", null).some((a) => a.includes("CARD")), false);
 });
 
