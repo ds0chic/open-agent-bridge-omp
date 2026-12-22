@@ -103,7 +103,7 @@ impl BridgeStore {
                 tx.execute(
                     &format!(
                         "UPDATE oab_conversation_controls
-                         SET multi_turn = ?3, max_turns = ?4, updated_at = ?5, paused = {LIFT_LIMIT_PAUSE}
+                         SET multi_turn = ?3, max_turns = ?4, updated_at = ?5
                          WHERE conversation_id = ?1 AND identity = ?2"
                     ),
                     params![
@@ -214,14 +214,15 @@ impl BridgeStore {
         })
     }
 
-    /// A new task starts: earlier turns no longer count, and a limit pause ends.
+    /// A new task starts as an ordinary conversation: asking back needs
+    /// `multiTurn` again, earlier turns no longer count, and a limit pause ends.
     pub fn restart_conversation_turns(&self, conversation_id: &str, identity: &str) -> Result<()> {
         let now = now_ms();
         self.with_conn(|conn| {
             conn.execute(
                 &format!(
                     "UPDATE oab_conversation_controls
-                     SET turn_count = 0, updated_at = ?3, paused = {LIFT_LIMIT_PAUSE}
+                     SET multi_turn = 0, turn_count = 0, updated_at = ?3, paused = {LIFT_LIMIT_PAUSE}
                      WHERE conversation_id = ?1 AND identity = ?2"
                 ),
                 params![conversation_id, identity, now],
@@ -230,6 +231,8 @@ impl BridgeStore {
         })
     }
 
+    /// A pause that lands while a message is on its way keeps its count, or the
+    /// late turn would make a person's pause look like a limit pause.
     pub fn increment_conversation_turn(
         &self,
         conversation_id: &str,
@@ -240,7 +243,7 @@ impl BridgeStore {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let rows = tx.execute(
                 "UPDATE oab_conversation_controls
-                 SET turn_count = turn_count + 1, updated_at = ?3
+                 SET turn_count = turn_count + (paused = 0), updated_at = ?3
                  WHERE conversation_id = ?1 AND identity = ?2",
                 params![conversation_id, identity, now],
             )?;
@@ -292,24 +295,19 @@ mod tests {
         // A person's pause or resume starts a fresh count, and no new task lifts the pause.
         assert_eq!(store.get_conversation_control("c1", "ns1").unwrap().unwrap().turn_count, 0);
         store.set_conversation_paused("c1", "ns1", true).unwrap();
+        assert_eq!(store.increment_conversation_turn("c1", "ns1").unwrap().turn_count, 0);
         store.restart_conversation_turns("c1", "ns1").unwrap();
         assert!(store.upsert_conversation_control("c1", "ns1", true, 1).unwrap().paused);
         store.set_conversation_paused("c1", "ns1", false).unwrap();
 
-        // A limit pause keeps its count, and a new task or a higher limit lifts it.
-        for lift in [true, false] {
-            store.increment_conversation_turn("c1", "ns1").unwrap();
-            store.pause_conversation_at_limit("c1", "ns1", 1).unwrap();
-            let limited = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
-            assert!(limited.paused && limited.at_limit());
-            if lift {
-                store.restart_conversation_turns("c1", "ns1").unwrap();
-            } else {
-                store.upsert_conversation_control("c1", "ns1", true, 2).unwrap();
-            }
-            let lifted = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
-            assert!(!lifted.paused && !lifted.at_limit());
-        }
+        // A limit pause keeps its count until a new task lifts it.
+        store.increment_conversation_turn("c1", "ns1").unwrap();
+        store.pause_conversation_at_limit("c1", "ns1", 1).unwrap();
+        let limited = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
+        assert!(limited.paused && limited.at_limit());
+        store.restart_conversation_turns("c1", "ns1").unwrap();
+        let lifted = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
+        assert!(!lifted.paused && !lifted.multi_turn && lifted.turn_count == 0);
 
         // Existing message conversation without control row can be paused in its own identity
         store

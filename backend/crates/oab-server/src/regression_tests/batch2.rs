@@ -560,18 +560,24 @@ async fn turn_limit_ends_one_exchange_and_never_locks_the_default_conversation()
     assert!(control(&conv).paused);
     // More automatic questions stay blocked, but the open one can be answered.
     assert_eq!(post("send", a, json!({"target": b, "multiTurn": true})).await.0, 409);
-    assert_eq!(post("reply", a, json!({"replyTo": id(&q2), "conversationId": conv})).await.0, 201);
+    assert_eq!(post("send", a, json!({"target": b, "multiTurn": true, "maxTurns": 200})).await.0, 409);
+    let last = json!({"replyTo": id(&q2), "conversationId": conv, "multiTurn": true, "maxTurns": 200});
+    assert_eq!(post("reply", a, last).await.0, 201);
+    assert!(control(&conv).paused, "neither a higher limit nor the last answer lifts it");
 
-    // Ordinary messages afterwards are neither blocked nor counted.
-    for _ in 0..3 {
+    // Ordinary messages afterwards are neither blocked, counted nor rate limited,
+    // and the other side cannot go on asking back.
+    for _ in 0..13 {
         let (code, q) = post("send", a, json!({"target": b})).await;
         assert_eq!(code, 201, "{q}");
         assert_eq!(q["message"]["conversationId"], conv.as_str());
+        let ask_back = json!({"replyTo": id(&q), "conversationId": conv, "expectsResponse": true});
+        assert_eq!(post("reply", b, ask_back).await.0, 400);
         assert_eq!(post("reply", b, json!({"replyTo": id(&q), "conversationId": conv})).await.0, 201);
     }
     let after = control(&conv);
-    assert!(!after.paused);
-    assert_eq!(after.turn_count, 1);
+    assert!(!after.paused && !after.multi_turn);
+    assert_eq!(after.turn_count, 0);
 
     // Resume after a limit pause gives the exchange its turns back.
     let other = "conv-b2-resume";

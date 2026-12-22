@@ -1689,6 +1689,7 @@ impl AppState {
     /// The limit stops a chain of automatic questions. It must not lock the
     /// conversation, whose ID is the same for every task between two sessions:
     /// a new task starts the count again, and a last answer is always let through.
+    /// Asking for more turns does not lift the limit, or agents would never stop.
     async fn enforce_conversation_guardrails(
         &self,
         conv_id: &str,
@@ -1721,7 +1722,9 @@ impl AppState {
                 .map_err(store_write_error)?;
             return Ok(false);
         }
-        let effective_max = req_max_turns
+        let limited = ctrl.as_ref().filter(|c| c.paused).map(|c| c.max_turns);
+        let effective_max = limited
+            .or(req_max_turns)
             .or(ctrl.as_ref().map(|c| c.max_turns))
             .unwrap_or_else(Self::default_max_turns)
             .clamp(1, 200);
@@ -1738,7 +1741,7 @@ impl AppState {
                 format!("Conversation reached maxTurns limit ({effective_max}); paused. Give the last answer with `reply` and no `expectsResponse`. A person can resume the conversation; do not work around the limit."),
             ));
         }
-        if ctrl.is_none() || explicit {
+        if ctrl.is_none() || (explicit && turn != Turn::Answer) {
             let (cid, ident) = key();
             self.db(move |db| db.upsert_conversation_control(&cid, &ident, true, effective_max))
                 .await
