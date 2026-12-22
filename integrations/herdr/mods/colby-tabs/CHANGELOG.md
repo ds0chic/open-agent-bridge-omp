@@ -9,7 +9,9 @@ Ported from Herdr 0.1.21 `sheet-tabs`; compare the next version with `git diff v
 - The list is a second copy of this mod and never listens for commands, so 「全部关闭」 still runs once.
 - The mod loads on the official binary: without the native `herdr-ui` module, the import falls back to `herdr-ui.js` here, whose markers draw nothing. Only dragging a pane across tabs is missing.
 
-Verification: `view.test.mjs` lays the strip out by GPUI's rules and compares the counts at every offset, with and without the compact row. Not exercised: `herdr-app check`, either binary, a live window.
+- The active tab leaves 84 px for the counts, so they never cut its end off. In a short row Files and Changes go down to icons first; shorter still, only the cut edges fade.
+
+Verification: `view.test.mjs` lays the strip out by GPUI's rules and compares the counts at every offset. `herdr-app check` passed on the official and the patched 0.1.21 build, on Windows and Linux; a real drag of a pane onto another tab passed in a Linux window. Not exercised: a live window on Windows.
 
 ## 2026-12-07
 
