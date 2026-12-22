@@ -22,8 +22,8 @@ open-agent-bridge/
 │       └── ui/                  # Rune views (Sessions, Conversations, Harness Center)
 │
 ├── connectors/                  # Connector assets copied beside backend binaries
-├── dsh/                         # DSH Electron/Node bridge client
-└── integrations/herdr/          # Herdr workspace-status mod (V1 HTTP compat)
+├── dsh/                         # DSH plugin, a client of the Hub
+└── integrations/herdr/          # Herdr mods, layout and relay (use the V1 HTTP routes)
 ```
 
 ### Verification of Isolation
@@ -54,7 +54,7 @@ action and is not reachable from these planes.
 
 ## 4. Hub ownership and storage
 
-One V4 Hub owns a profile and holds a separate writer lease on the selected SQLite file. A short-lived CLI coordinator verifies both generations during [replacement](hub-upgrade.md). The session registry keeps connection ownership separate from native delivery and SQLite work. The database queue serializes writes; a drain waits for admitted work including queued writes, not an external model's answer. [Delivery receipts](api-contract.md) describe what each step proves.
+One V4 Hub owns a profile and holds a separate writer lease on the selected SQLite file. A short-lived CLI coordinator verifies both generations during [replacement](hub-upgrade.md). The session registry keeps connection ownership separate from native delivery and SQLite work. The database queue serializes writes; a drain waits for admitted work including queued writes, not an external model's answer. [Message delivery](delivery.md) describes what each step proves.
 
 ## 5. Tailscale Cross-Device Peer Mesh (default profile)
 

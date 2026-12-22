@@ -10,7 +10,7 @@ To reactivate an already-open sleeping session, instead run `oab wake <exact-id>
 
 | Adapter | Fresh CLI action | Confirmation/limitations |
 | --- | --- | --- |
-| Claude Code | [`claude --session-id <generated-id>`](https://code.claude.com/docs/en/cli-reference) | Exact generated native ID. CLI/native OAB hook configuration must already work; no CCR wrapper is inferred, and alternate launches remain manual. |
+| Claude Code | [`claude --session-id <generated-id>`](https://code.claude.com/docs/en/cli-reference) | Exact generated native ID. The OAB MCP entry must already work in this project. No CCR wrapper is inferred; start Claude through a wrapper by hand. |
 | Codex | Existing `oab wrap codex` wrapper without old thread ID, which calls `thread/start` | Rejects any previously registered native ID returned by `thread/start` before saving metadata or opening the TUI, then verifies the exact confirmed fresh ID. Uses the resolved `codex.exe` or `codex.cmd` on Windows. |
 | OMP | [`omp --session-id <generated-id>`](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) | Exact generated native ID and installed OMP connector; old versions without this flag are not supported. |
 | Grok Build | Manual only | Its shared leader may own MCP processes for many UI frontends, so the launched TUI's process tree does not prove which registration is fresh. Open it with the configured leader and use the resulting exact ID. |
