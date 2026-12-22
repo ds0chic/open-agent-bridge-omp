@@ -122,6 +122,7 @@ impl AppState {
         self: &Arc<Self>,
         saved: Vec<ChannelMessage>,
         routes: Option<Vec<Route>>,
+        skipped: Vec<Value>,
     ) -> Outcome {
         let mut failed = 0;
         let mut deliveries = Vec::with_capacity(saved.len());
@@ -149,7 +150,11 @@ impl AppState {
                 json!({"targetAgentId":msg.to_agent_id,"shortId":short_id_of(seed),"message":msg}),
             );
         }
-        Ok(Submission::Broadcast { deliveries, failed })
+        Ok(Submission::Broadcast {
+            deliveries,
+            failed,
+            skipped,
+        })
     }
 
     pub(crate) async fn replay_submission(
@@ -166,7 +171,10 @@ impl AppState {
                 .await
                 .map_err(store_write_error)?;
             if let Some(messages) = messages {
-                return self.broadcast_result(messages, None).await.map(Some);
+                return self
+                    .broadcast_result(messages, None, Vec::new())
+                    .await
+                    .map(Some);
             }
         } else {
             let msg = self

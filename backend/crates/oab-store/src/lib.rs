@@ -277,6 +277,7 @@ impl BridgeStore {
             if !compute_message_status(&receipts,&msg,None,None).resendable {
                 return Ok(None);
             }
+            controls::open_control(&tx, &msg.conversation_id, msg.identity.as_deref().unwrap_or("global"))?;
             msg.attempt_count = Some(next_attempt);
             if msg.expires_at.is_some() {
                 msg.expires_at = Some(now + 300_000);
@@ -1373,7 +1374,7 @@ mod tests {
             (make_msg("b-done-2", "c-bd-2", "a1", "a3"), ReceiptRoute::NativeOnly),
         ];
         store
-            .create_broadcast_once(b_done, &make_req("k-b-done", "a1", "broadcast"))
+            .create_broadcast_once(b_done, Some(&make_req("k-b-done", "a1", "broadcast")))
             .unwrap();
         for (mid, conv, actor) in [("b-done-1", "c-bd-1", "a2"), ("b-done-2", "c-bd-2", "a3")] {
             store
@@ -1397,7 +1398,7 @@ mod tests {
             (make_msg("b-open-2", "c-bo-2", "a1", "a3"), ReceiptRoute::NativeOnly),
         ];
         store
-            .create_broadcast_once(b_open, &make_req("k-b-open", "a1", "broadcast"))
+            .create_broadcast_once(b_open, Some(&make_req("k-b-open", "a1", "broadcast")))
             .unwrap();
         store
             .add_ack(ChannelAck {

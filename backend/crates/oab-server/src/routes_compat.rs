@@ -331,17 +331,8 @@ async fn handle_create_message(
     let (saved, created) = match state.db(move |db| db.create_routed_message(msg, Some(route))).await {
         Ok(result) => result,
         Err(e) => {
-            if e.is::<oab_store::RequestConflict>() {
-                return (StatusCode::CONFLICT,Json(json!({"error":e.to_string()}))).into_response();
-            }
-            if let Some(conflict) = e.downcast_ref::<oab_store::ConversationIdentityConflict>() {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": conflict.to_string() })),
-                )
-                    .into_response();
-            }
-            return internal(e);
+            let (code, error) = crate::state::store_write_error(e);
+            return (code, Json(json!({ "error": error }))).into_response();
         }
     };
     if created {

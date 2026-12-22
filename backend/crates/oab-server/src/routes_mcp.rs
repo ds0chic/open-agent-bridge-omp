@@ -252,13 +252,21 @@ async fn submission_result(state: &AppState, submission: Submission) -> Value {
                 format!("Message {id} recorded. Check its receipt for delivery.")
             }
         }
-        Submission::Broadcast { deliveries, failed } => {
+        Submission::Broadcast { deliveries, failed, skipped } => {
             let count = deliveries.len();
-            if *failed == 0 {
+            let mut text = if *failed == 0 {
                 format!("{count} broadcast copies recorded. Check their receipts for delivery.")
             } else {
                 format!("{count} broadcast copies recorded; {failed} dispatches did not confirm delivery. Check their IDs; do not repeat the broadcast.")
+            };
+            for one in skipped {
+                text.push_str(&format!(
+                    "\nSkipped {}: {}",
+                    one["targetAgentId"].as_str().unwrap_or_default(),
+                    one["error"].as_str().unwrap_or_default()
+                ));
             }
+            text
         }
     };
     ok_json_text(&summary, submission.into_json(false))

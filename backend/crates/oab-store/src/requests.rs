@@ -1,7 +1,8 @@
 //! The client supplies a stable *intent*, not an execution journal. A request
 //! key and its actual message(s) are inserted by one IMMEDIATE transaction.
 use crate::{
-    message_payload, receipts::insert_ack, BridgeStore, ConversationIdentityConflict, ReceiptRoute,
+    controls::open_control, message_payload, receipts::insert_ack, BridgeStore,
+    ConversationIdentityConflict, ReceiptRoute,
 };
 use anyhow::{ensure, Context, Result};
 use oab_protocol::api::{parse_peer_target, ReplyRequest};
@@ -241,6 +242,7 @@ fn insert_message_with_pending_peer_reply(
     if let Some(existing) = owner.filter(|owner| owner != requested) {
         return Err(conflict(&existing).into());
     }
+    open_control(tx, &msg.conversation_id, requested)?;
     let mut payload = message_payload(msg, route)?;
     if pending_peer_reply {
         let mut value: serde_json::Value = serde_json::from_str(&payload)?;
@@ -307,23 +309,25 @@ impl BridgeStore {
         self.with_conn(|conn| broadcast(conn, req))
     }
 
-    /// Persist the original ordered fanout in full before dispatch. A retry
-    /// returns those same recipients, never newly connected sessions.
+    /// Persist the original ordered fanout in full before dispatch, or none of
+    /// it. A retry with the same request returns those same recipients, never
+    /// newly connected sessions.
     pub fn create_broadcast_once(
         &self,
         messages: Vec<(ChannelMessage, ReceiptRoute)>,
-        req: &ClientRequest,
+        request: Option<&ClientRequest>,
     ) -> Result<(Vec<ChannelMessage>, bool)> {
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            if let Some(saved) = broadcast(&tx, req)? {
-                return Ok((saved, false));
+            if let Some(req) = request {
+                if let Some(saved) = broadcast(&tx, req)? {
+                    return Ok((saved, false));
+                }
             }
             let (root, _) = messages.first().context("Broadcast has no recipients")?;
             let mut recipients = std::collections::HashSet::new();
             let mut result = Vec::with_capacity(messages.len());
             for (i, (msg, route)) in messages.iter().enumerate() {
-                check_owner(req, msg)?;
                 let target = msg
                     .to_agent_id
                     .as_deref()
@@ -333,13 +337,18 @@ impl BridgeStore {
                     RequestConflict
                 );
                 let (saved, _) = insert_message(&tx, msg, Some(*route), true)?;
-                tx.execute(
-                    "INSERT INTO oab_broadcast_rows(root_id,ordinal,message_id) VALUES(?1,?2,?3)",
-                    params![root.message_id, i as i64, saved.message_id],
-                )?;
+                if let Some(req) = request {
+                    check_owner(req, msg)?;
+                    tx.execute(
+                        "INSERT INTO oab_broadcast_rows(root_id,ordinal,message_id) VALUES(?1,?2,?3)",
+                        params![root.message_id, i as i64, saved.message_id],
+                    )?;
+                }
                 result.push(saved);
             }
-            bind_request(&tx, req, "broadcast", root)?;
+            if let Some(req) = request {
+                bind_request(&tx, req, "broadcast", root)?;
+            }
             tx.commit()?;
             Ok((result, true))
         })

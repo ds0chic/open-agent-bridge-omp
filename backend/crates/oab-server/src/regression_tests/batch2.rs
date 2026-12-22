@@ -3,7 +3,10 @@ use crate::routes_peer::{handle_peer_sessions, PeerIdentityQuery};
 use crate::tailscale::AuthorizedPeer;
 use axum::extract::{Query, State};
 use oab_protocol::api::PeerDeliverRequest;
-use oab_protocol::compat::{ChannelDeliveryState, ChannelMessage, ChannelMessageKind};
+use oab_protocol::compat::{
+    ChannelAck, ChannelDeliveryState, ChannelMessage, ChannelMessageKind, ConversationControlView,
+    RefusalProof, PRE_NATIVE_FAILURE,
+};
 use oab_store::now_ms;
 
 const SLEEP_AGE: i64 = 181 * 60 * 1000;
@@ -588,10 +591,244 @@ async fn turn_limit_ends_one_exchange_and_never_locks_the_default_conversation()
     assert_eq!(resumed.status().as_u16(), 200);
     assert_eq!(post("send", a, start).await.0, 201);
 
-    // A person's pause also stops ordinary messages, even at the limit.
-    c.post(format!("{base}/api/v1/conversations/{other}/pause?identity={ID}")).send().await.unwrap();
-    assert_eq!(post("send", a, json!({"target": b, "conversationId": other})).await.0, 409);
-    assert!(control(other).paused);
+    assert_eq!(control(other).pause_reason, None);
+}
+
+fn control(state: &AppState, conv: &str) -> ConversationControlView {
+    state.store.get_conversation_control(conv, ID).unwrap().unwrap()
+}
+
+/// What a peer Hub sends for its own `node-remote::r`.
+fn from_peer(conv: &str, id: &str, target: &str, attempt: u32) -> PeerDeliverRequest {
+    PeerDeliverRequest {
+        message_id: id.into(),
+        conversation_id: conv.into(),
+        identity: ID.into(),
+        origin_peer_id: "node-remote".into(),
+        from_agent_id: "node-remote::r".into(),
+        from_agent_name: None,
+        target: Some(target.into()),
+        content: "from a peer".into(),
+        mode: None,
+        expects_response: false,
+        auto_heal: false,
+        is_reply: false,
+        reply_to: None,
+        attempt_count: attempt,
+    }
+}
+
+/// The delivery of the message's first attempt was refused, so it may be resent.
+fn refuse_delivery(state: &AppState, message: &ChannelMessage) {
+    state.store.add_ack(ChannelAck {
+        conversation_id: message.conversation_id.clone(),
+        message_id: message.message_id.clone(),
+        state: ChannelDeliveryState::Failed,
+        actor_id: message.to_agent_id.clone().unwrap(),
+        actor_type: "bridge".into(),
+        timestamp: now_ms(),
+        detail: Some(format!("{PRE_NATIVE_FAILURE} test")),
+        attempt_count: Some(1),
+        refusal: Some(RefusalProof::NotQueued(1)),
+    }).unwrap();
+}
+
+/// No route stores or redelivers a message while a person paused its conversation,
+/// also where the turn limit had paused it before.
+#[tokio::test]
+async fn a_persons_pause_stops_every_route_until_a_person_resumes() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let (a, b, other) = ("client-claude-p-a", "client-codex-p-b", "client-codex-p-c");
+    for (aid, sid) in [(a, "sid-p-a"), (b, "sid-p-b"), (other, "sid-p-c")] {
+        register_client(&c, &base, aid, "claude", sid, ID).await;
+    }
+    let _ws = connect_stdio_ws(&base, &[a, b, other], ID).await;
+    let post = async |path: &str, body: Value| {
+        let mut full = json!({"identity": ID, "fromAgentId": a, "message": "m", "content": "m"});
+        full.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        post_status(&c, format!("{base}/{path}"), full).await
+    };
+    let act = async |conv: &str, action: &str| {
+        post_status(&c, format!("{base}/api/v1/conversations/{conv}/{action}?identity={ID}"), json!({})).await
+    };
+    let messages = |conv: &str| state.store.get_conversation(conv).unwrap().unwrap().messages.len();
+    let peer = AuthorizedPeer { peer_id: "node-remote".into(), display_name: "Remote".into() };
+
+    // The pair's default conversation reaches its turn limit; then a person pauses it.
+    let start = json!({"target": b, "multiTurn": true, "maxTurns": 1});
+    let (code, question) = post("api/v1/send", start.clone()).await;
+    assert_eq!(code, 201);
+    let question: ChannelMessage = serde_json::from_value(question["message"].clone()).unwrap();
+    let conv = question.conversation_id.clone();
+    refuse_delivery(&state, &question);
+    let v1 = json!({"toAgentId": b, "conversationId": conv, "messageId": "v1-before"});
+    assert_eq!(post("channel/messages", v1.clone()).await.0, 201);
+    let inbound = from_peer(&conv, "peer-before", b, 1);
+    state.store.create_message(ChannelMessage {
+        message_id: inbound.message_id.clone(),
+        from_agent_id: inbound.from_agent_id.clone(),
+        content: inbound.content.clone(),
+        expects_response: Some(false),
+        meta: None,
+        ..question.clone()
+    }).unwrap();
+    refuse_delivery(&state, &state.store.get_message("peer-before").unwrap().unwrap());
+    assert_eq!(post("api/v1/send", start).await.0, 409);
+    assert_eq!(control(&state, &conv).pause_reason.as_deref(), Some("limit"));
+    assert_eq!(act(&conv, "pause").await, (200, json!({"paused": true})));
+    assert_eq!(control(&state, &conv).pause_reason.as_deref(), Some("person"));
+    let before = messages(&conv);
+
+    let reply = json!({"fromAgentId": b, "conversationId": conv, "replyTo": question.message_id});
+    let resend = format!("channel/messages/{conv}/{}/resend?identity={ID}", question.message_id);
+    for (path, body) in [
+        ("api/v1/send", json!({"target": b})),
+        ("api/v1/send", json!({"target": b, "multiTurn": true, "maxTurns": 200})),
+        ("api/v1/reply", reply.clone()),
+        ("api/v1/send", json!({"broadcast": true, "conversationId": conv})),
+        ("channel/messages", json!({"toAgentId": b})),
+        (resend.as_str(), json!({})),
+    ] {
+        let (code, refused) = post(path, body.clone()).await;
+        let error = refused["error"].as_str().unwrap_or_default();
+        assert_eq!(code, 409, "{path} {body}: {refused}");
+        assert!(error.contains(&format!("oab conversations resume {conv} --identity {ID}")), "{path}: {error}");
+    }
+    // A peer's retry of a refused attempt is a delivery as well.
+    let retry = PeerDeliverRequest { attempt_count: 2, ..inbound.clone() };
+    for request in [from_peer(&conv, "peer-new", b, 1), retry.clone()] {
+        let (code, error) = state.receive_peer_delivery(&peer, request).await.unwrap_err();
+        assert!(code.as_u16() == 409 && error.contains("is paused"), "{error}");
+    }
+    // An exact repeat reports the stored message. It is no new delivery.
+    assert_eq!(post("channel/messages", v1).await.0, 200);
+    assert!(state.receive_peer_delivery(&peer, inbound).await.is_ok());
+    assert_eq!(messages(&conv), before);
+    assert_eq!(control(&state, &conv).pause_reason.as_deref(), Some("person"), "nothing lifted it");
+    assert_eq!(state.store.get_message(&question.message_id).unwrap().unwrap().attempt_count, Some(1));
+
+    // Where every recipient has its own conversation, only the paused one is left out.
+    let (code, sent) = post("api/v1/send", json!({"broadcast": true})).await;
+    assert_eq!((code, &sent["sentCount"]), (201, &json!(1)), "{sent}");
+    assert_eq!(sent["deliveries"][0]["targetAgentId"], other);
+    assert_eq!(sent["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!((&sent["skipped"][0]["targetAgentId"], &sent["skipped"][0]["conversationId"]), (&json!(b), &json!(conv)));
+    let text = mcp_text(&mcp(&c, &base, "send", json!({"identity": ID, "fromAgentId": a, "broadcast": true, "message": "m"})).await);
+    assert!(text.contains("1 broadcast copies recorded") && text.contains(&format!("Skipped {b}: ")), "{text}");
+    let theirs = sent["deliveries"][0]["message"]["conversationId"].as_str().unwrap();
+    assert_eq!(act(theirs, "pause").await.0, 200);
+    let (code, none) = post("api/v1/send", json!({"broadcast": true})).await;
+    assert_eq!(code, 409, "{none}");
+
+    assert_eq!(act(&conv, "resume").await, (200, json!({"resumed": true, "paused": false})));
+    assert!(state.receive_peer_delivery(&peer, retry).await.unwrap().accepted);
+    assert_eq!(post(&resend, json!({})).await.0, 200);
+    assert_eq!(post("api/v1/reply", reply).await.0, 201);
+    assert_eq!(post("api/v1/send", json!({"target": b})).await.0, 201);
+}
+
+/// A resend repeats a message that was already admitted, so the limit does not
+/// stop it. A broadcast copy is a new task, like a plain send.
+#[tokio::test]
+async fn a_limit_pause_allows_a_resend_and_ends_with_a_broadcast() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let (a, b) = ("client-claude-l-a", "client-codex-l-b");
+    register_client(&c, &base, a, "claude", "sid-l-a", ID).await;
+    register_client(&c, &base, b, "codex", "sid-l-b", ID).await;
+    let mut ws = connect_stdio_ws(&base, &[a, b], ID).await;
+    let send = async |extra: Value| {
+        let mut body = json!({"identity": ID, "fromAgentId": a, "message": "m"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        post_status(&c, format!("{base}/api/v1/send"), body).await
+    };
+    let start = json!({"target": b, "multiTurn": true, "maxTurns": 1});
+    let (_, question) = send(start.clone()).await;
+    let question: ChannelMessage = serde_json::from_value(question["message"].clone()).unwrap();
+    let conv = question.conversation_id.clone();
+    refuse_delivery(&state, &question);
+    let mut events = state.event_tx.subscribe();
+    let (code, refused) = send(start).await;
+    assert_eq!(code, 409);
+    assert!(refused["error"].as_str().unwrap().contains("oab conversations resume"), "{refused}");
+    let mut seen = Vec::new();
+    let mut drain = |seen: &mut Vec<String>| {
+        while let Ok(event) = events.try_recv() { seen.push(event.event.event_type); }
+    };
+    drain(&mut seen);
+    assert_eq!(seen, ["channel.conversation.paused"]);
+
+    // Both API generations say what is paused and why, in the list and in the detail.
+    let limited = json!({"paused": true, "pauseReason": "limit", "multiTurn": true, "maxTurns": 1, "turnCount": 1});
+    for prefix in ["api/v1", "channel"] {
+        let get = async |path: String| -> Value { c.get(path).send().await.unwrap().json().await.unwrap() };
+        let list = get(format!("{base}/{prefix}/conversations?identity={ID}")).await;
+        assert_eq!(list[0]["control"], limited, "{prefix}");
+        assert_eq!(get(format!("{base}/{prefix}/conversations/{conv}?identity={ID}")).await["control"], limited, "{prefix}");
+    }
+
+    let resend = format!("{base}/channel/messages/{conv}/{}/resend?identity={ID}", question.message_id);
+    let (code, resent) = post_status(&c, resend, json!({})).await;
+    assert_eq!(code, 200, "{resent}");
+    assert_eq!(next(&mut ws, "channel.message").await["data"]["messageId"], question.message_id.as_str());
+    let after = control(&state, &conv);
+    assert!(after.paused && after.turn_count == 1, "a resend is no turn");
+
+    assert_eq!(send(json!({"broadcast": true})).await.0, 201);
+    assert_eq!(control(&state, &conv), ConversationControlView { max_turns: 1, ..Default::default() });
+
+    seen.clear();
+    drain(&mut seen);
+    seen.clear();
+    for (action, code, event) in [("pause", 200, "paused"), ("resume", 200, "resumed")] {
+        let url = format!("{base}/api/v1/conversations/{conv}/{action}?identity={ID}");
+        assert_eq!(post_status(&c, url, json!({})).await.0, code);
+        drain(&mut seen);
+        assert_eq!(std::mem::take(&mut seen), [format!("channel.conversation.{event}")]);
+    }
+    // A conversation that nobody paused or limited has no control row.
+    let (_, plain) = send(json!({"target": b, "conversationId": "conv-l-plain"})).await;
+    assert_eq!(plain["message"]["conversationId"], "conv-l-plain");
+    let detail = state.store.get_conversation("conv-l-plain").unwrap().unwrap();
+    assert!(serde_json::to_value(&detail).unwrap().get("control").is_none());
+}
+
+/// People and agents act at the same moment: once a pause is confirmed, no
+/// message lands before the resume, and the pause is still a person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_send_slips_past_or_lifts_a_pause_that_lands_in_between() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let (a, b) = ("client-claude-r-a", "client-codex-r-b");
+    register_client(&c, &base, a, "claude", "sid-r-a", ID).await;
+    register_client(&c, &base, b, "codex", "sid-r-b", ID).await;
+    let _ws = connect_stdio_ws(&base, &[a, b], ID).await;
+    for round in 0..12 {
+        let conv = format!("conv-race-{round}");
+        // Every second conversation starts out paused by the limit.
+        let start = json!({"identity": ID, "fromAgentId": a, "target": b, "conversationId": conv, "message": "m", "multiTurn": true, "maxTurns": 1});
+        assert_eq!(post_status(&c, format!("{base}/api/v1/send"), start.clone()).await.0, 201);
+        if round % 2 == 0 {
+            assert_eq!(post_status(&c, format!("{base}/api/v1/send"), start).await.0, 409);
+        }
+        let mut sends = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let (c, base, conv) = (c.clone(), base.clone(), conv.clone());
+            sends.spawn(async move {
+                let mut body = json!({"identity": ID, "fromAgentId": a, "conversationId": conv, "message": "m"});
+                if i % 3 == 0 { body["broadcast"] = json!(true); } else { body["target"] = json!(b); }
+                let code = post_status(&c, format!("{base}/api/v1/send"), body).await.0;
+                assert!(code == 201 || code == 409, "{code}");
+            });
+        }
+        assert!(state.set_conversation_paused(&conv, ID, true).await.unwrap());
+        let stored = state.store.get_conversation(&conv).unwrap().unwrap().messages.len();
+        while let Some(done) = sends.join_next().await { done.unwrap(); }
+        assert_eq!(state.store.get_conversation(&conv).unwrap().unwrap().messages.len(), stored);
+        let after = control(&state, &conv);
+        assert!(after.paused && after.pause_reason.as_deref() == Some("person"), "{after:?}");
+    }
 }
 
 #[tokio::test]

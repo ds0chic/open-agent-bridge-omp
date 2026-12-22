@@ -107,7 +107,7 @@ pub(crate) use oab_store::ReceiptRoute as Route;
 /// What a message does to the turn limit of a multi-turn conversation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
-    /// `send`. Without `multiTurn` or `maxTurns` it starts a new task.
+    /// `send` or one copy of a broadcast. Without `multiTurn` or `maxTurns` it starts a new task.
     Send,
     /// A reply that asks back, so the chain goes on.
     Question,
@@ -125,7 +125,7 @@ impl Turn {
 /// JSON by default and expose the immediate dispatch result only on request.
 pub(crate) enum Submission {
     Direct { body: Value, state: ChannelDeliveryState },
-    Broadcast { deliveries: Vec<Value>, failed: usize },
+    Broadcast { deliveries: Vec<Value>, failed: usize, skipped: Vec<Value> },
 }
 
 impl Submission {
@@ -181,11 +181,14 @@ impl Submission {
                 }
                 body
             }
-            Self::Broadcast { deliveries, failed } => {
+            Self::Broadcast { deliveries, failed, skipped } => {
                 let mut body = json!({
                     "ok": true, "broadcast": true,
                     "sentCount": deliveries.len(), "deliveries": deliveries
                 });
+                if !skipped.is_empty() {
+                    body["skipped"] = json!(skipped);
+                }
                 if include_receipt {
                     body["failedCount"] = json!(failed);
                 }
@@ -1868,16 +1871,9 @@ impl AppState {
                     format!("No live sessions available in identity `{identity}` for broadcast."),
                 ));
             }
-            if include_idle {
-                for (item, _) in &targets {
-                    if item.lifecycle.is_some_and(|l| l.state != LifecycleState::Active) {
-                        if let Some(aid) = item.agent_id.as_deref() {
-                            let _ = self.auto_reactivate_for_delivery(aid, identity).await?;
-                        }
-                    }
-                }
-            }
             let mut messages = Vec::with_capacity(targets.len());
+            let mut skipped = Vec::new();
+            let mut refusal = None;
             for (item, route) in targets {
                 let Some(to_agent_id) = item.agent_id else {
                     continue;
@@ -1885,6 +1881,18 @@ impl AppState {
                 let conv_id = req.conversation_id.clone().unwrap_or_else(|| {
                     deterministic_conv_id(&from_id, &to_agent_id)
                 });
+                match self.enforce_conversation_guardrails(&conv_id, identity, Turn::Send, None, None).await {
+                    Ok(_) => {}
+                    Err((code, error)) if code.is_client_error() => {
+                        skipped.push(json!({"targetAgentId":to_agent_id,"conversationId":conv_id,"error":error}));
+                        refusal.get_or_insert((code, error));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+                if item.lifecycle.is_some_and(|l| l.state != LifecycleState::Active) {
+                    self.auto_reactivate_for_delivery(&to_agent_id, identity).await?;
+                }
                 let msg = ChannelMessage {
                     conversation_id: conv_id,
                     message_id: Uuid::new_v4().to_string(),
@@ -1905,14 +1913,13 @@ impl AppState {
                 };
                 messages.push((msg,route));
             }
+            if let Some(refusal) = refusal.filter(|_| messages.is_empty()) {
+                return Err(refusal);
+            }
             let routes = messages.iter().map(|(_,route)|*route).collect::<Vec<_>>();
-            let (saved, created) = self.db(move |s| {
-                if let Some(request)=request {return s.create_broadcast_once(messages,&request);}
-                let saved=messages.into_iter().map(|(m,r)|s.create_routed_message(m,Some(r)).map(|(m,_)|m))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                Ok((saved,true))
-            }).await.map_err(store_write_error)?;
-            return self.broadcast_result(saved,created.then_some(routes)).await;
+            let (saved, created) = self.db(move |s| s.create_broadcast_once(messages, request.as_ref()))
+                .await.map_err(store_write_error)?;
+            return self.broadcast_result(saved,created.then_some(routes),skipped).await;
         }
 
         let remote_pair = req
@@ -2693,7 +2700,10 @@ impl AppState {
             let (id, n)=(id.to_owned(),status.attempt_count);
             self.db(move |s| s.advance_routed_attempt(&id, n, n.saturating_add(1), Some(route))).await
         }
-            .map_err(internal)?
+            .map_err(|e| {
+                let (code, error) = store_write_error(e);
+                (code, json!({"error": error}))
+            })?
             .ok_or_else(|| {
                 (
                     StatusCode::CONFLICT,
@@ -3230,7 +3240,7 @@ impl AppState {
                 let id = req.message_id.clone();
                 self.db(move |s| s.advance_routed_attempt(&id,cur_attempt,req.attempt_count,Some(route))).await
             }
-                .map_err(internal_error)?
+                .map_err(store_write_error)?
                 .ok_or_else(|| (StatusCode::CONFLICT, "Message or delivery evidence changed.".into()))?;
             let mut ev_rx = self.event_tx.subscribe();
             let (st, det) = self
@@ -3557,7 +3567,7 @@ fn classify_peer_deliver_err(
             ChannelDeliveryState::Failed,
             Some(RefusalProof::NotQueued(attempt)),
             format!("{PRE_NATIVE_FAILURE} remote peer rejected ({status}): {peer_err}"),
-            (status, peer_err),
+            (status, format!("Peer `{remote_peer_id}` refused it: {peer_err}")),
         ),
         Ok((status, peer_err)) => (
             ChannelDeliveryState::Unknown,
@@ -3624,7 +3634,7 @@ fn internal_error(e: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
-fn store_write_error(e: anyhow::Error) -> (StatusCode, String) {
+pub(crate) fn store_write_error(e: anyhow::Error) -> (StatusCode, String) {
     if e.is::<oab_store::RequestConflict>()
         || e.is::<oab_store::ConversationIdentityConflict>()
         || e.is::<oab_store::ConversationPaused>()

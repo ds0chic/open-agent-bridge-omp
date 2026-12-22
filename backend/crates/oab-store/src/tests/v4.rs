@@ -1,6 +1,6 @@
 //! Storage-only migration, replay, contention and failure contracts. No live Hub.
 use super::*;
-use oab_protocol::compat::ChannelDeliveryState as State;
+use oab_protocol::compat::{ChannelDeliveryState as State, ConversationControlView};
 use serde_json::json;
 use std::{sync::Barrier, thread};
 
@@ -758,14 +758,14 @@ fn broadcast_request_is_atomic_and_preserves_the_original_ordered_fanout() {
     store.exec_raw_batch(
         "CREATE TRIGGER force_second_failure BEFORE INSERT ON channel_messages WHEN NEW.message_id='a'
         BEGIN SELECT RAISE(ABORT,'test rollback'); END;").unwrap();
-    assert!(store.create_broadcast_once(original.clone(), &req).is_err());
+    assert!(store.create_broadcast_once(original.clone(), Some(&req)).is_err());
     assert!(store.lookup_broadcast(&req).unwrap().is_none());
     assert!(store.get_message("b").unwrap().is_none());
     store
         .exec_raw_batch("DROP TRIGGER force_second_failure")
         .unwrap();
-    assert!(store.create_broadcast_once(original, &req).unwrap().1);
-    let (same, created) = store.create_broadcast_once(vec![make("c")], &req).unwrap();
+    assert!(store.create_broadcast_once(original, Some(&req)).unwrap().1);
+    let (same, created) = store.create_broadcast_once(vec![make("c")], Some(&req)).unwrap();
     assert!(!created);
     assert_eq!(
         same.iter()
@@ -1192,4 +1192,60 @@ fn existing_valid_v4_backup_is_not_overwritten_on_migration() {
             name.starts_with("mig.sqlite.v4.") && name.ends_with(".bak")
         });
     assert!(has_sibling, "expected a sibling .v4.<ts>.bak backup file");
+}
+
+/// 2.4.0 stored no reason. Only the pairs that it locked at their turn limit may
+/// open by themselves; every other pause waits for a person.
+#[test]
+fn v5_pauses_get_their_reason_and_implicit_start_leaves_them_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.sqlite");
+    let message = |conv: &str, id: String| ChannelMessage { conversation_id: conv.into(), ..rc7_message(&id) };
+    // conversation, multi_turn, max_turns, turn_count, paused, reason after the upgrade
+    let rows = [
+        ("limit", 1, 2, 2, 1, Some("limit")),
+        ("limit-with-a-smaller-request", 1, 20, 2, 1, None),
+        ("person", 1, 20, 1, 1, None),
+        ("person-on-a-plain-conversation", 0, 20, 0, 1, None),
+        ("at-the-limit-but-open", 1, 2, 2, 0, None),
+    ];
+    {
+        let store = BridgeStore::open(&path).unwrap();
+        store.exec_raw_batch("ALTER TABLE oab_conversation_controls DROP COLUMN pause_reason; PRAGMA user_version=5;").unwrap();
+        for (conv, multi, max, turns, paused, _) in rows {
+            store.exec_raw_batch(&format!(
+                "INSERT INTO oab_conversation_controls VALUES('{conv}','global',{multi},{max},{turns},{paused},7)"
+            )).unwrap();
+        }
+        put(&store.conn.lock().unwrap(), &message("limit", "old".into()));
+    }
+    let backup = dir.path().join("hub.sqlite.v5.bak");
+    assert!(BridgeStore::open_current(&path).is_err());
+    assert_eq!(schema_version(&path).unwrap(), 5);
+    assert!(!backup.exists());
+
+    let store = BridgeStore::open(&path).unwrap();
+    assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION);
+    assert_eq!(schema_version(&backup).unwrap(), 5);
+    let old = Connection::open(&backup).unwrap();
+    assert_eq!(count(&old, "SELECT count(*) FROM oab_conversation_controls"), rows.len());
+    assert!(old.prepare("SELECT pause_reason FROM oab_conversation_controls").is_err());
+    assert!(store.get_message("old").unwrap().is_some());
+    for (conv, multi, max, turns, paused, reason) in rows {
+        let after = store.get_conversation_control(conv, "global").unwrap().unwrap();
+        assert_eq!(after, ConversationControlView {
+            paused: paused == 1, pause_reason: reason.map(str::to_owned),
+            multi_turn: multi == 1, max_turns: max, turn_count: turns,
+        }, "{conv}");
+        // The new task that the server starts for a plain send.
+        store.restart_conversation_turns(conv, "global").unwrap();
+        let sent = store.create_message(message(conv, format!("new-{conv}")));
+        if paused == 1 && reason.is_none() {
+            assert!(sent.unwrap_err().is::<ConversationPaused>(), "{conv}");
+            assert!(store.set_conversation_paused(conv, "global", false).unwrap());
+            store.create_message(message(conv, format!("new-{conv}"))).unwrap();
+        } else {
+            sent.unwrap();
+        }
+    }
 }
