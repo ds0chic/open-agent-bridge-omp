@@ -10,21 +10,7 @@ import tempfile
 import threading
 import time
 
-
-def require(value, reason):
-    if not value:
-        raise AssertionError(reason)
-
-
-def until(check, reason, timeout=25):
-    end = time.monotonic() + timeout
-    while True:
-        result = check()
-        if result:
-            return result
-        if time.monotonic() >= end:
-            raise TimeoutError(reason)
-        time.sleep(0.1)
+from v4_checks import REPORTED, CheckFailed, require, until
 
 
 def function(dll, name, result, *args):
@@ -121,11 +107,11 @@ class Ownership:
 def check_launch(images, count):
     # Job notifications are not guaranteed to arrive. A short-lived child
     # with no readable image is missing evidence, never proof of zero starts.
-    require(len(images) == count and "omp-windows-x64.exe" in images,
-            "incomplete process evidence for extension startup")
-    require(not set(images).intersection({"powershell.exe", "powershell_ise.exe", "pwsh.exe",
-                                          "oab.exe", "open-agent-bridge.exe"}),
-            "PowerShell or an OAB companion started with OMP")
+    seen = f"{count} processes started, identified: {', '.join(images) or 'none'}"
+    require(len(images) == count, "incomplete process evidence for extension startup: " + seen)
+    require("omp-windows-x64.exe" in images, "OMP itself is not in the evidence: " + seen)
+    extra = set(images) & {"powershell.exe", "powershell_ise.exe", "pwsh.exe", "oab.exe", "open-agent-bridge.exe"}
+    require(not extra, "PowerShell or an OAB companion started with OMP: " + seen)
 
 
 class StartupAudit:
@@ -169,31 +155,50 @@ class StartupAudit:
                     self.images.append(Path(path.value).name.casefold())
                 finally:
                     self.owner.close(h)
-        except Exception:
-            self.failed = True
+        except Exception as error:
+            self.failed = type(error).__name__
 
     def __enter__(self):
         while self.poll(0) is not None:
             pass
         self.before = self.owner.accounting().total
-        self.images, self.failed, self.stop = [], False, threading.Event()
+        self.images, self.failed, self.stop = [], None, threading.Event()
         self.thread = threading.Thread(target=self.watch, daemon=True)
         self.thread.start()
         return self
 
     def __exit__(self, kind, *_):
+        # Windows counts a process before it queues the notification. Give the
+        # evidence a moment to catch up, and judge one consistent snapshot.
+        end = time.monotonic() + 3
+        while True:
+            images, count = self.images[:], self.owner.accounting().total - self.before
+            if kind or self.failed or len(images) == count or time.monotonic() > end:
+                break
+            time.sleep(0.05)
         self.stop.set()
         self.thread.join(timeout=2)
         if kind is None:
-            require(not self.thread.is_alive() and not self.failed, "missing owned process identity")
-            check_launch(self.images, self.owner.accounting().total - self.before)
+            require(not self.thread.is_alive(), "process audit did not stop")
+            require(not self.failed, f"could not identify an owned process: {self.failed}")
+            check_launch(images, count)
 
 
-def supervise():
-    # The worker cannot launch anything before assignment. A worker timeout
-    # closes only this unnamed job; temp removal happens after the tree exits.
+def removed(tree):
+    try:
+        tree.cleanup()
+    except PermissionError:
+        return False  # Windows can hold a DLL for a moment after its process ended
+    return True
+
+
+def supervise(limit):
+    # The worker cannot launch anything before assignment. Ending it closes only
+    # this unnamed job; temp removal happens after the tree exits. The worker's
+    # own steps report every ordinary failure; `limit` is only the backstop.
     owner = Ownership()
-    with tempfile.TemporaryDirectory(prefix="oab-v4-") as directory:
+    tree = tempfile.TemporaryDirectory(prefix="oab-v4-")
+    try:
         try:
             info = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [owner.job]})
             os.set_handle_inheritable(owner.job, True)
@@ -205,9 +210,15 @@ def supervise():
                     checked(owner.assign(owner.job, process))
                 finally:
                     owner.close(process)
-                data = json.dumps({"job": owner.job, "directory": directory}).encode()
-                worker.communicate(data + b"\n", timeout=420)
-                require(worker.returncode == 0, "V4 fixture failed")
+                data = json.dumps({"job": owner.job, "directory": tree.name}).encode()
+                try:
+                    worker.communicate(data + b"\n", timeout=limit)
+                except subprocess.TimeoutExpired:
+                    raise CheckFailed(f"overall {limit} s backstop reached; the last 'ok' line above names "
+                                      "the step before the one that hangs") from None
+                if worker.returncode == REPORTED:
+                    return False
+                require(worker.returncode == 0, f"worker ended with code {worker.returncode} outside any step")
             finally:
                 if worker.poll() is None:
                     worker.kill()
@@ -221,7 +232,10 @@ def supervise():
                     until(owner.empty, "fixture descendants still running", 10)
             finally:
                 owner.close(owner.job)
+    finally:
+        until(lambda: removed(tree), "synthetic tree still locked", 15)
     print(json.dumps({"cleanup": "owned job empty and synthetic tree removed"}), flush=True)
+    return True
 
 
 class VisiblePanel:
