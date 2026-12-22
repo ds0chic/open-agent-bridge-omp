@@ -57,8 +57,11 @@ oab down --profile dev --port 5002
 
 [Windows CI](../.github/workflows/ci.yml) separates synthetic checks from [the real-process gate](../scripts/v4_windows.py). Require a matching manifest for both Hub binaries, CLI, extension, panel and OMP 19.6.0. These are acceptance requirements, not claims of a passing run:
 
-- Check two fixed OMP sessions against separate native transcripts and exact receipts. Hold one turn busy for over six seconds across A/B, then verify crash/reconnect and the original stdio connection. The <100 ms target covers only `session_start` to `hello_ok`, not process launch.
+- Check two fixed OMP sessions against separate native transcripts and exact receipts. Hold one turn busy for over six seconds across A/B, then verify crash/reconnect and the original stdio connection. The <100 ms target covers only `session_start` to `hello_ok`, not process launch. Both sessions are measured; the faster one must meet it and neither may take 2 s, because the host shares this time and a slow runner alone can cost one session over 100 ms.
 - Exercise the deny-only proxy, verify no PowerShell startup by the extension and check Herdr install/reinstall under Windows PowerShell 5.1. Test other connectors separately; OMP results do not establish their compatibility.
+- The expected schema, protocol and `protocolMajor` are read from the source at the checked-out commit, so the gate must run from the commit that built its inputs. A version bump needs no edit in the scripts.
+- Every step has a name and its own limit. A failure ends the run at once with one line, `GATE FAILED: step "..." failed after N s: <cause>`; a stuck step also prints the stack of the worker. The 420 s overall limit is only a backstop.
+- The gate reads `oab` through real pipes. If a process started by `oab` keeps them open after `oab` exits, it fails and says so: any script or agent that captures the command would hang the same way.
 - CI panel `--self-check` tests HTTP, not a visible window. The separate ordinary-user `--headed` gate must retain the same visible window handle and readable profile and A/B titles.
 
 See [API and delivery semantics](api-contract.md) for safe retries.

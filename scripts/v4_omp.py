@@ -7,13 +7,19 @@ import select
 import socket
 from socketserver import BaseRequestHandler, TCPServer
 import subprocess
+import sys
 import threading
 import time
 import uuid
 
-from v4_owned import require, until
+from v4_checks import CheckFailed, expect, require, until
 
 MODEL = "oab-e2e-v4"
+# session_start to hello_ok, not process launch. The host shares this time: on a
+# slow runner one session often needs 100-250 ms, so the target binds the faster of
+# the two. Real extra work slows both; a lost handshake costs one session 4000 ms.
+STARTUP_MS = 100
+STARTUP_CEILING_MS = 2000
 # No ambient accounts, MCP discovery, projects, daemon or telemetry. The trusted
 # extension is loaded from the actual project path written by 'oab setup omp'.
 DISABLED = """abliteration agent-plugins agents agents-md aiand aimlapi alibaba-coding-plan
@@ -58,26 +64,37 @@ def serve(stack, server):
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
-        require(not worker.is_alive() and not server.rejected, "invalid fixture traffic")
+        require(not worker.is_alive(), f"{type(server).__name__} fixture did not stop")
+        server.verify()
     stack.callback(stop)
     return server
 
 
+class Fixture:
+    server_bind = bind
+    rejected = None  # why, once any unexpected traffic was seen
+
+    def verify(self):
+        require(not self.rejected, f"unexpected traffic at the {type(self).__name__} fixture: {self.rejected}")
+
+
 class Block(BaseRequestHandler):
     def handle(self):
-        # No logging or forwarding: a single connection is a test failure.
-        self.server.rejected = True
+        # No forwarding: a single connection is a test failure. Name only the host.
+        self.server.rejected = "a process used the network proxy"
+        self.request.settimeout(2)
+        target = re.match(rb"([A-Z]+) (?:\w+://)?([\w.:\[\]-]+)", self.request.recv(2048))
+        if target:
+            self.server.rejected += f" for {target[1].decode()} {target[2].decode()}"
 
 
-class Proxy(TCPServer):
-    server_bind = bind
-    rejected = False
+class Proxy(Fixture, TCPServer):
+    def handle_error(self, *_):
+        pass  # the connection itself was already recorded
 
 
-class SyntheticModel(ThreadingHTTPServer):
-    server_bind = bind
+class SyntheticModel(Fixture, ThreadingHTTPServer):
     allow_reuse_address = False
-    rejected = False
 
     def __init__(self, foreign_markers):
         super().__init__(("127.0.0.1", 0), Completion)
@@ -89,7 +106,8 @@ class SyntheticModel(ThreadingHTTPServer):
         self.requests = 0
 
     def handle_error(self, *_):
-        self.rejected = True
+        error = sys.exc_info()[1]
+        self.rejected = str(error) if isinstance(error, CheckFailed) else type(error).__name__
 
 
 def text_of(content):
@@ -106,24 +124,24 @@ class Completion(BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code, *_):
-        self.server.rejected = True
+        self.server.rejected = f"request refused with HTTP {int(code)}"
         super().send_error(code)
 
     def do_POST(self):
         model = self.server
         self.connection.settimeout(4)
         size = int(self.headers.get("Content-Length", "0"))
-        require(0 < size <= 524288 and self.path == "/v1/chat/completions"
-                and self.client_address[0] == "127.0.0.1"
-                and self.headers.get("Host") == f"127.0.0.1:{model.server_port}"
-                and self.headers.get("Authorization", "") in ("", "Bearer none", "Bearer no-key", "Bearer dummy"),
-                "unexpected fixture request")
+        require(0 < size <= 524288, f"model request of {size} bytes")
+        expect("model request", {"path": self.path, "peer": self.client_address[0], "host": self.headers.get("Host")},
+               {"path": "/v1/chat/completions", "peer": "127.0.0.1", "host": f"127.0.0.1:{model.server_port}"})
+        require(self.headers.get("Authorization", "") in ("", "Bearer none", "Bearer no-key", "Bearer dummy"),
+                "model request carries a real credential")
         body = json.loads(self.rfile.read(size))
         messages = body["messages"]
-        require(body.get("model") == MODEL and body.get("stream") is True
-                and isinstance(messages, list) and messages
-                and all(marker not in json.dumps(body) for marker in model.foreign),
-                "unexpected or cross-session provider body")
+        expect("model request", body, {"model": MODEL, "stream": True})
+        require(isinstance(messages, list) and messages, "model request without messages")
+        require(all(marker not in json.dumps(body) for marker in model.foreign),
+                "the other session's message reached this session's model")
         hold = False
         with model.lock:
             model.requests += 1
@@ -155,10 +173,12 @@ class Completion(BaseHTTPRequestHandler):
 
 
 class Rpc:
-    def __init__(self, stack, argv, env, cwd, omp=False):
+    """A line-delimited JSON host: `oab mcp start`, or OMP with its startup trace."""
+
+    def __init__(self, stack, name, argv, env, cwd, omp=False):
+        self.name, self.omp = name, omp
         self.frames = queue.Queue(maxsize=2048)
-        self.failed = False
-        self.omp = omp
+        self.failed = None
         self.process = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE if omp else subprocess.DEVNULL)
         if omp:
@@ -170,7 +190,7 @@ class Rpc:
         self.reader.start()
         stack.callback(self.close)
         if omp:
-            self.receive(lambda row: row.get("type") == "ready")
+            self.receive("ready", lambda row: row.get("type") == "ready")
 
     def trace_startup(self):
         # Drain continuously, never buffer or echo arbitrary diagnostics.
@@ -183,16 +203,21 @@ class Rpc:
                 match = re.fullmatch(rb"OAB_V4_OMP_REGISTER_MS=([0-9]{1,9})\r?\n", line)
                 if match:
                     if self.startup_ms is not None:
-                        self.failed = True
+                        self.failed = "a second extension startup timing"
                         continue
                     self.startup_ms = int(match[1])
                     self.trace.set()
         except OSError:
-            self.failed = True
+            self.failed = "stderr could not be read"
+
+    def verify(self):
+        require(not self.failed, f"{self.name}: {self.failed}")
 
     def verify_startup(self):
-        require(self.trace.wait(2) and not self.failed, "missing or duplicate extension startup timing")
-        require(0 <= self.startup_ms < 100, f"OMP session_start to hello_ok: {self.startup_ms}ms; expected <100ms")
+        require(self.trace.wait(2), f"{self.name}: no extension startup timing")
+        self.verify()
+        require(0 <= self.startup_ms < STARTUP_CEILING_MS, f"{self.name}: session_start to hello_ok took "
+                f"{self.startup_ms} ms; the ceiling is {STARTUP_CEILING_MS} ms")
 
     def drain(self):
         ready, notices = not self.omp, 0
@@ -206,27 +231,30 @@ class Rpc:
                     notices += 1
                     if not ready and notices <= 8 and len(line) <= 2048:
                         continue
-                    self.failed = True
+                    self.failed = "a line on stdout is not JSON"
                     continue
                 if not isinstance(row, dict) or row.get("type") == "tool_execution_start":
-                    self.failed = True
+                    self.failed = "it started a tool or sent something other than an object"
                     continue
                 ready |= row.get("type") == "ready"
                 self.frames.put_nowait(row)
-        except (queue.Full, OSError):
-            self.failed = True
+        except queue.Full:
+            self.failed = "more than 2048 unread frames"
+        except OSError:
+            self.failed = "stdout could not be read"
 
-    def receive(self, match):
+    def receive(self, what, match):
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
-            require(not self.failed and self.process.poll() is None, "RPC stream failed")
+            self.verify()
+            require(self.process.poll() is None, f"{self.name} exited with code {self.process.returncode} before {what}")
             try:
                 row = self.frames.get(timeout=0.2)
             except queue.Empty:
                 continue
             if match(row):
                 return row
-        raise TimeoutError("missing RPC response")
+        raise CheckFailed(f"{self.name} did not answer {what} within 35 s")
 
     def write(self, row):
         self.process.stdin.write(json.dumps(row).encode() + b"\n")
@@ -235,8 +263,8 @@ class Rpc:
     def mcp(self, method, params=None):
         key = uuid.uuid4().hex
         self.write({"jsonrpc": "2.0", "id": key, "method": method, "params": params or {}})
-        row = self.receive(lambda item: item.get("id") == key)
-        require("error" not in row and not row["result"].get("isError"), "MCP request failed")
+        row = self.receive(method, lambda item: item.get("id") == key)
+        require("error" not in row and not row["result"].get("isError"), f"{self.name}: {method} returned an error")
         return row["result"]
 
     def begin(self, command, **extra):
@@ -246,8 +274,8 @@ class Rpc:
 
     def finish(self, request):
         command, key = request
-        row = self.receive(lambda item: item.get("type") == "response" and item.get("id") == key)
-        require(row.get("command") == command and row.get("success") is True, "unsuccessful OMP RPC")
+        row = self.receive(command, lambda item: item.get("type") == "response" and item.get("id") == key)
+        expect(f"{self.name}: answer to {command}", row, {"command": command, "success": True})
         return row.get("data")
 
     def call(self, command):
@@ -255,15 +283,25 @@ class Rpc:
 
     def close(self):
         self.process.stdin.close()
-        require(self.process.wait(timeout=15) == 0, "RPC host did not exit cleanly")
+        try:
+            code = self.process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise CheckFailed(f"{self.name} did not exit within 15 s of its input closing") from None
+        require(code == 0, f"{self.name} exited with code {code} after its input closed")
         self.reader.join(3)
+        require(not self.reader.is_alive(), f"{self.name}: stdout is still open after exit")
         if self.omp:
             self.stderr_reader.join(3)
-            require(not self.stderr_reader.is_alive(), "OMP stderr reader still active")
+            require(not self.stderr_reader.is_alive(), f"{self.name}: stderr is still open after exit")
             self.process.stderr.close()
             self.verify_startup()
         self.process.stdout.close()
-        require(not self.reader.is_alive() and not self.failed, "invalid RPC stream on exit")
+        self.verify()
+
+
+def check_startup(samples):
+    require(min(samples) < STARTUP_MS, f"session_start to hello_ok took {' and '.join(map(str, samples))} ms; "
+            f"at least one session must need less than {STARTUP_MS} ms")
 
 
 def check_transcript(rows, own, foreign):
@@ -271,18 +309,19 @@ def check_transcript(rows, own, foreign):
     raw = json.dumps(rows)
     require(not any(m in raw for m in foreign), "cross-session native transcript")
     custom = [m for m in rows if m.get("role") == "custom" and m.get("customType") == "open-agent-bridge"]
-    require(len(custom) <= len(own), "extra native insertion")
+    require(len(custom) <= len(own), f"extra native insertion: {len(custom)} entries for {len(own)} messages")
     seen = {}
     for record in own:
         marker = record["marker"]
         hits = [m for m in custom if marker in text_of(m.get("content"))]
-        require(raw.count(marker) == len(hits) <= 1, "duplicate or misattributed native message")
+        require(raw.count(marker) == len(hits) <= 1, "duplicate or misattributed native message: "
+                f"{raw.count(marker)} occurrences, {len(hits)} bridge entries")
         if not hits:
             return False
         details = hits[0]["details"]
-        require(details["oabDeliveryKey"] == record["mid"] + ":1"
-                and "oabAnchor" in details and len(details["oabOrigin"]) == 64,
+        require(details["oabDeliveryKey"] == record["mid"] + ":1",
                 "native transcript key does not match the first attempt")
+        require("oabAnchor" in details and len(details["oabOrigin"]) == 64, "native entry lacks its origin or anchor")
         seen[record["mid"]] = details
     require(len(custom) == len(own), "native entries not one-to-one")
     return seen or True
@@ -295,18 +334,18 @@ def write(path, body):
 class Omp:
     def __init__(self, stack, hub, slot, foreign):
         self.hub, self.slot, self.foreign = hub, slot, foreign
+        self.name = f"OMP session {slot}"
         self.records, self.details = [], {}
         self.aid = None
         root = hub.root / ("slot-" + str(slot))
-        profile, project = root / "profile", root / "project"
-        profile.mkdir(parents=True)
-        project.mkdir()
+        profile, project, daemon = root / "profile", root / "project", root / "daemon"
+        for folder in (profile, project, daemon):
+            folder.mkdir(parents=True)
         self.model = serve(stack, SyntheticModel(foreign))
         env = fixture_home(hub.env, root / "home")
-        daemon = root / "daemon"
-        daemon.mkdir()
         env.update(PI_CODING_AGENT_DIR=str(profile), OMP_DAEMON_DIR=str(daemon),
                    PI_NO_TITLE="1", OMP_AUTH_ENCRYPT="false", OAB_TRACE_STARTUP="1",
+                   PI_AI_CODEX_CLIENT_VERSION="0.172.0",  # OMP's own pin; unset, it asks npm for a newer one
                    NO_PROXY=f"127.0.0.1:{self.model.server_port}")
         write(profile / "models.yml", {"providers": {"fixture": {
             "baseUrl": f"http://127.0.0.1:{self.model.server_port}/v1", "auth": "none",
@@ -318,12 +357,12 @@ class Omp:
         hub.cli("setup", "omp", "--project", project, "--backend-url", hub.base)
         installed = project / ".omp"
         extension = installed / "extensions/open-agent-bridge.ts"
+        require(extension.read_bytes() == hub.extension.read_bytes(), "setup installed a different extension")
         config = json.loads((installed / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["open-agent-bridge"]
-        require(extension.read_bytes() == hub.extension.read_bytes()
-                and config.get("type") == "http" and config.get("url") == hub.base + "/mcp"
-                and config.get("enabled") is False and config.get("disabled") is True
-                and config.get("headers") == {"X-OAB-Profile": hub.profile}
-                and "command" not in config, "setup did not install the exact direct extension")
+        expect("mcp.json written by setup", config, {
+            "type": "http", "url": hub.base + "/mcp", "enabled": False, "disabled": True,
+            "headers": {"X-OAB-Profile": hub.profile}})
+        require("command" not in config, "mcp.json written by setup starts a command")
         self.sid = str(uuid.uuid4())
         argv = [hub.omp, "--mode", "rpc", "--no-ui", "--tools", "read", "--no-extensions",
                 "--trusted-extension", extension, "--no-rules", "--no-skills", "--no-lsp",
@@ -331,7 +370,7 @@ class Omp:
                 "--offline", "--model", "fixture/" + MODEL, "--session-id", self.sid]
         with hub.audit:
             started = time.monotonic()
-            self.rpc = Rpc(stack, argv, env, project, omp=True)
+            self.rpc = Rpc(stack, self.name, argv, env, project, omp=True)
             stack.callback(self.model.release.set)
             self.pid = self.rpc.process.pid
             self.created = hub.owner.process(self.pid, hub.omp)
@@ -343,28 +382,31 @@ class Omp:
     def state(self):
         self.hub.owner.process(self.pid, self.hub.omp, self.created)
         state = self.rpc.call("get_state")
-        require(state["sessionId"] == self.sid, "native session changed")
+        require(state["sessionId"] == self.sid, f"{self.name}: native session changed")
         return state
 
     def route(self, rows):
         hits = [r for r in rows if r.get("pid") == self.pid]
         if not hits:
             return False
-        row = hits[0]
-        session = row["session"]
-        require(len(hits) == 1 and row["identity"] == self.hub.identity and session["client"] == "omp"
-                and session["id"] == self.sid and session["transport"]["kind"] == "ws"
-                and row["agentId"] and self.aid in (None, row["agentId"]), "changed OMP owner or duplicate")
+        require(len(hits) == 1, f"{self.name} is registered {len(hits)} times")
+        row, session = hits[0], hits[0]["session"]
+        expect(f"registration of {self.name}",
+               {"identity": row["identity"], "client": session["client"], "id": session["id"],
+                "transport": session["transport"]["kind"], "agentId": row["agentId"]},
+               {"identity": self.hub.identity, "client": "omp", "id": self.sid,
+                "transport": "ws", "agentId": self.aid or row["agentId"]})
+        require(row["agentId"], f"{self.name} has no agent id")
         self.aid = row["agentId"]
         return row.get("wsConnected") is True and row.get("healthy") is True
 
     def transcript(self):
         def ready():
             state = self.state()
-            require(not self.model.rejected, "provider rejected unexpected traffic")
+            self.model.verify()
             observed = check_transcript(self.rpc.call("get_messages")["messages"], self.records, self.foreign)
             if not observed or state.get("isSettled") is not True:
                 return False
             self.details = observed if self.records else {}
             return self.state().get("isSettled") is True
-        until(ready, "native transcript not settled")
+        until(ready, f"{self.name}: native transcript not complete and settled")

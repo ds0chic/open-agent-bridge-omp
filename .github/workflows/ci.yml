@@ -78,7 +78,8 @@ jobs:
     # with scripts/v4_windows.py --headed on the separate desktop gate.
     needs: [backend, frontend, dsh, herdr-mods]
     runs-on: windows-latest
-    timeout-minutes: 55
+    # Usually 6 minutes, 40 s of them the gate, whose steps have their own limits.
+    timeout-minutes: 25
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -100,7 +101,7 @@ jobs:
           node-version: "24"
       - name: Check plugin package contracts
         run: python -I -S -B scripts/test_plugin_packages.py
-      - name: Native adapter contract and synthetic proof checks
+      - name: Native adapter contract and pure parts of the gate
         run: |
           node --test connectors/omp/agent-bridge.test.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -116,12 +117,14 @@ jobs:
       - name: Verify official OMP 19.6.0 asset, then exercise dual-session upgrade and crash
         env:
           OAB_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}  # only for the API rate limit below
         run: |
           $ErrorActionPreference = 'Stop'
           $dir = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP ('oab-verified-' + [guid]::NewGuid().ToString('N')))
           try {
             $repo = 'can1357/oh-my-pi'
-            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/v19.6.0" -UserAgent 'OAB-V4-CI'
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/v19.6.0" -UserAgent 'OAB-V4-CI' -Headers @{Authorization="Bearer $env:GH_TOKEN"}
+            Remove-Item Env:GH_TOKEN
             $asset = @($release.assets | Where-Object name -CEQ 'omp-windows-x64.exe')
             if ($release.tag_name -cne 'v19.6.0' -or $release.draft -or $release.prerelease -or $asset.Count -ne 1) {
               throw 'Wrong OMP release or asset'
@@ -152,7 +155,8 @@ jobs:
             $manifest = Join-Path $dir.FullName 'inputs.json'
             $pins | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM $manifest
             python -I -S -B scripts/v4_windows.py --manifest $manifest
-            if ($LASTEXITCODE) { throw 'V4 continuity check failed' }
+            # The gate has already named the failed step and its cause.
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -LiteralPath $dir.FullName -Force -Recurse
           }
