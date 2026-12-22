@@ -7,7 +7,8 @@ use oab_protocol::api::{
     TailscaleMeshStatus,
 };
 use oab_protocol::compat::{
-    ChannelConversationListEntry, ChannelConversationSnapshot, MessageStatusView,
+    ChannelConversationListEntry, ChannelConversationSnapshot, ConversationControlView,
+    MessageStatusView,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -213,6 +214,10 @@ pub enum UiAction {
     },
     SuppressConversation(String),
     ReviveConversation(String),
+    SetConversationPaused {
+        conv_id: String,
+        paused: bool,
+    },
     ClearAllConversations {
         identity: String,
     },
@@ -260,6 +265,12 @@ pub enum UiUpdate {
         backend: String,
         conv_id: Option<String>,
         archived: bool,
+    },
+    ConversationPauseFinished {
+        backend: String,
+        conv_id: String,
+        paused: bool,
+        outcome: Result<(), ReceiptError>,
     },
     PeersLoaded {
         backend: String,
@@ -373,6 +384,8 @@ pub struct PanelState {
     pub drafts: HashMap<String, String>,
     pub sending_in_flight: bool,
     waking_sessions: HashSet<String>,
+    /// Conversations whose pause or resume is still on its way to the Hub.
+    pausing_convs: HashSet<String>,
     pub inspector_open: bool,
     pub dark_mode: bool,
     pub auto_heal_on_send: bool,
@@ -402,6 +415,8 @@ pub struct PanelState {
     pub toast_queue: Vec<ToastEvent>,
     pub pending_actions: Vec<UiAction>,
     pub archived_conv_ids: HashSet<String>,
+    /// Pause state as last read, by conversation. An older Hub sends none.
+    conv_controls: HashMap<String, ConversationControlView>,
     pub last_synced_tree_node_id: Option<u64>,
     pub connection_error: Option<String>,
     pub local_hostname: String,
@@ -414,6 +429,28 @@ fn detect_local_hostname() -> String {
         .map(|s| s.trim().to_string())
         .find(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".into())
+}
+
+/// Any other reason, or none, counts as a person's pause: the Hub then refuses all messages.
+pub fn paused_by_limit(control: &ConversationControlView) -> bool {
+    control.pause_reason.as_deref() == Some("limit")
+}
+
+/// The short mark beside a paused conversation in a list.
+pub fn pause_mark(control: &ConversationControlView) -> &'static str {
+    if paused_by_limit(control) { "达上限" } else { "已暂停" }
+}
+
+/// The line shown at the open conversation.
+pub fn pause_notice(control: &ConversationControlView) -> String {
+    match control.pause_reason.as_deref() {
+        Some("limit") => format!(
+            "自动往返已达上限（{}/{} 轮），后续自动追问已暂停。发来新任务消息会解除暂停。",
+            control.turn_count, control.max_turns
+        ),
+        Some("person") => "此对话已由人工暂停，取消暂停前不能收发新消息。".into(),
+        _ => "此对话已暂停，取消暂停前不能收发新消息。".into(),
+    }
 }
 
 impl PanelState {
@@ -452,6 +489,7 @@ impl PanelState {
             drafts: HashMap::new(),
             sending_in_flight: false,
             waking_sessions: HashSet::new(),
+            pausing_convs: HashSet::new(),
             inspector_open: false,
             dark_mode: true,
             auto_heal_on_send: false,
@@ -471,6 +509,7 @@ impl PanelState {
             toast_queue: Vec::new(),
             pending_actions: Vec::new(),
             archived_conv_ids: HashSet::new(),
+            conv_controls: HashMap::new(),
             last_synced_tree_node_id: None,
             connection_error: None,
             local_hostname: detect_local_hostname(),
@@ -595,19 +634,21 @@ impl PanelState {
         self.clear_inspection();
         self.sending_in_flight = false;
         self.waking_sessions.clear();
+        self.pausing_convs.clear();
         self.active_modal = ActiveModal::None;
         self.broadcast_history.clear();
         self.pending_actions.clear();
         self.toast_queue.clear();
         self.archived_conv_ids.clear();
+        self.conv_controls.clear();
         self.last_synced_tree_node_id = None;
         self.connection_error = None;
         self.visible_msg_limit = DEFAULT_VISIBLE_MESSAGES;
     }
 
-    // Update archive state only from the rows just fetched. The other page can
-    // still hold a stale copy of the same thread after a successful revival.
-    fn remember_archive_flags(&mut self, rows: &[ChannelConversationListEntry]) {
+    // Update archive and pause state only from the rows just fetched. The other page
+    // can still hold a stale copy of the same thread after a successful revival.
+    fn remember_conversation_flags(&mut self, rows: &[ChannelConversationListEntry]) {
         for c in rows {
             match c.suppressed {
                 Some(true) => {
@@ -618,11 +659,23 @@ impl PanelState {
                     self.archived_conv_ids.remove(&c.conversation_id);
                 }
             }
+            self.remember_control(&c.conversation_id, c.control.as_ref());
+        }
+    }
+
+    fn remember_control(&mut self, conv_id: &str, control: Option<&ConversationControlView>) {
+        match control {
+            Some(control) => {
+                self.conv_controls.insert(conv_id.to_owned(), control.clone());
+            }
+            None => {
+                self.conv_controls.remove(conv_id);
+            }
         }
     }
 
     fn set_agent_conversations(&mut self, list: Vec<ChannelConversationListEntry>) {
-        self.remember_archive_flags(&list);
+        self.remember_conversation_flags(&list);
         self.agent_conversations = list;
         self.agent_notice = None;
     }
@@ -952,6 +1005,35 @@ impl PanelState {
             .map(|_| false)
     }
 
+    /// Whether the Hub reports a pause state at all; without one the panel offers no pause.
+    pub fn knows_pause_state(&self, conv_id: &str) -> bool {
+        self.conv_controls.contains_key(conv_id)
+    }
+
+    pub fn pause_of(&self, conv_id: &str) -> Option<&ConversationControlView> {
+        self.conv_controls.get(conv_id).filter(|c| c.paused)
+    }
+
+    pub fn is_pausing(&self, conv_id: &str) -> bool {
+        self.pausing_convs.contains(conv_id)
+    }
+
+    /// The Hub refuses every message while a person holds the conversation, and
+    /// the write lane runs in order, so a send behind a pause under way would fail.
+    /// The turn limit stops only automatic questions, not what is sent from here.
+    pub fn conversation_blocks_send(&self, conv_id: Option<&str>) -> bool {
+        conv_id.is_some_and(|id| {
+            self.is_pausing(id) || self.pause_of(id).is_some_and(|c| !paused_by_limit(c))
+        })
+    }
+
+    pub fn begin_pause_change(&mut self, conv_id: &str, paused: bool) -> Option<UiAction> {
+        if !self.knows_pause_state(conv_id) || !self.pausing_convs.insert(conv_id.to_owned()) {
+            return None;
+        }
+        Some(UiAction::SetConversationPaused { conv_id: conv_id.to_owned(), paused })
+    }
+
     // --- Modal Staging State Machine (Testable Headlessly) ---
 
     pub fn request_edit_metadata(
@@ -1066,7 +1148,7 @@ impl PanelState {
                     && request.pending_only == self.pending_only
                     && request.include_suppressed == self.include_suppressed
                 {
-                    self.remember_archive_flags(&conversations);
+                    self.remember_conversation_flags(&conversations);
                     self.conversations = conversations;
                 }
                 if request.scope >= RefreshScope::Conversations && request.bound_agent_id == self.bound_agent_for_conversations {
@@ -1078,9 +1160,12 @@ impl PanelState {
                 }
                 // A missing detail is authoritative only for the selection that was requested.
                 if request.scope >= RefreshScope::Conversations && request.selected_conv_id == self.selected_conv_id {
-                    self.selected_conv_detail = detail
-                        .filter(|d| self.selected_conv_id.as_ref() == Some(&d.conversation_id))
-                        .map(|d| Rc::new(Timeline::from(d)));
+                    let detail =
+                        detail.filter(|d| self.selected_conv_id.as_ref() == Some(&d.conversation_id));
+                    if let Some(d) = &detail {
+                        self.remember_control(&d.conversation_id, d.control.as_ref());
+                    }
+                    self.selected_conv_detail = detail.map(|d| Rc::new(Timeline::from(d)));
                 }
 
                 self.reconcile_selected_session_target();
@@ -1151,6 +1236,34 @@ impl PanelState {
                     None => {}
                 }
                 self.push_toast(false, note);
+                true
+            }
+            UiUpdate::ConversationPauseFinished { backend, conv_id, paused, outcome } => {
+                if backend != self.backend_url {
+                    return false;
+                }
+                self.pausing_convs.remove(&conv_id);
+                match outcome {
+                    Ok(()) => {
+                        // Either way the Hub starts the turn count again.
+                        let control = self.conv_controls.entry(conv_id.clone()).or_default();
+                        control.paused = paused;
+                        control.pause_reason = paused.then(|| "person".into());
+                        control.turn_count = 0;
+                        // The person may have opened another conversation meanwhile.
+                        let short: String = conv_id.chars().take(10).collect();
+                        let done = if paused { "已暂停" } else { "已取消暂停" };
+                        self.push_toast(false, format!("{done}对话 #{short}"));
+                    }
+                    Err(error) => {
+                        let what = if paused { "暂停对话" } else { "取消暂停" };
+                        self.push_toast(true, format!("{what}未获确认：{}", error.message));
+                        if let Some(wait) = error.retry_after {
+                            self.apply_update(UiUpdate::maintenance(&backend, wait));
+                        }
+                    }
+                }
+                // A failed answer may still follow a change that took effect.
                 true
             }
             UiUpdate::PeersLoaded {
@@ -1251,6 +1364,7 @@ impl PanelState {
                 if backend == self.backend_url
                     && self.selected_conv_id.as_deref() == Some(detail.conversation_id.as_str())
                 {
+                    self.remember_control(&detail.conversation_id, detail.control.as_ref());
                     self.selected_conv_detail = Some(Rc::new(Timeline::from(detail)));
                 }
                 false
@@ -1913,6 +2027,7 @@ mod tests {
             pending_reply: false,
             expired: false,
             suppressed: Some(suppressed),
+            control: None,
         }
     }
 
@@ -1942,6 +2057,7 @@ mod tests {
                 conversation_id: conv.into(),
                 messages: vec![],
                 acknowledgements: vec![],
+                control: None,
             }),
         }
     }
@@ -2154,6 +2270,118 @@ mod tests {
         assert_eq!(st.threads_for_agent("agent")[0].suppressed, Some(false));
     }
 
+    fn control(reason: Option<&str>) -> ConversationControlView {
+        ConversationControlView {
+            paused: true, pause_reason: reason.map(Into::into), multi_turn: true, max_turns: 6, turn_count: 6,
+        }
+    }
+
+    fn detail_with(conv: &str, control: Option<ConversationControlView>) -> UiUpdate {
+        UiUpdate::ConversationDetail {
+            backend: "hub".into(),
+            detail: ChannelConversationSnapshot {
+                conversation_id: conv.into(), messages: vec![], acknowledgements: vec![], control,
+            },
+        }
+    }
+
+    fn pause_result(backend: &str, paused: bool, outcome: Result<(), &str>) -> UiUpdate {
+        UiUpdate::ConversationPauseFinished {
+            backend: backend.into(), conv_id: "c".into(), paused,
+            outcome: outcome.map_err(|e| ReceiptError { message: e.into(), retry_after: None }),
+        }
+    }
+
+    #[test]
+    fn pause_state_follows_the_rows_and_detail_just_read() {
+        let mut st = PanelState::new("hub".into());
+        st.select_conversation_node("c".into());
+        assert!(!st.knows_pause_state("c"));
+        let mut row = make_conv_entry("c", "agent", Some("oab-panel"), 1, false);
+        row.control = Some(control(Some("person")));
+        let mut read = snapshot_from("hub", "c");
+        if let UiUpdate::Snapshot { conversations, detail, .. } = &mut read {
+            conversations.push(row.clone());
+            detail.as_mut().unwrap().control = row.control.clone();
+        }
+        st.apply_update(read);
+        assert_eq!(pause_mark(st.pause_of("c").unwrap()), "已暂停");
+
+        // A late detail of another conversation changes nothing here.
+        st.apply_update(detail_with("other", Some(control(None))));
+        assert!(!st.knows_pause_state("other"));
+        st.apply_update(detail_with("c", Some(ConversationControlView::default())));
+        assert!(st.pause_of("c").is_none() && st.knows_pause_state("c"));
+
+        // An older Hub reports no control: no mark and nothing to press.
+        st.apply_update(detail_with("c", None));
+        assert!(st.pause_of("c").is_none());
+        assert!(st.begin_pause_change("c", true).is_none());
+        assert!(!st.conversation_blocks_send(Some("c")));
+    }
+
+    #[test]
+    fn only_a_limit_pause_lets_the_panel_send() {
+        let mut st = PanelState::new("hub".into());
+        st.select_conversation("c".into());
+        for (reason, blocks, words) in [
+            (Some("person"), true, "人工暂停"),
+            (None, true, "此对话已暂停"),
+            (Some("something new"), true, "此对话已暂停"),
+            (Some("limit"), false, "6/6"),
+        ] {
+            st.apply_update(detail_with("c", Some(control(reason))));
+            assert_eq!(st.conversation_blocks_send(Some("c")), blocks, "{reason:?}");
+            let notice = pause_notice(st.pause_of("c").unwrap());
+            assert!(notice.contains(words), "{notice}");
+            assert_eq!(notice.contains("人工"), reason == Some("person"));
+        }
+        // No conversation chosen yet, or one the Hub has not seen.
+        assert!(!st.conversation_blocks_send(None));
+        assert!(!st.conversation_blocks_send(Some("conv-new")));
+    }
+
+    #[test]
+    fn a_pause_is_sent_once_and_its_result_stays_with_its_conversation() {
+        let mut st = PanelState::new("hub".into());
+        st.select_conversation("c".into());
+        st.apply_update(detail_with("c", Some(ConversationControlView { turn_count: 4, ..Default::default() })));
+        assert!(matches!(st.begin_pause_change("c", true),
+            Some(UiAction::SetConversationPaused { conv_id, paused: true }) if conv_id == "c"));
+        assert!(st.begin_pause_change("c", true).is_none());
+        // The write lane is ordered: a message sent now would arrive after the pause.
+        assert!(st.conversation_blocks_send(Some("c")));
+
+        // The result comes back after the person opened another conversation.
+        st.select_conversation("d".into());
+        st.apply_update(detail_with("d", Some(ConversationControlView::default())));
+        assert!(!st.apply_update(pause_result("another-hub", true, Ok(()))));
+        assert!(st.is_pausing("c"));
+        assert!(st.apply_update(pause_result("hub", true, Ok(()))));
+        assert!(!st.is_pausing("c"));
+        assert_eq!(st.pause_of("c").unwrap().pause_reason.as_deref(), Some("person"));
+        assert_eq!(st.pause_of("c").unwrap().turn_count, 0);
+        assert!(st.pause_of("d").is_none() && !st.conversation_blocks_send(Some("d")));
+        assert!(st.toast_queue.last().unwrap().message.contains("#c"));
+
+        // A refusal shows the Hub's words, keeps the state and can be tried again.
+        assert!(st.begin_pause_change("c", false).is_some());
+        assert!(st.apply_update(pause_result("hub", false, Err("HTTP 404: Conversation not found"))));
+        assert!(st.pause_of("c").is_some() && !st.is_pausing("c"));
+        let toast = st.toast_queue.last().unwrap();
+        assert!(toast.is_err && toast.message.contains("Conversation not found"));
+        assert!(st.begin_pause_change("c", false).is_some());
+        assert!(st.apply_update(pause_result("hub", false, Ok(()))));
+        assert!(st.pause_of("c").is_none() && st.knows_pause_state("c"));
+
+        // Nothing survives a switch to another Hub.
+        assert!(st.begin_pause_change("c", true).is_some());
+        st.switch_backend("another-hub".into());
+        assert!(!st.is_pausing("c") && !st.knows_pause_state("c"));
+        assert!(!st.apply_update(pause_result("hub", true, Ok(()))));
+        assert!(!st.knows_pause_state("c") && st.toast_queue.is_empty());
+    }
+
     #[test]
     fn old_refresh_does_not_replace_the_new_page_binding_or_detail() {
         let mut st = PanelState::new("hub".into());
@@ -2223,6 +2451,7 @@ mod tests {
                 conversation_id: "conv-a".into(),
                 messages: vec![],
                 acknowledgements: vec![],
+                control: None,
             },
         });
         assert_eq!(
@@ -2244,6 +2473,7 @@ mod tests {
                 conversation_id: "conv-a".into(),
                 messages: vec![],
                 acknowledgements: vec![],
+                control: None,
             },
         });
         assert!(st.selected_conv_detail.is_none());
@@ -2257,6 +2487,7 @@ mod tests {
                 conversation_id: "conv-b".into(),
                 messages: vec![],
                 acknowledgements: vec![],
+                control: None,
             },
         });
         assert_eq!(

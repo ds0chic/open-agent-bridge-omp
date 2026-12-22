@@ -333,7 +333,9 @@ pub fn submit_broadcast(st: &mut OabRuneState) {
 
 pub fn submit_observer(st: &mut OabRuneState, conv_id: &str) {
     st.sync_edits_to_panel();
-    if st.composer_is_empty() || st.panel.sending_in_flight || st.panel.in_maintenance() {
+    if st.composer_is_empty() || st.panel.sending_in_flight || st.panel.in_maintenance()
+        || st.panel.conversation_blocks_send(Some(conv_id))
+    {
         return;
     }
     let detail_opt = st
@@ -418,7 +420,9 @@ pub fn submit_session_1to1(st: &mut OabRuneState) {
     let Some(eid) = exact_id.clone() else {
         return;
     };
-    if st.composer_is_empty() || st.panel.sending_in_flight || st.panel.in_maintenance() {
+    if st.composer_is_empty() || st.panel.sending_in_flight || st.panel.in_maintenance()
+        || st.panel.conversation_blocks_send(st.panel.selected_conv_id.as_deref())
+    {
         return;
     }
 

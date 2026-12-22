@@ -1,4 +1,4 @@
-use crate::state::{UiAction, WorkspaceTarget};
+use crate::state::{UiAction, WorkspaceTarget, pause_mark};
 use crate::ui::app_state::{OabRuneState, Overlay};
 use crate::ui::theme;
 use rune::tok::motion;
@@ -438,6 +438,9 @@ pub fn view_thread_switcher(s: &OabRuneState) -> Option<El> {
             let mut label = format!("#{short}");
             if let Some(cnt) = th.pending_count.filter(|&n| n > 0) {
                 label.push_str(&format!(" · {cnt}待回"));
+            }
+            if let Some(control) = s.panel.pause_of(&cid) {
+                label.push_str(&format!(" · {}", pause_mark(control)));
             }
             if th.suppressed.unwrap_or(false) {
                 label.push_str(" (已归档)");

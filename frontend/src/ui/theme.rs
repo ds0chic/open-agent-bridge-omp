@@ -263,6 +263,13 @@ pub fn ts_mono(size: f32) -> TextStyle {
     TextStyle::new(size, 400.0).mono().lh((size * 1.42).round())
 }
 
+/// The theme's icon set has no pause sign; same grid and weight as its `STOP`.
+pub static PAUSE: Icon = Icon {
+    name: "pause",
+    view: 16.0,
+    body: r#"<path d="M6.5 3H4V13H6.5V3ZM12 3H9.5V13H12V3Z" fill="currentColor"/>"#,
+};
+
 pub fn ic(i: &'static Icon, size: f32, color: Color) -> El {
     icon(i, size).color(color).a11y_hidden()
 }

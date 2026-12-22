@@ -97,6 +97,7 @@ pub fn view_timeline(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let blocked = s.panel.conversation_blocks_send(Some(&detail.conversation_id));
     let inspected_id = s
         .panel
         .inspected_msg_status
@@ -159,6 +160,7 @@ pub fn view_timeline(
 
         let resend_btn = if stepper.is_resendable
             && !s.panel.in_maintenance()
+            && !blocked
             && m.expires_at.is_none_or(|until| until >= now_ms)
             && !m
                 .to_agent_id
@@ -320,7 +322,7 @@ pub fn view_timeline(
                 footer = footer.child(rb);
             }
 
-            if panel_reply_target(m, stepper)
+            if !blocked && panel_reply_target(m, stepper)
                 .is_some_and(|target| !s.panel.target_is_dormant(target))
             {
                 let msg_id_rep = m.message_id.clone();

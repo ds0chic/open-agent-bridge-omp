@@ -1,7 +1,7 @@
 use crate::state::{
     PAGE_SIZE, PrimaryView, SessionQuickFilter, WorkspaceTarget, dormant_state,
     filter_workspace_tree_sessions, group_sessions_by_device, is_live_bridge_state,
-    session_exact_id, session_friendly_title, session_is_sendable, session_wake_target,
+    pause_mark, session_exact_id, session_friendly_title, session_is_sendable, session_wake_target,
 };
 use crate::ui::app_state::{OabRuneState, Overlay};
 use crate::ui::theme;
@@ -499,6 +499,9 @@ pub fn view(s: &OabRuneState) -> El {
                             })
                             .color(if selected { p.ink } else { p.ink_muted }),
                     );
+                if let Some(control) = s.panel.pause_of(&c.conversation_id) {
+                    r = r.child(text(pause_mark(control)).font(theme::ts_body(10.5)).color(p.warning));
+                }
                 let pending_n = c.pending_count.unwrap_or(0);
                 if pending_n > 0 {
                     r = r.child(

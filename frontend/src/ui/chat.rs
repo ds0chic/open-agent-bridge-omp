@@ -1,5 +1,5 @@
 use crate::state::{
-    PrimaryView, UiAction, WorkspaceTarget, dormant_state, session_exact_id,
+    PrimaryView, UiAction, WorkspaceTarget, dormant_state, pause_notice, session_exact_id,
     session_friendly_title, session_is_sendable, session_wake_target,
 };
 use crate::ui::app_state::{OabRuneState, Overlay};
@@ -94,6 +94,80 @@ fn archive_toggle_button(s: &OabRuneState, conv_id: &str, p: &theme::Palette) ->
         }
     })
 }
+
+/// Pause and resume, next to archive and restore. Absent while the pause state is
+/// unknown: a new conversation is not on the Hub yet, and an older Hub reports none.
+fn pause_toggle_button(s: &OabRuneState, conv_id: &str, p: &theme::Palette) -> Option<El> {
+    if !s.panel.knows_pause_state(conv_id) {
+        return None;
+    }
+    if s.panel.is_pausing(conv_id) {
+        return Some(
+            row()
+                .key("workspace_pause_toggle")
+                .center_y()
+                .gap(5.0)
+                .px(8.0)
+                .py(4.0)
+                .child(Spinner::new().size(11.5).color(p.accent).build(s.kit()))
+                .child(text("处理中...").font(theme::ts_body(11.5)).color(p.ink_muted)),
+        );
+    }
+    let paused = s.panel.pause_of(conv_id).is_some();
+    let color = if paused { p.warning } else { p.ink_muted };
+    let cid = conv_id.to_string();
+    Some(
+        theme::ghost_pill_label(
+            "workspace_pause_toggle",
+            Some(if paused { &icons::OUTLINE_VIDEO } else { &theme::PAUSE }),
+            if paused { "取消暂停" } else { "暂停" },
+            11.5,
+            false,
+            color,
+            color,
+            p,
+        )
+        .help(if paused {
+            "恢复此对话的消息收发，自动往返轮数重新计数"
+        } else {
+            "暂停此对话的消息收发，直到取消暂停"
+        })
+        .on_press(move |st: &mut OabRuneState| {
+            if let Some(act) = st.panel.begin_pause_change(&cid, !paused) {
+                st.send_action(act);
+            }
+        }),
+    )
+}
+
+fn pause_banner(s: &OabRuneState, conv_id: Option<&str>, p: &theme::Palette) -> Option<El> {
+    let control = s.panel.pause_of(conv_id?)?;
+    Some(
+        col().key("workspace_pause_banner").w_full().items_center().px(24.0).pt(10.0).child(
+            row()
+                .w_full()
+                .max_w(780.0)
+                .center_y()
+                .gap(8.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(p.warning_bg)
+                .border(1.0, theme::with_alpha(p.warning, 0.25))
+                .transition(theme::fold_transition())
+                .child(theme::ic(&theme::PAUSE, 13.0, p.warning))
+                .child(
+                    text(pause_notice(control))
+                        .grow(1.0)
+                        .font(theme::ts_body(12.0))
+                        .color(p.warning)
+                        .wrap(),
+                ),
+        ),
+    )
+}
+
+const PAUSED_PLACEHOLDER: &str = "对话已暂停，请先点击上方「取消暂停」...";
 
 fn view_home(s: &OabRuneState) -> El {
     let p = theme::palette(s.panel.dark_mode);
@@ -560,6 +634,7 @@ fn view_observer(s: &OabRuneState, conv_id: &str) -> El {
     }
     hdr = hdr
         .child(el().grow(1.0))
+        .children(pause_toggle_button(s, conv_id, &p))
         .child(archive_toggle_button(s, conv_id, &p))
         .child(inspector_toggle_button(s, &p));
 
@@ -593,6 +668,7 @@ fn view_observer(s: &OabRuneState, conv_id: &str) -> El {
         .transition(theme::content_swap_transition())
         .child(hdr)
         .child(theme::hairline_h(&p))
+        .children(pause_banner(s, Some(conv_id), &p))
         .child(timeline_stage(format!("tl_pane_conv_{conv_id}"), timeline, &p));
 
     if can_compose {
@@ -605,14 +681,17 @@ fn view_observer(s: &OabRuneState, conv_id: &str) -> El {
             .as_deref()
             .or(single_1to1_partner.as_deref())
             .is_some_and(|id| s.panel.target_is_dormant(id));
-        let can_send = !target_dormant && !s.panel.sending_in_flight && !s.panel.in_maintenance();
+        let blocked = s.panel.conversation_blocks_send(Some(conv_id));
+        let can_send = !target_dormant && !blocked && !s.panel.sending_in_flight && !s.panel.in_maintenance();
         let cid_owned = conv_id.to_owned();
         let is_reply = s.panel.selected_reply_to.is_some();
 
         let comp = composer::view_composer_card(
             s,
             composer::ComposerConfig {
-                placeholder: if is_reply {
+                placeholder: if blocked {
+                    PAUSED_PLACEHOLDER
+                } else if is_reply {
                     "输入回复内容..."
                 } else {
                     "向该对话继续发送消息..."
@@ -623,7 +702,13 @@ fn view_observer(s: &OabRuneState, conv_id: &str) -> El {
                 callout: None,
                 left_note: Some(format!(
                     "发送至 {target_label}{}",
-                    if target_dormant { " (已休眠)" } else { "" }
+                    if target_dormant {
+                        " (已休眠)"
+                    } else if blocked {
+                        " (对话已暂停)"
+                    } else {
+                        ""
+                    }
                 )),
             },
             move |st| composer::submit_observer(st, &cid_owned),
@@ -637,7 +722,11 @@ fn view_observer(s: &OabRuneState, conv_id: &str) -> El {
                 .py(10.0)
                 .px(24.0)
                 .child(
-                    text("只读观察模式：点击向您发起的提问消息上的「回复提问」，即可直接回复。")
+                    text(if s.panel.conversation_blocks_send(Some(conv_id)) {
+                        "只读观察模式：对话已暂停，取消暂停后才能回复向您发起的提问。"
+                    } else {
+                        "只读观察模式：点击向您发起的提问消息上的「回复提问」，即可直接回复。"
+                    })
                         .font(theme::ts_body(12.0))
                         .color(p.ink_dim),
                 ),
@@ -761,7 +850,9 @@ fn view_session_1to1(
     }
 
     if let Some(cid) = &s.panel.selected_conv_id {
-        hdr = hdr.child(archive_toggle_button(s, cid, &p));
+        hdr = hdr
+            .children(pause_toggle_button(s, cid, &p))
+            .child(archive_toggle_button(s, cid, &p));
     }
 
     if !is_remote {
@@ -845,15 +936,19 @@ fn view_session_1to1(
         .is_some_and(|id| s.panel.target_is_dormant(id));
     let reply_is_unavailable = reply_status == Some(None);
 
+    let blocked = s.panel.conversation_blocks_send(s.panel.selected_conv_id.as_deref());
     let can_send = !s.panel.sending_in_flight
         && !s.panel.in_maintenance()
+        && !blocked
         && !reply_is_dormant
         && !reply_is_unavailable
         && exact_id.is_some()
         && (is_live || (can_heal && healable_local && s.panel.auto_heal_on_send));
 
     let is_reply_mode = s.panel.selected_reply_to.is_some();
-    let placeholder = if reply_is_dormant {
+    let placeholder = if blocked {
+        PAUSED_PLACEHOLDER
+    } else if reply_is_dormant {
         "提问来源 Agent 当前处于休眠状态，请先唤醒..."
     } else if reply_is_unavailable {
         "原提问消息状态已失效，请取消回复后继续..."
@@ -897,6 +992,7 @@ fn view_session_1to1(
         .transition(theme::content_swap_transition())
         .child(hdr)
         .child(theme::hairline_h(&p))
+        .children(pause_banner(s, s.panel.selected_conv_id.as_deref(), &p))
         .child(timeline_stage(tl_key, timeline, &p))
         .child(comp)
 }

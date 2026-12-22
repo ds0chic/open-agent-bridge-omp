@@ -568,6 +568,23 @@ impl ApiClient {
         Ok(result)
     }
 
+    pub async fn set_conversation_paused(
+        &self,
+        conv_id: &str,
+        identity: &str,
+        paused: bool,
+    ) -> Result<()> {
+        let verb = if paused { "pause" } else { "resume" };
+        let res = self
+            .post(&["api", "v1", "conversations", conv_id, verb])?
+            .query(&[("identity", identity)])
+            .send()
+            .await?;
+        let result: Value = self.decode_error_or(res).await?;
+        anyhow::ensure!(result["paused"] == paused, "Hub 未确认暂停状态");
+        Ok(())
+    }
+
     pub async fn clear_all_conversations(&self, identity: &str) -> Result<usize> {
         let mut count = 0;
         let mut archived = std::collections::HashSet::new();
@@ -652,7 +669,8 @@ fn change_scope(frame: &Value, identity: &str) -> Option<RefreshScope> {
             }
             Some(match data["event"].as_str() {
                 Some("agent.registered" | "agent.deregistered" | "agent.offline" | "session.lifecycle") => RefreshScope::Presence,
-                Some("channel.message" | "channel.ack" | "channel.expired" | "channel.conversation.suppressed" | "channel.conversation.revived") => RefreshScope::Conversations,
+                Some("channel.message" | "channel.ack" | "channel.expired" | "channel.conversation.suppressed" | "channel.conversation.revived"
+                    | "channel.conversation.paused" | "channel.conversation.resumed") => RefreshScope::Conversations,
                 _ => RefreshScope::Full,
             })
         }
@@ -1080,6 +1098,8 @@ mod tests {
             ("channel.expired", RefreshScope::Conversations),
             ("channel.conversation.suppressed", RefreshScope::Conversations),
             ("channel.conversation.revived", RefreshScope::Conversations),
+            ("channel.conversation.paused", RefreshScope::Conversations),
+            ("channel.conversation.resumed", RefreshScope::Conversations),
             ("new.event", RefreshScope::Full),
         ] {
             let f = json!({"type":"hub.changed","data":{"identity":"a","event":event}});
@@ -1584,7 +1604,7 @@ mod tests {
 
     #[tokio::test]
     async fn opaque_ids_are_single_segments_on_all_dynamic_routes() {
-        let (base, hub) = routed_hub(7, |_| ("409 Conflict", "{}".into())).await;
+        let (base, hub) = routed_hub(9, |_| ("409 Conflict", "{}".into())).await;
         let client = ApiClient::new(&base);
         let id = "a/b?#%中文";
         let encoded = "a%2Fb%3F%23%25%E4%B8%AD%E6%96%87";
@@ -1598,6 +1618,8 @@ mod tests {
         assert!(client.fetch_message_status(id, id, team).await.is_err());
         assert!(client.resend_message(id, id, team).await.is_err());
         assert!(client.remove_session(id, team).await.is_err());
+        assert!(client.set_conversation_paused(id, team, true).await.is_err());
+        assert!(client.set_conversation_paused(id, team, false).await.is_err());
         assert!(client.setup_harness(id, &Default::default()).await.is_err());
         let requests = hub.await.unwrap();
         let routes = [
@@ -1607,12 +1629,14 @@ mod tests {
             format!("GET /channel/messages/{encoded}/{encoded}/status?"),
             format!("POST /channel/messages/{encoded}/{encoded}/resend?"),
             format!("DELETE /api/v1/sessions/{encoded}?"),
+            format!("POST /api/v1/conversations/{encoded}/pause?"),
+            format!("POST /api/v1/conversations/{encoded}/resume?"),
         ];
         for (line, route) in requests.iter().zip(routes) {
             assert_eq!(line, &format!("{route}identity=a+%2B+%E5%90%8D HTTP/1.1"));
         }
         assert_eq!(
-            requests[6],
+            requests[8],
             format!("POST /api/v1/harnesses/{encoded}/setup HTTP/1.1")
         );
         for invalid in ["", ".", "..", "\n"] {
@@ -1943,6 +1967,66 @@ mod tests {
                 assert_eq!(panel.inspected_msg_status.as_ref().unwrap().attempt_count, 2);
                 assert!(panel.inspection_notice.is_none());
             }).await.expect("the write lane must not wait for the read timeout");
+        });
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_need_the_hubs_confirmation() {
+        let (base, hub) = scripted_hub(vec![
+            ("200 OK", r#"{"paused":true}"#.into()),
+            ("200 OK", r#"{"resumed":true,"paused":false}"#.into()),
+            ("200 OK", r#"{"ok":true}"#.into()),
+            ("200 OK", r#"{"paused":true}"#.into()),
+        ])
+        .await;
+        let client = ApiClient::new(base);
+        client.set_conversation_paused("c", "team", true).await.unwrap();
+        client.set_conversation_paused("c", "team", false).await.unwrap();
+        assert!(client.set_conversation_paused("c", "team", true).await.is_err());
+        assert!(client.set_conversation_paused("c", "team", false).await.is_err());
+        hub.await.unwrap();
+    }
+
+    #[test]
+    fn worker_reports_every_pause_outcome_to_its_own_conversation() {
+        use crate::state::{UiAction, UiUpdate};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            // The initial snapshot and peer probe share the listener; only the POSTs matter.
+            let mut answers = vec![
+                ("200 OK", r#"{"paused":true}"#),
+                ("404 Not Found", r#"{"error":"Conversation not found"}"#),
+                ("503 Service Unavailable\r\nRetry-After: 3", "{}"),
+            ].into_iter();
+            let (base, _hub) = routed_hub(usize::MAX, move |request| {
+                if request.starts_with("POST ") {
+                    assert!(request.contains("identity=team"));
+                    let (status, body) = answers.next().unwrap();
+                    (status, body.into())
+                } else {
+                    ("404 Not Found", "{}".into())
+                }
+            }).await;
+            let (actions, rx) = mpsc::unbounded_channel();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let (ws, _rx) = tokio::sync::watch::channel((0, base.clone()));
+            crate::worker::spawn_worker(&rt, base, "team".into(), rx, tx, ws, Default::default());
+            for (conv, pause) in [("a", true), ("b", false), ("c", true)] {
+                actions.send(UiAction::SetConversationPaused { conv_id: conv.into(), paused: pause }).unwrap();
+                let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let (0, UiUpdate::ConversationPauseFinished { conv_id, paused, outcome, .. }) = events.recv().await.unwrap() {
+                            assert_eq!((conv_id.as_str(), paused), (conv, pause));
+                            break outcome;
+                        }
+                    }
+                }).await.unwrap();
+                match conv {
+                    "a" => outcome.unwrap(),
+                    "b" => assert!(outcome.unwrap_err().message.contains("Conversation not found")),
+                    _ => assert_eq!(outcome.unwrap_err().retry_after, Some(Duration::from_secs(3))),
+                }
+            }
         });
     }
 

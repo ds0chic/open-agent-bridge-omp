@@ -103,6 +103,14 @@ fn not_started(
             outcome: Err(ReceiptError { message: reason, retry_after: wait }),
         };
     }
+    if let UiAction::SetConversationPaused { conv_id, paused } = action {
+        return UiUpdate::ConversationPauseFinished {
+            backend,
+            conv_id,
+            paused,
+            outcome: Err(ReceiptError { message: reason, retry_after: wait }),
+        };
+    }
     if let Some(retry_after) = wait {
         return UiUpdate::Maintenance {
             backend,
@@ -283,6 +291,13 @@ async fn write(client: &ApiClient, identity: &str, action: UiAction) -> Result<U
                 conv_id: Some(cid),
                 archived: false,
             }
+        }
+        UiAction::SetConversationPaused { conv_id, paused } => {
+            let outcome = client
+                .set_conversation_paused(&conv_id, identity, paused)
+                .await
+                .map_err(receipt_error);
+            UiUpdate::ConversationPauseFinished { backend, conv_id, paused, outcome }
         }
         UiAction::ClearAllConversations { identity } => {
             client

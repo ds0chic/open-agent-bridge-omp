@@ -1,5 +1,5 @@
 use crate::api_client::WsNotice;
-use crate::state::{ActiveModal, PanelState, PrimaryView, UiAction, UiUpdate};
+use crate::state::{ActiveModal, PanelState, PrimaryView, ReceiptError, UiAction, UiUpdate};
 use crate::worker::WorkerEvent;
 use rune::{TextEdit, Tx};
 use rune_kit::Kit;
@@ -361,6 +361,10 @@ impl OabRuneState {
         match action {
             UiAction::Submit { .. } => { self.panel.apply_update(UiUpdate::SendFailed { backend, error: reason.into() }); }
             UiAction::WakeSession { target, .. } => { self.panel.apply_update(UiUpdate::WakeResult { backend, target, outcome: Err(reason.into()) }); }
+            UiAction::SetConversationPaused { conv_id, paused } => {
+                let outcome = Err(ReceiptError { message: reason.into(), retry_after: None });
+                self.panel.apply_update(UiUpdate::ConversationPauseFinished { backend, conv_id, paused, outcome });
+            }
             _ => self.panel.push_toast(true, reason),
         }
     }
@@ -480,5 +484,86 @@ mod tests {
         assert!(st.panel.in_maintenance());
         st.send_action(UiAction::HealAll { identity: "qa".into() });
         while let Ok(a) = actions.try_recv() { assert!(matches!(a, UiAction::RefreshAll(_))); }
+    }
+
+    /// A panel at a 1:1 conversation with `control`, or at a Hub that reports none.
+    fn at_conversation(control: serde_json::Value) -> (rune::Runtime<OabRuneState>, mpsc::UnboundedReceiver<UiAction>) {
+        let (mut st, _updates, actions) = state();
+        let act = st.panel.select_conversation_node("c".into());
+        assert!(matches!(act, UiAction::SelectConversation { .. }));
+        let mut detail = serde_json::json!({"conversationId":"c","acknowledgements":[],"messages":[
+            {"conversationId":"c","messageId":"q","content":"问题","createdAt":1,
+             "fromAgentId":"agent","toAgentId":"oab-panel"}]});
+        if !control.is_null() {
+            detail["control"] = control;
+        }
+        st.panel.apply_update(UiUpdate::ConversationDetail {
+            backend: st.panel.backend_url.clone(),
+            detail: serde_json::from_value(detail).unwrap(),
+        });
+        st.sync_composer_draft();
+        st.composer_edit = TextEdit::new("草稿");
+        let mut rt = rune::Runtime::new(st, crate::ui::view, (1200., 760.), rune::Env::new(true, 1.));
+        settle(&mut rt);
+        (rt, actions)
+    }
+
+    fn settle(rt: &mut rune::Runtime<OabRuneState>) {
+        rt.frame(1. / 60.);
+        rt.settle_all();
+        rt.frame(1. / 60.);
+    }
+
+    #[test]
+    fn a_persons_pause_shows_a_line_and_holds_the_draft_until_resumed() {
+        let paused = serde_json::json!({"paused":true,"pauseReason":"person","multiTurn":false,"maxTurns":20,"turnCount":0});
+        let (mut rt, mut actions) = at_conversation(paused);
+        assert!(rt.presented("workspace_pause_banner").is_some());
+        assert!(rt.presented("msg_reply_q").is_none());
+        rt.click("composer_send_btn");
+        crate::ui::composer::submit_observer(&mut rt.state, "c"); // what Enter calls
+        assert!(actions.try_recv().is_err() && !rt.state.panel.sending_in_flight);
+        assert_eq!(rt.state.composer_edit.text, "草稿");
+
+        rt.click("workspace_pause_toggle");
+        assert!(matches!(actions.try_recv(), Ok(UiAction::SetConversationPaused { conv_id, paused: false }) if conv_id == "c"));
+        settle(&mut rt);
+        rt.click("workspace_pause_toggle"); // still under way
+        assert!(actions.try_recv().is_err());
+
+        let backend = rt.state.panel.backend_url.clone();
+        rt.state.panel.apply_update(UiUpdate::ConversationPauseFinished {
+            backend, conv_id: "c".into(), paused: false, outcome: Ok(()),
+        });
+        settle(&mut rt);
+        assert!(rt.presented("workspace_pause_banner").is_none());
+        assert!(rt.presented("msg_reply_q").is_some());
+        rt.click("composer_send_btn");
+        assert!(matches!(actions.try_recv(), Ok(UiAction::Submit { .. })));
+    }
+
+    #[test]
+    fn a_limit_pause_shows_a_line_but_still_sends() {
+        let limited = serde_json::json!({"paused":true,"pauseReason":"limit","multiTurn":true,"maxTurns":6,"turnCount":6});
+        let (mut rt, mut actions) = at_conversation(limited);
+        assert!(rt.presented("workspace_pause_banner").is_some());
+        rt.click("composer_send_btn");
+        assert!(matches!(actions.try_recv(), Ok(UiAction::Submit { .. })));
+    }
+
+    #[test]
+    fn an_older_hub_offers_no_pause_and_maintenance_releases_the_button() {
+        let (rt, _actions) = at_conversation(serde_json::Value::Null);
+        assert!(rt.presented("workspace_archive_toggle").is_some());
+        assert!(rt.presented("workspace_pause_toggle").is_none());
+        assert!(rt.presented("workspace_pause_banner").is_none());
+
+        let (mut rt, mut actions) = at_conversation(serde_json::json!({}));
+        let maintenance = UiUpdate::maintenance(&rt.state.panel.backend_url, Duration::from_secs(2));
+        rt.state.panel.apply_update(maintenance);
+        rt.click("workspace_pause_toggle");
+        assert!(actions.try_recv().is_err());
+        assert!(!rt.state.panel.is_pausing("c") && rt.state.panel.pause_of("c").is_none());
+        assert!(rt.state.panel.toast_queue.last().unwrap().message.contains("维护"));
     }
 }
