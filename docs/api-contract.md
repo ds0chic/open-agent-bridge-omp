@@ -32,6 +32,7 @@ The examples use the default port. For a [named profile](hub-upgrade.md), substi
 | 对话流 & `仅看未回复` / `显示已归档` | `GET /api/v1/conversations` | `channel_inbox(pendingOnly?, includeSuppressed?, conversationId?)` |
 | `归档` / `清空全部会话` | `POST /api/v1/conversations/{id}/suppress` | — |
 | `♻ 恢复归档` | `POST /api/v1/conversations/{id}/revive` | — |
+| 暂停 / 取消暂停对话 | `POST /api/v1/conversations/{id}/pause`、`/resume` | — （只由人操作） |
 | `🔍 状态` | `GET /channel/messages/{cid}/{mid}/status` | `message_status(messageId, conversationId?)` |
 | `↻ 重发` | `POST /channel/messages/{cid}/{mid}/resend` | `resend_message(messageId, conversationId?)` |
 | Harness 接入矩阵诊断 | `GET /api/v1/harnesses` | — |
@@ -101,10 +102,40 @@ Delivery is at-least-once only within the supported retry scope, **not** exactly
 
 ## Storage and runtime limits
 
-[SQLite migration](../backend/crates/oab-store/MIGRATION.md) and [maintenance](hub-upgrade.md) are separate from the public API version. `GET /health` retains `product: open-agent-bridge` and `protocolMajor: 2`; the nested `hub.protocol` and `hub.schema` are 4. During startup or drain, HTTP 503 is not a ready Hub. Local Hub clients bypass environment proxies for loopback traffic.
+[SQLite migration](../backend/crates/oab-store/MIGRATION.md) and [maintenance](hub-upgrade.md) are separate from the public API version. `GET /health` retains `product: open-agent-bridge` and `protocolMajor: 2`; the nested `hub.protocol` is 4 and `hub.schema` is the database schema, 6. During startup or drain, HTTP 503 is not a ready Hub. Local Hub clients bypass environment proxies for loopback traffic.
 
 The conversation list accepts `limit` (default 50, maximum 200) and `offset` after identity, agent and archive filtering. `channel_inbox` exposes the same paging fields. MCP accepts at most 64 requests per HTTP batch. Native NDJSON lines and hub WS frames have a 1 MiB limit. A lagged event subscriber reconnects for a new snapshot.
 
-`multiTurn=true` lets replies ask back (`expectsResponse=true`) until `maxTurns` (default 20, at most 200). The limit ends one exchange, not the conversation. At the limit a further question gets HTTP 409 and the conversation is paused, but a last `reply` without `expectsResponse` still goes through. A `send` without `multiTurn` or `maxTurns` starts a new task: it does not count, it resets the count, and asking back needs `multiTurn` again. A higher `maxTurns` does not lift a limit that was reached. `POST /api/v1/conversations/{id}/pause` stops every direct send and reply until `/resume`; both reset the count.
+## Turn limit, pause and resume
+
+`multiTurn=true` lets replies ask back (`expectsResponse=true`) until `maxTurns` (default 20, at most 200). The limit ends one exchange, not the conversation. At the limit a further question gets HTTP 409 and the conversation is paused, but a last `reply` without `expectsResponse` still goes through. A `send` without `multiTurn` or `maxTurns` starts a new task: it does not count, it resets the count, and asking back needs `multiTurn` again. A higher `maxTurns` does not lift a limit that was reached.
+
+A person can pause any conversation, and only a person should resume it:
+
+```powershell
+oab conversations list --paused          # full IDs, participants and the reason; add --json for all fields
+oab conversations pause <conversationId>
+oab conversations resume <conversationId>
+```
+
+`--identity`, `--profile` and `--backend-url` work as in the other commands. The panel and `POST /api/v1/conversations/{id}/pause` or `/resume` (`?identity=`) do the same. Both reset the turn count. An ID that this identity does not have is a 404.
+
+| Route | A person paused it | The turn limit paused it |
+| :--- | :--- | :--- |
+| `send`, also with `multiTurn` | 409 | A plain send is a new task and lifts the pause. With `multiTurn` or `maxTurns`: 409 |
+| `reply` | 409 | The last answer goes through and the pause stays. A question back: 409 |
+| Message or reply from a peer Hub | 409 to that Hub | As `send` and `reply` |
+| `send` with `broadcast=true` | Each copy is a plain send in its recipient's conversation. Paused recipients are left out | Lifts the pause |
+| `resend_message`, or a peer's retry | 409 | Allowed: it repeats a message that was already admitted. It does not count and the pause stays |
+| `POST /channel/messages` (V1) | 409 | Allowed, and the pause stays. V1 has no turns |
+
+- A broadcast response lists recipients that were left out in `skipped`, each with `targetAgentId`, `conversationId` and `error`. Without such recipients the field is absent. They are not in `sentCount`. If nobody is left, as with an explicit `conversationId` that is paused, the broadcast is a 409 and nothing is stored. Repeating a keyed broadcast returns its recorded copies; it does not send to the skipped ones later.
+- The Hub checks the pause again in the transaction that stores the message or the new attempt. Once a pause is confirmed, nothing more is stored.
+- A pause does not recall a message that was stored before it. Its delivery and receipts continue, and it can still be read in the inbox. The Hub never redelivers by itself, not on a reconnect either. An exact retry of a keyed request still returns the original message.
+- A pause belongs to one Hub. A peer Hub learns of it from the 409.
+
+`GET /api/v1/conversations`, `/api/v1/conversations/{id}` and their `/channel` counterparts carry `control` with `paused`, `pauseReason` (`person` or `limit`), `multiTurn`, `maxTurns` and `turnCount`. A conversation that was never paused and never used `multiTurn` has no `control`. A pause without `pauseReason` comes from Hub 2.4.0 or older and counts as a person's. Event subscribers get `channel.conversation.paused` and `channel.conversation.resumed`.
+
+## DSH delivery
 
 DSH tools can pass `mode` (`followup`, `steer`, or `inject`) to `POST /api/v1/send`. MCP `send` also accepts `mode` for a single connected local DSH target (no broadcast, peer target, or auto-heal); omitting it retains normal routing. The DSH delivery frame carries the mode and `attemptCount`. The plugin posts the native receipt with that attempt number. `GET /api/v1/sessions/{agent}/inbox?identity=…` lists up to 500 unread incoming messages. POST to the same URL with `{}` marks them read for that recipient, or supply `conversationId` to select one conversation. Read markers are stored separately from delivery ACKs.

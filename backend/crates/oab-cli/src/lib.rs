@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod codex_wrap;
+mod conversations;
 mod launch;
 mod hub;
 pub mod mcp_stdio;
@@ -195,6 +196,15 @@ enum Commands {
         #[arg(long, default_value = "")]
         backend_url: String,
         #[arg(long, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
+        identity: String,
+    },
+    /// List conversations, and pause or resume one by its exact ID
+    Conversations {
+        #[command(subcommand)]
+        sub: conversations::Conversations,
+        #[arg(long, global = true, default_value = "")]
+        backend_url: String,
+        #[arg(long, global = true, default_value = "global", env = "AGENT_BRIDGE_IDENTITY")]
         identity: String,
     },
     /// Launch the optional decoupled GUI panel (`oab-panel`) pointed at backend_url
@@ -802,6 +812,9 @@ async fn cmd_send(
         };
         if !machine_output(json_out) {
             println!("{summary}");
+            for one in val["skipped"].as_array().into_iter().flatten() {
+                println!("Skipped {}: {}", one["targetAgentId"], one["error"].as_str().unwrap_or_default().escape_debug());
+            }
             return Ok(());
         }
         eprintln!("{summary}");
@@ -846,6 +859,7 @@ impl Commands {
             | Self::Wake { backend_url, .. } | Self::Heal { backend_url, .. }
             | Self::Gc { backend_url, .. } | Self::Prune { backend_url, .. }
             | Self::Send { backend_url, .. } | Self::Ask { backend_url, .. }
+            | Self::Conversations { backend_url, .. }
             | Self::Panel { backend_url } | Self::Doctor { backend_url, .. }
             | Self::Setup { backend_url, .. }
             | Self::Mcp { sub: McpSub::Start { backend_url, .. } }
@@ -993,6 +1007,8 @@ pub async fn run_cli() -> Result<()> {
             identity,
             client_message_id,
         } => cmd_send(&backend_url, Some(&target), false, &message, &identity, false, client_message_id.as_deref(), true).await,
+        Commands::Conversations { sub, backend_url, identity } =>
+            conversations::run(sub, &backend_url, &identity).await,
         Commands::Panel { backend_url } => cmd_panel(&backend_url),
         Commands::Doctor { backend_url, identity } => setup::cmd_doctor(&backend_url, &identity).await,
         Commands::Setup {

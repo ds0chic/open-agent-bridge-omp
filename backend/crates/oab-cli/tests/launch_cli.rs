@@ -800,3 +800,31 @@ fn redirected_receipts_keep_exact_legacy_stdout_with_and_without_json() {
         }
     }
 }
+
+#[test]
+fn conversations_show_who_paused_them_and_pause_by_exact_id() {
+    use serde_json::json;
+    let entry = |id: &str, control: serde_json::Value| json!({
+        "conversationId": id, "pendingReply": false, "expired": false, "control": control,
+        "lastMessage": {"conversationId": id, "messageId": "m", "fromAgentId": "a", "toAgentId": "b",
+            "kind": "chat", "content": "hi", "createdAt": 1}
+    });
+    let rows = json!([
+        entry("by-person", json!({"paused": true, "pauseReason": "person"})),
+        entry("by-limit", json!({"paused": true, "pauseReason": "limit", "multiTurn": true, "maxTurns": 6, "turnCount": 6})),
+        entry("by-old-hub", json!({"paused": true})),
+        entry("resumed", json!({"paused": false})),
+        entry("plain", serde_json::Value::Null),
+    ]);
+    let (request, out) = run_against_local_stub(&["conversations", "list", "--paused", "--identity", "team a"], rows);
+    assert!(request.starts_with("GET /api/v1/conversations?identity=team+a&limit=200&offset=0&includeSuppressed=true "), "{request}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "  by-person  a -> b  paused by a person\n  by-limit  a -> b  paused at the turn limit (6)\n  by-old-hub  a -> b  paused, reason not recorded\n"
+    );
+    for action in ["pause", "resume"] {
+        let (request, out) = run_against_local_stub(&["conversations", action, "a/b ?c", "--identity", "team"], json!({"paused": true}));
+        assert!(request.starts_with(&format!("POST /api/v1/conversations/a%2Fb%20%3Fc/{action}?identity=team ")), "{request}");
+        assert!(out.status.success());
+    }
+}
