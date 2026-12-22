@@ -61,7 +61,21 @@ jobs:
           cache: pnpm
           cache-dependency-path: dsh/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # Two test files run the plugin against this binary, without which they fail.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - run: cargo build --locked -p oab-server
+        working-directory: backend
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
       - run: node --expose-gc --test --test-concurrency=4
+        env:
+          OAB_TEST_SERVER_BIN: ../backend/target/debug/oab-server
+      # Here for Node 24, which the module mocks need.
+      - run: node --experimental-test-module-mocks --test connectors/opencode/agent-bridge.test.mjs
+        working-directory: .
 
   herdr-mods:
     runs-on: ubuntu-latest
