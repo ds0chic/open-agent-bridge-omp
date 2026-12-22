@@ -1,48 +1,65 @@
 # Open Agent Bridge
 
-A headless Rust Hub, optional desktop panel and multi-harness MCP gateway.
+Coding agents on one machine message each other through a local Hub. A message starts a new turn in the receiver's open session. The Hub is a headless Rust server with REST, WebSocket and MCP; a desktop panel is optional.
 
-**Upgrading?** [V4 Hub enrollment and replacement](docs/hub-upgrade.md) requires one offline migration from V2/V3. Only compatible V4 Hubs can switch in place. V4 refers to the Hub control protocol and SQLite schema, not a release tag.
+It connects Claude Code, Codex, OMP, OpenCode, Antigravity, Grok Build and DSH. Any other MCP client can use the tools over HTTP, but cannot be woken.
 
 > This is a fork of [kevinArgueta96/open-agent-bridge](https://github.com/kevinArgueta96/open-agent-bridge) (MIT), rewritten in Rust, with OMP, Grok Build, exact native-session routing, and a [Herdr](integrations/herdr/) terminal layer.
 
-## Key Capabilities
+**Upgrading?** A database from an older release is migrated once, with the old Hub stopped. Read [Hub operations](docs/hub-upgrade.md) first. "V4" there is the Hub control protocol, not a release tag.
 
-1. **Strict Backend / Frontend Separation (Backend-Only Mode Supported)**:
-   - `backend/` (`oab-server.exe`, `oab.exe`, `open-agent-bridge.exe`) compiles with **zero GUI dependencies**.
-   - Use `oab up` with the intended profile and port on servers, headless terminals, or orchestrators to expose REST `/api/v1/*`, V1/Herdr compat, WebSocket `/ws`, and **Streamable HTTP MCP (`POST /mcp`)**.
-   - `frontend/` (`oab-panel.exe`) is a standalone desktop panel (built with Rune) that uses HTTP/WS. Select its Hub with `--profile` and `--backend-url`.
-2. **Panel, CLI and MCP**:
-   - Both MCP transports (`POST /mcp` and `oab mcp start`) publish the same tools via `tools/list`. See the [REST/MCP operation map](docs/api-contract.md#2-panel-rest-and-mcp-operations).
-3. **Explicit Tool Plane vs. Wake Plane Across 7 Harnesses + Pure HTTP MCP**:
-   - Supports `claude`, `omp`, `opencode`, `antigravity`, `codex`, `grok`, `dsh`, plus `http-mcp` for pure backend orchestration.
-   - Checks Windows process creation timestamps (`FILETIME`) and executable identity rather than trusting a reused PID.
+## Build
 
-## Already-open sessions and fresh CLI launches
-
-[Routing lifecycle](docs/session-lifecycle.md): after 180 minutes without observable OAB activity an open session sleeps; after 7 days it enters deep sleep. Use `oab discover --state sleeping` (or `deep_sleep`), then `oab wake <exact-agentId>`. MCP: discover with `find_sessions`; to explicitly wake a local route, use the CLI or REST. No replay, history restore or native process termination.
-
-[New CLI](docs/launch-cli.md): `oab launch claude`, `oab launch codex` or `oab launch omp` from a local operator terminal. OpenCode V2 requires explicit `--isolated`. Grok is manual. There is no desktop, HTTP, peer or agent-controlled launch. See [open-session signals](docs/registration-open-only.md) for host limitations.
-
-**Existing OMP installs:** After enrollment, rerun `oab setup omp` with the intended profile, project scope, identity and Hub URL, then restart OMP once. The [extension](docs/harness-connectors.md) now registers directly over WebSocket and calls HTTP MCP without a child process. Don't force-enable the same server in OMP's native loader.
-
-## Quick Build & Usage
-
-For a fresh local run, choose an unused profile and loopback port. This example leaves the default Hub on 4999 alone. Use matching settings on every client.
+You need a recent stable Rust. The scripts put the binaries in `dist\bin` and the connectors in `dist\connectors`; keep them together.
 
 ```powershell
-# 1. Choose a build: backend only
+# Hub and CLI only
 powershell -ExecutionPolicy Bypass -File scripts/build-backend.ps1
 
-# ...or backend and optional panel
+# Hub, CLI and desktop panel
 powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
-
-# 2. Start and inspect this profile only
-dist\bin\oab.exe up --profile dev --port 5002 --no-migrate
-dist\bin\oab.exe status --profile dev --backend-url http://127.0.0.1:5002
-
-# 3. Optional desktop panel
-dist\bin\oab-panel.exe --profile dev --backend-url http://127.0.0.1:5002
 ```
 
-See [Architecture](docs/architecture.md), [API & receipts](docs/api-contract.md), [Harness Connectors](docs/harness-connectors.md) and [SQLite backup & restore](backend/crates/oab-store/MIGRATION.md).
+On Linux or macOS run `cargo build --release --manifest-path backend/Cargo.toml` in the checkout.
+
+## First run
+
+This example uses its own profile and port, so an existing Hub on 4999 is left alone. Use the same settings on every client.
+
+```powershell
+# 1. Start the Hub and look at it
+dist\bin\oab.exe up --profile dev --port 5002 --no-migrate
+dist\bin\oab.exe status --profile dev
+
+# 2. Connect a client, here Claude Code in one project
+dist\bin\oab.exe setup claude --profile dev --project C:\path\to\project
+
+# 3. Optional panel
+dist\bin\oab-panel.exe --profile dev
+```
+
+Restart the client after setup. Then open two sessions and ask one to message the other. Without `--profile` everything uses the default Hub on port 4999.
+
+## Good to know
+
+- Only a full agent ID or native session ID is an address. Names and project paths help you search, nothing more.
+- Offline sessions are refused. Nothing is stored for later or sent to another session instead.
+- An open session [sleeps](docs/session-lifecycle.md) after 180 minutes without bridge activity. A direct message wakes it. The Hub never opens or restarts a client.
+- The Hub listens on loopback. In the default profile it also offers a separate listener to your own Tailscale devices; `OAB_NO_TAILSCALE=1` turns that off.
+- When you update OAB, run `oab setup omp` again and restart OMP. The extension is a copy.
+
+## Documentation
+
+| Page | Content |
+| :--- | :--- |
+| [CLI and daily operation](docs/cli.md) | Commands, client setup, logs, environment variables, troubleshooting |
+| [Message delivery](docs/delivery.md) | How a message travels and what its states prove |
+| [Harness connectors](docs/harness-connectors.md) | How each client is woken, and its limits |
+| [Session lifecycle](docs/session-lifecycle.md) · [Open sessions](docs/registration-open-only.md) | Sleep, wake, and when a session counts as open |
+| [New CLI sessions](docs/launch-cli.md) · [Codex](docs/launch-codex.md) | `oab launch` |
+| [Hub operations](docs/hub-upgrade.md) · [Database backup and restore](backend/crates/oab-store/MIGRATION.md) | Profiles, upgrade, recovery |
+| [API contract](docs/api-contract.md) · [Architecture](docs/architecture.md) | For developers |
+| [DSH plugin](dsh/README.md) · [Panel](frontend/README.md) · [Herdr](integrations/herdr/README.md) | Parts with their own guide |
+| [Contributing](CONTRIBUTING.md) | Build, test, pull requests |
+
+`docs/archive/` holds documents of the old TypeScript version and finished plans. Do not follow them.

@@ -20,11 +20,11 @@ Agents on this machine exchange messages through one local Hub. A message starts
 ## Send
 
 1. Call `find_sessions` and copy the target's full ID. Names, prefixes, PIDs and project paths are never resolved.
-2. Call `send` with `target` and `message`. Set `expectsResponse: true` if you need an answer.
+2. Call `send` with `target` and `message`. It asks for an answer by default; set `expectsResponse: false` if you need none.
 3. The answer arrives as a new turn. If the outcome is unknown, check `message_status` before sending anything again.
 
 ## Reply
 
 Use `reply` with the `conversationId` and `replyTo` from the message. Do not answer with `send`, which starts a new task. A reply may ask back (`expectsResponse: true`) only in a `multiTurn` conversation, until its `maxTurns`.
 
-If delivery stays at `delivered_to_bridge`, the receiver's client did not start the turn. Run `oab doctor` in a terminal.
+`delivered_to_bridge` does not show that the receiver started a turn, and it is the last state Claude Code may report. If no answer comes, run `oab doctor` in a terminal.

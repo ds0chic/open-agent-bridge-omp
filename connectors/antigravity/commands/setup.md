@@ -1,7 +1,7 @@
 ---
 description: Check that open-agent-bridge is installed, the registry is up, and this session is registered
 argument-hint: '[--identity <name>]'
-allowed-tools: Bash(open-agent-bridge:*), Bash(oab:*), Bash(npm:*), AskUserQuestion
+allowed-tools: Bash(open-agent-bridge:*), Bash(oab:*), AskUserQuestion
 ---
 
 Check the configured Antigravity bridge and report the first actionable problem. Arguments: `$ARGUMENTS`. Use the intended Hub/profile throughout; if an identity is supplied use it for status, discovery and doctor.

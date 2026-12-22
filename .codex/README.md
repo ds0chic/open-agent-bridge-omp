@@ -1,24 +1,7 @@
-agent-bridge Codex bootstrap
+# Codex in this repository
 
-For the current Rust Hub, CLI, panel and connectors, start with the [architecture map](../docs/architecture.md) and [quick start](../README.md). The [V1 project map](../PROJECT_MAP.md) is historical.
+`config.toml` is empty on purpose: nothing here registers the bridge for you.
 
-This `.codex/` directory serves two roles:
-
-- native Codex project configuration
-- repo-local bootstrap notes for Codex workflows
-
-Historical V1 hotspots (not paths in the current tree):
-
-- `src/registry/server.ts`: central registry, channel persistence and WS events
-- `src/agent/server.ts`: agent runtime, A2A/JSON-RPC, AG-UI SSE
-- `src/agent/handlers.ts`: task routing and task lifecycle
-- `src/mcp/adapter.ts`: MCP bridge, channel tools and per-client delivery (`deliverChannelMessage`)
-- `src/client/codex-daemon-socket.ts`: native Codex delivery through the app-server daemon (codex ≥ 0.162)
-- `src/client/codex-tmux-bridge-service.ts`: legacy tmux sidecar for older Codex
-
-V1 behavior (for current routing, see the [connector guide](../docs/harness-connectors.md)):
-
-- local-first system on `localhost`
-- registry agent state is in memory; channel conversations persist in SQLite under `~/.open-agent-bridge/`
-- every client (Claude Code, Codex, OpenCode, OMP, agy) receives a channel message as a new turn in its live session and answers with `reply`
-- a plain `codex` (≥ 0.162) gets messages in the live TUI through its app-server daemon; `oab codex start` is for headless use or older Codex
+- To use the bridge from this checkout, run `oab setup codex --project .`. It writes the MCP entry with your local path into `config.toml`; do not commit it.
+- Start Codex with `oab wrap codex` to receive messages. See [Codex launch](../docs/launch-codex.md).
+- For the code, start with the [architecture](../docs/architecture.md) and [AGENTS.md](../AGENTS.md).
