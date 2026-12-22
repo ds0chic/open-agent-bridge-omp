@@ -71,6 +71,12 @@ The suite covers the delivery helpers (`followup`/`steer`/`inject`, inbox
 folding, `whenIdle`), the native tools, and the plugin's connection, ownership,
 receipt and autostart lifecycle against an in-memory Hub and a fake DSH context.
 
+`test/oab-server.test.js` runs the plugin against the real `oab-server`, and
+`test/hub-contract.test.js` holds the in-memory Hub to the real one's answers.
+Both use `backend/target/debug/oab-server` (`cargo build -p oab-server` in
+`backend/`) or the binary that `OAB_TEST_SERVER_BIN` names. Without a binary they
+are skipped, except in CI, where that is a failure.
+
 ## Limits
 
 - Sessions are addressed by DSH `SessionId`; archived sessions and subagents are
