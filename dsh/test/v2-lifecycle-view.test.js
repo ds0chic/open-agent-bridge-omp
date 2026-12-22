@@ -18,12 +18,12 @@ test("V2 agent list separates lifecycle and transport; online-only means sendabl
 		return rows;
 	}, () => "qa");
 	const selected = await client.list("active", native, false);
-	assert.deepEqual(selected.map((r) => r.agentId), ["active", "legacy"]);
+	assert.deepEqual(selected.map((r) => r.agentId), ["active", "sleeping", "deep", "legacy"]);
 	assert(selected.every((r) => r.sendable));
 	assert.equal(selected[0].self, true);
 	const all = await client.list("active", native, true);
 	assert.deepEqual(all.map(({ agentId, status, sendable }) => [agentId, status, sendable]), [
-		["active", "online", true], ["sleeping", "sleeping", false], ["deep", "deep_sleep", false],
+		["active", "online", true], ["sleeping", "sleeping", true], ["deep", "deep_sleep", true],
 		["legacy", "online", true], ["offline", "offline", false], ["history", "offline", false],
 	]);
 	assert.equal(all[1].bridgeState, "online");

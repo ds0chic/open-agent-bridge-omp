@@ -83,8 +83,7 @@ receipt and autostart lifecycle against an in-memory Hub and a fake DSH context.
   10/min per pair in-process); the bridge does not add a second window.
 
 `bridge_list_agents` distinguishes transport (`bridgeState`) from logical
-`lifecycle` and includes `sendable`. Use `includeOffline: false` to show only
-sendable sessions; the default also shows sleeping, deep-sleep, and unavailable
-entries.
-A sleeping session can still have an online transport, but listing and sending
-do not wake it.
+`lifecycle` and includes `sendable`. A sleeping or deep-sleep session that is
+still connected is sendable: a send or reply addressed to it reactivates it and
+is delivered. Listing alone does not wake it. Use `includeOffline: false` to show
+only sendable sessions; the default also shows unavailable entries.

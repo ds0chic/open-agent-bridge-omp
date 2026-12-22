@@ -43,7 +43,8 @@ export function v2Client(call, identity, generation = () => 0) {
 				const transportOnline = bridgeState === "online" || bridgeState === "surrogate_online";
 				const lifecycle = row.lifecycle;
 				const sleeping = lifecycle?.state === "sleeping" || lifecycle?.state === "deep_sleep";
-				const sendable = Boolean(row.agentId && transportOnline && !sleeping);
+				// A point-to-point send reactivates a connected session that sleeps.
+				const sendable = Boolean(row.agentId && transportOnline);
 				if (!agentId || (!sendable && !includeOffline)) return [];
 				const status = transportOnline
 					? (sleeping ? lifecycle.state : (agents.get(agentId)?.status ?? "online"))
