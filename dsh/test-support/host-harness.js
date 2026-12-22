@@ -2,12 +2,11 @@
 // not discovered by `node --test` and not imported by production code.
 //
 // The "host" boundary is the plugin context (`ctx`) and the native agent
-// methods (`followup`/`steer`/`inject`); routes, WebSocket frames, SQLite and
-// ACKs are the real production code.
+// methods (`followup`/`steer`/`inject`). The plugin, its HTTP and its WebSocket
+// are the real production code, against the in-memory Hub of `rust-hub.js`.
 
 import { apply } from "../lib/plugin.js";
-import { startRegistry } from "../lib/core/registry.js";
-import { openStore } from "../lib/core/store.js";
+import { startRustHub } from "./rust-hub.js";
 
 export function waitFor(predicate, { timeout = 4_000, interval = 20, label = "condition" } = {}) {
 	return new Promise((resolve, reject) => {
@@ -57,7 +56,8 @@ export function fakeAgent(id, { status = "idle", followup, steer, inject, whenId
 
 /**
  * Fake plugin context. `inject` is implemented so the real settings installer
- * runs and adopts `config`; no production code reads test-only fields.
+ * runs and adopts `config`; `__configure` stores a new section, as a user edit
+ * would. No production code reads test-only fields.
  */
 export function fakeCtx(agents, config, { settings = false } = {}) {
 	const tools = [];
@@ -85,6 +85,7 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 					}
 				: undefined,
 		on: () => {},
+		fiber: {}, // the settings installer reads its state on every change
 		effect: (fn) => effects.push(fn),
 		logger: {
 			warn: (...parts) => warnings.push(parts.map(String).join(" ")),
@@ -96,10 +97,15 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 					inject: (_deps, callback) =>
 						callback({
 							settings: {
-								register: (_ns, _schema) => ({
-									get: () => config,
-									watch: () => {},
-								}),
+								// Resolved through the plugin's own schema, like the host.
+								register: (_ns, schema) => {
+									const watchers = [];
+									ctx.__configure = (next) => {
+										config = next;
+										for (const watcher of watchers) watcher();
+									};
+									return { get: () => schema(config), watch: (watcher) => watchers.push(watcher) };
+								},
 							},
 							effect: () => {},
 						}),
@@ -114,79 +120,30 @@ export function fakeCtx(agents, config, { settings = false } = {}) {
 	return ctx;
 }
 
-export function hubConnection(registry) {
-	return registry.connections.keys().next().value;
+/** The settings a test profile stores for one Hub; nothing is auto-started. */
+export function configFor(hub, overrides = {}) {
+	return { registryUrl: hub.url, identity: "global", autoStart: false, ...overrides };
 }
 
-export function deliverFrame(ws, { sessionId, message }) {
-	ws.send(JSON.stringify({ type: "deliver", sessionId, message }));
+export async function disposePlugin(ctx) {
+	for (const effect of ctx.__effects) await (await effect())();
 }
 
-export async function postMessage(url, body) {
-	const response = await originalFetch(`${url}/channel/messages`, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify(body),
-	});
-	return response.json();
-}
-
-const originalFetch = globalThis.fetch;
-
-/** Replace global fetch for the plugin's ACK calls; `failAcks` toggles outages. */
-export function installAckOutage(control) {
-	globalThis.fetch = async (input, init) => {
-		const url = String(input);
-		if (control.failAcks && url.endsWith("/channel/acks")) {
-			control.attempts++;
-			return new Response(JSON.stringify({ error: "ack endpoint unavailable" }), {
-				status: 503,
-				headers: { "content-type": "application/json" },
-			});
-		}
-		return originalFetch(input, init);
-	};
-	return () => {
-		globalThis.fetch = originalFetch;
-	};
-}
-
-/** Start a private registry and mounted plugin; returns everything the test owns. */
-export async function startHost({
-	agents = [],
-	config = {},
-	store = openStore({ path: ":memory:" }),
-	registry = null,
-	settings = false,
-} = {}) {
-	const hub = registry ?? (await startRegistry({ store, port: 0 }));
-	const merged = {
-		registryUrl: hub.url,
-		identity: "global",
-		autoStart: false,
-		autoResumeOffline: true,
-		...config,
-	};
-	process.env.DSH_BRIDGE_URL = merged.registryUrl;
-	const ctx = fakeCtx(agents, merged, { settings });
+/** Start a private Hub and mounted plugin; returns everything the test owns. */
+export async function startHost({ agents = [], legacy = false } = {}) {
+	const hub = await startRustHub({ legacy });
+	const ctx = fakeCtx(agents, configFor(hub), { settings: true });
 	apply(ctx);
-	await waitFor(() => hub.connections.size === 1, { label: "plugin socket" });
+	await waitFor(hub.ready, { label: "plugin handshake" });
 	return {
-		store,
-		registry: hub,
+		hub,
 		ctx,
+		tool: (name) => ctx.__tools.find((entry) => entry.name === name),
 		async stop() {
-			for (const effect of ctx.__effects) await (await effect())();
-			await new Promise((resolve) => setTimeout(resolve, 100));
+			await disposePlugin(ctx);
 			await hub.close();
-			store.close();
 		},
 	};
 }
 
-/** Start a registry on a fixed port later (startup-recovery scenarios). */
-export async function startRegistryOn(port, store = openStore({ path: ":memory:" })) {
-	return startRegistry({ store, port });
-}
-
-export { apply, openStore, startRegistry };
+export { apply, startRustHub };

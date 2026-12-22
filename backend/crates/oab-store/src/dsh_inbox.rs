@@ -6,7 +6,7 @@ use rusqlite::params;
 pub const DSH_INBOX_LIMIT: usize = 500;
 
 impl BridgeStore {
-    /// The DSH inbox shows at most the newest 500 incoming messages, as in standalone mode.
+    /// The DSH inbox shows at most the newest 500 incoming messages.
     pub fn dsh_unread(&self, identity: &str, agent: &str, pending_only: bool) -> Result<Vec<ChannelMessage>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(

@@ -1,85 +1,52 @@
 import "../test-support/isolation.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-	deliverFrame,
-	fakeAgent,
-	hubConnection,
-	installAckOutage,
-	postMessage,
-	sleep,
-	startHost,
-	waitFor,
-} from "../test-support/host-harness.js";
+import { fakeAgent, sleep, startHost, waitFor } from "../test-support/host-harness.js";
 
-// C/F: an ACK lost in transit must not turn a hub replay (or a reconnect
-// redelivery) into a second native turn. The accepted receipt must still land
-// once the ACK path recovers.
+// C/F: an ACK lost in transit must not turn a repeated frame (or a reconnect)
+// into a second native turn. The accepted receipt must still land once the ACK
+// path recovers.
 
-test("hub replay after an ACK outage starts one native turn and lands one accepted receipt", async () => {
+test("a repeated frame after an ACK outage starts one native turn and lands one accepted receipt", async () => {
 	// The shipped host API is synchronous void; use a sync fake for the real path.
 	const agent = fakeAgent("sess-replay", { followup: () => {} });
-	const control = { failAcks: true, attempts: 0 };
-	const restore = installAckOutage(control);
 	const host = await startHost({ agents: [agent] });
 	try {
-		const created = await postMessage(host.registry.url, {
-			fromAgentId: "mcp-sender",
-			toAgentId: "sess-replay",
-			content: "deliver once",
-			identity: "global",
-			requiresAck: true,
-		});
-		const messageId = created.message.messageId;
+		host.hub.failAcks = true;
+		const message = host.hub.deliver({ toAgentId: "sess-replay", content: "deliver once" });
+		await waitFor(() => host.hub.ackAttempts >= 1, { label: "failed ack attempt" });
+		assert.equal(agent.calls.length, 1);
 
-		await waitFor(() => agent.calls.length === 1, { label: "first native turn" });
-		await waitFor(() => control.attempts >= 1, { label: "failed ack attempt" });
-		assert.notEqual(host.store.getMessage(messageId).state, "accepted");
+		host.hub.failAcks = false;
+		host.hub.redeliver(message);
+		await waitFor(() => host.hub.acksFor(message.messageId).length > 0, { label: "accepted after ACK path recovers" });
+		await sleep(100);
 
-		control.failAcks = false;
-		deliverFrame(hubConnection(host.registry), { sessionId: "sess-replay", message: created.message });
-		await waitFor(() => host.store.getMessage(messageId).state === "accepted", {
-			label: "accepted after ACK path recovers",
-			timeout: 3_000,
-		});
-
-		assert.equal(agent.calls.length, 1, "the hub replay started a second native turn");
-		assert.equal(host.store.listAcks(messageId).filter((ack) => ack.state === "accepted").length, 1);
+		assert.equal(agent.calls.length, 1, "the repeated frame started a second native turn");
+		assert.deepEqual(host.hub.acksFor(message.messageId).map((ack) => ack.state), ["accepted"]);
 	} finally {
-		restore();
 		await host.stop();
 	}
 });
 
-test("a lost ACK followed by a socket reconnect does not repeat the native turn", async () => {
-	// The shipped host API is synchronous void; use a sync fake for the real path.
+test("a lost ACK is reported after a socket reconnect without repeating the native turn", async () => {
 	const agent = fakeAgent("sess-reconnect", { followup: () => {} });
-	const control = { failAcks: true, attempts: 0 };
-	const restore = installAckOutage(control);
 	const host = await startHost({ agents: [agent] });
 	try {
-		const created = await postMessage(host.registry.url, {
-			fromAgentId: "mcp-sender",
-			toAgentId: "sess-reconnect",
-			content: "survive the reconnect",
-			identity: "global",
-			requiresAck: true,
-		});
-		const messageId = created.message.messageId;
-		await waitFor(() => agent.calls.length === 1, { label: "first native turn" });
-		await waitFor(() => control.attempts >= 1, { label: "failed ack attempt" });
+		host.hub.failAcks = true;
+		const message = host.hub.deliver({ toAgentId: "sess-reconnect", content: "survive the reconnect" });
+		await waitFor(() => host.hub.ackAttempts >= 1, { label: "failed ack attempt" });
 
 		// The hub loses the socket (process/network drop); the plugin reconnects
-		// and the hub redelivers the routed-but-unaccepted message.
-		hubConnection(host.registry).close();
-		control.failAcks = false;
-		await waitFor(() => host.registry.connections.size === 1, { label: "plugin reconnect", timeout: 5_000 });
-		await sleep(300);
+		// and reports the receipt under its new session token.
+		host.hub.dropConnections();
+		host.hub.failAcks = false;
+		await waitFor(() => host.hub.acksFor(message.messageId).length > 0, { label: "receipt after reconnect", timeout: 5_000 });
 
-		assert.equal(agent.calls.length, 1, "reconnect redelivery started a second native turn");
-		assert.equal(host.store.getMessage(messageId).state, "accepted");
+		assert.equal(host.hub.hellos.length, 2);
+		assert.equal(agent.calls.length, 1, "the reconnect started a second native turn");
+		assert.deepEqual(host.hub.acksFor(message.messageId).map((ack) => ack.state), ["accepted"]);
 	} finally {
-		restore();
 		await host.stop();
 	}
 });

@@ -19,11 +19,10 @@ OAB panel or a connector does not search or reopen stored conversations.
   bindings when the plugin disposes. A released OpenCode version that doesn't
   provide the required native hooks/fields must be validated; OAB cannot infer
   precise per-tab close events the host does not expose.
-- **DSH on the Rust Hub (`backend: v2`):** the handshake is based only on the host's loaded
+- **DSH:** the handshake is based only on the host's loaded
   agents, without calling the history service. If a loaded session closes
   between catalog update and delivery, the plugin returns a pre-delivery failure
-  rather than resuming it. Standalone DSH is a different backend; its explicitly
-  documented catalog and offline delivery behavior remain available there.
+  rather than resuming it.
 - **Antigravity:** registration uses native session hooks or an explicit attach
   for the exact conversation. Do not assign presence to an unopened history
   because a shared language server is online.

@@ -61,7 +61,7 @@ export class Hub {
 
 	async fetch(url, config, init) {
 		const target = new URL(url);
-		if (config.backend !== "v2" || !local(target)) {
+		if (!local(target)) {
 			if (this.v4) throw new Error("V4 credentials require a local Hub");
 			return fetch(target.href, init);
 		}
@@ -106,7 +106,6 @@ export class Hub {
 	}
 
 	welcome(ws, frame, config, agents) {
-		if (config.backend !== "v2") return;
 		if (!this.v4 && frame.sessionToken === undefined) return; // V2
 		if (!this.v4 || this.#awaiting !== ws || frame.identity !== config.identity || frame.instanceId !== this.#instance
 			|| !Array.isArray(frame.sessions) || frame.sessions.some((id) => !this.#offered.has(id))

@@ -3,14 +3,10 @@
 // Host half only: every live Agent session in this process joins the bridge over
 // a WebSocket, receives `deliver` frames and turns them into native agent input
 // (`followup` / `steer` / `inject`), and reports delivery receipts. Routing,
-// persistence and the MCP surface live in the separate `dsh-bridge` daemon, so
+// persistence and the MCP surface live in the Rust OAB Hub (`oab-server`), so
 // sessions in different DSH processes (and non-DSH MCP clients) share one hub.
-//
-// Rust Hub (V2) registers and routes only loaded sessions. The separate
-// standalone daemon also supports resuming unloaded sessions before delivery.
+// The Hub registers and routes only loaded sessions.
 import { spawn } from "node:child_process";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createUserMessage, freezeMessage } from "@deepseek-ai/dsh-llm/message";
 import { installSettingsSection } from "@deepseek-ai/dsh-settings";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -20,18 +16,27 @@ import { v2Client } from "./v2.js";
 import { Hub, profileOf } from "./hub.js";
 
 export const name = "dsh-open-agent-bridge";
-export const inject = ["agents", "tools", "sessionQuery"];
+export const inject = ["agents", "tools"];
 
-const BIN = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/dsh-bridge.js");
 const SETTINGS_NAMESPACE = "open-agent-bridge";
 const SETTINGS_SCHEMA = z.object({
-	backend: z.union(["v2", "standalone"]).default(process.env.DSH_BRIDGE_BACKEND ?? "v2"),
 	registryUrl: z.string().default(""),
 	identity: z.string().default(process.env.DSH_BRIDGE_IDENTITY ?? process.env.AGENT_BRIDGE_IDENTITY ?? "global"),
 	profile: z.string().default(process.env.OAB_PROFILE ?? "default"),
 	autoStart: z.boolean().default(true),
-	autoResumeOffline: z.boolean().default(true),
 });
+
+// `backend` is no longer a setting, but a stored section keeps unknown keys. A
+// deployment that chose the removed Node Hub must not silently join another one.
+function assertBackend(config) {
+	const backend = config.backend || process.env.DSH_BRIDGE_BACKEND || "v2";
+	if (backend === "v2") return;
+	const reason = backend === "standalone" ? "was removed together with the Node dsh-bridge Hub" : "is not supported";
+	throw Object.assign(
+		new Error(`backend "${backend}" ${reason}. Delete the plugin's backend setting (or DSH_BRIDGE_BACKEND) to use the Rust OAB Hub`),
+		{ code: "UNSUPPORTED_BACKEND" },
+	);
+}
 
 const text = (value) => [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }];
 const jsonOutput = { schema: { type: "json" }, render: (_args, value) => text(value) };
@@ -40,12 +45,10 @@ export function apply(ctx) {
 	const agents = ctx.agents;
 	const hub = new Hub();
 	const defaultConfig = {
-		backend: process.env.DSH_BRIDGE_BACKEND ?? "v2",
 		registryUrl: "",
 		identity: process.env.DSH_BRIDGE_IDENTITY ?? process.env.AGENT_BRIDGE_IDENTITY ?? "global",
 		profile: process.env.OAB_PROFILE ?? "default",
 		autoStart: true,
-		autoResumeOffline: true,
 	};
 	let config = defaultConfig;
 	let endpointGeneration = 0;
@@ -98,7 +101,6 @@ export function apply(ctx) {
 		});
 	}
 
-	const resumed = new Map();
 	const reconcilers = new Map();
 	const knownAccepted = new Map();
 	const inflight = new Map();
@@ -126,7 +128,6 @@ export function apply(ctx) {
 	const stopped = () => stopping || shutdownController.signal.aborted;
 	const stoppedError = () => new Error("plugin stopped");
 
-	const sessionQuery = () => ctx.get("sessionQuery");
 	const titleOf = (agent) => {
 		const service = ctx.get("sessionTitle");
 		try {
@@ -139,13 +140,12 @@ export function apply(ctx) {
 	// ── HTTP helpers ──────────────────────────────────────────────────────────
 
 	function base() {
-		if (config.backend === "v2" && profileOf(config) !== "default" && !config.registryUrl
+		assertBackend(config);
+		if (profileOf(config) !== "default" && !config.registryUrl
 			&& !process.env.OAB_BACKEND_URL && !process.env.AGENT_BRIDGE_REGISTRY_URL && !process.env.DSH_BRIDGE_URL) {
 			throw new Error("Set registryUrl for a named Hub profile");
 		}
-		const defaultUrl = config.backend === "standalone"
-			? process.env.DSH_BRIDGE_URL || "http://127.0.0.1:7517"
-			: process.env.OAB_BACKEND_URL || process.env.AGENT_BRIDGE_REGISTRY_URL || process.env.DSH_BRIDGE_URL || "http://127.0.0.1:4999";
+		const defaultUrl = process.env.OAB_BACKEND_URL || process.env.AGENT_BRIDGE_REGISTRY_URL || process.env.DSH_BRIDGE_URL || "http://127.0.0.1:4999";
 		return (config.registryUrl || defaultUrl).replace(/\/+$/, "");
 	}
 
@@ -167,11 +167,10 @@ export function apply(ctx) {
 		if (!response.ok) throw new Error("Hub unavailable (HTTP " + response.status + ")");
 		const health = await response.json();
 		if (generation !== endpointGeneration) throw new Error("Bridge endpoint changed");
-		const standalone = config.backend === "standalone";
-		if (health.product !== (standalone ? "dsh-bridge" : "open-agent-bridge") || health.protocolMajor !== (standalone ? 1 : 2)) {
-			throw new Error(`Unexpected ${config.backend} backend at ${base()}`);
+		if (health.product !== "open-agent-bridge" || health.protocolMajor !== 2) {
+			throw new Error(`Unexpected backend at ${base()}`);
 		}
-		if (!standalone) hub.verify(health.hub, config, endpoint);
+		hub.verify(health.hub, config, endpoint);
 		return health.status === "ok";
 	}
 
@@ -229,14 +228,9 @@ export function apply(ctx) {
 			// A settings endpoint change must not strand the previous owned hub.
 			await reapOwnedDaemon();
 			if (stopped()) throw stoppedError();
-			const standalone = config.backend === "standalone";
-			const executable = standalone ? process.execPath : (process.env.OAB_SERVER_BIN ?? "oab-server");
-			const args = standalone ? [BIN, "serve"] : ["--headless"];
-			if (!standalone && profileOf(config) !== "default") args.push("--profile", profileOf(config));
-			const child = spawn(executable, [...args, "--host", host, "--port", port], {
-				stdio: "ignore",
-				env: { ...process.env, DSH_BRIDGE_IDENTITY: config.identity },
-			});
+			const args = ["--headless"];
+			if (profileOf(config) !== "default") args.push("--profile", profileOf(config));
+			const child = spawn(process.env.OAB_SERVER_BIN ?? "oab-server", [...args, "--host", host, "--port", port], { stdio: "ignore" });
 			ownedDaemon = child;
 			const clearOwned = () => {
 				if (ownedDaemon === child) ownedDaemon = null;
@@ -298,28 +292,15 @@ export function apply(ctx) {
 	function queueAck(message, state, detail, actorId) {
 		const { conversationId, messageId, attemptCount = 1 } = message;
 		if (stopping || !messageId) return;
-		if (config.backend === "v2") {
-			if (state === "discarded") {
-				state = "failed";
-				if (hub.v4) detail = "delivery_failed_after_accept: canceled in native inbox";
-			} else if (state !== "accepted" && state !== "failed" && state !== "unknown") return;
-		}
+		if (state === "discarded") {
+			state = "failed";
+			if (hub.v4) detail = "delivery_failed_after_accept: canceled in native inbox";
+		} else if (state !== "accepted" && state !== "failed" && state !== "unknown") return;
 		const key = JSON.stringify([conversationId, messageId, actorId, attemptCount, state]);
 		// Retry the original proof verbatim, including its native detail.
 		if (completedAcks.has(key) || pendingAcks.has(key)) return;
 		pendingAcks.set(key, { conversationId, messageId, state, detail, actorId, attemptCount });
 		void flushAcks();
-	}
-
-	/** A receipt that already exists at the hub must not be appended again
-	 *  (queued flush after reconnect/restart may replay an already-landed ACK). */
-	async function ackAlreadyRecorded(ack) {
-		try {
-			const body = await call(`/channel/messages/${encodeURIComponent(ack.messageId)}/receipts`);
-			return (body?.receipts ?? []).some((receipt) => receipt.state === ack.state && receipt.actorId === ack.actorId);
-		} catch {
-			return false;
-		}
 	}
 
 	function scheduleAckFlush() {
@@ -351,19 +332,13 @@ export function apply(ctx) {
 		try {
 			for (const [key, ack] of [...pendingAcks]) {
 				if (stopping) return;
-				if (config.backend === "standalone" && await ackAlreadyRecorded(ack)) {
-					if (pendingAcks.get(key) !== ack) continue;
-					finishAck(key);
-					continue;
-				}
 				if (pendingAcks.get(key) !== ack) continue;
 				// A reopened socket is not an authenticated owner until welcome.
 				// An unloaded session must not block receipts for other sessions.
 				if (hub.v4 && !hub.owns(socket, ack.actorId, agents)) continue;
 				try {
-					const state = config.backend === "v2" && !hub.v4 && ack.state === "accepted"
-						? "displayed_to_client" : ack.state;
-					const saved = await call(config.backend === "standalone" ? "/channel/acks" : "/channel/ack", {
+					const state = !hub.v4 && ack.state === "accepted" ? "displayed_to_client" : ack.state;
+					const saved = await call("/channel/ack", {
 						method: "POST",
 						body: JSON.stringify({
 							...(hub.v4 ? { identity: config.identity, conversationId: ack.conversationId } : {}),
@@ -404,53 +379,6 @@ export function apply(ctx) {
 			if (hub.v4) scheduleAckFlush();
 			else if (!stopping && pendingAcks.size > 0 && !ackTimer) void flushAcks();
 		}
-	}
-
-	// ── Agent resolution (live or resumed) ────────────────────────────────────
-
-	async function resumeAgent(id) {
-		const existing = agents.get(id);
-		if (existing) return existing;
-		let pending = resumed.get(id);
-		if (!pending) {
-			pending = (async () => {
-				const query = sessionQuery();
-				if (!query) throw new Error("this deployment has no sessionQuery; cannot resume an offline session");
-				const inspected = await query.readSession(id).catch((error) => {
-					if (error?.code === "SESSION_QUERY_SESSION_NOT_FOUND") return undefined;
-					throw error;
-				});
-				if (!inspected) throw new Error(`session ${id} does not exist in this process`);
-				let presetId = inspected.session.agentPreset;
-				const events = inspected.events ?? [];
-				for (let i = events.length - 1; i >= 0; i--) {
-					const event = events[i];
-					if (event?.type === "agent-preset/selected") {
-						presetId = event.data.agentPreset;
-						break;
-					}
-				}
-				const presets = ctx.get("agentPresets");
-				const defaultModel = ctx.get("agentDefaultModel");
-				const selection = defaultModel?.currentSelection?.() ?? { provider: "", model: "" };
-				const handle = await agents.resume({
-					resumeSessionId: id,
-					agentOptions: { provider: selection.provider ?? "", model: selection.model ?? "" },
-					...(presets && presetId !== undefined
-						? {
-								setup: async (agentCtx) => {
-									await presets.mount(agentCtx, presetId);
-								},
-							}
-						: {}),
-				});
-				return handle;
-			})();
-			resumed.set(id, pending);
-			pending.catch(() => resumed.delete(id));
-		}
-		const handle = await pending;
-		return handle.agent ?? handle;
 	}
 
 	// ── Delivery ──────────────────────────────────────────────────────────────
@@ -528,22 +456,9 @@ export function apply(ctx) {
 			return;
 		}
 
-		let agent;
-		try {
-			agent = agents.get(sessionId);
-			if (!agent) {
-				if (config.backend !== "standalone") {
-					acknowledge("failed", "delivery_failed_pre_native: target is no longer loaded");
-					return;
-				}
-				if (!config.autoResumeOffline) {
-					acknowledge("failed", "delivery_failed_pre_native: target is offline and autoResumeOffline is disabled");
-					return;
-				}
-				agent = await resumeAgent(sessionId);
-			}
-		} catch (error) {
-			acknowledge("failed", `delivery_failed_pre_native: could not resolve session: ${String(error?.message ?? error)}`);
+		const agent = agents.get(sessionId);
+		if (!agent) {
+			acknowledge("failed", "delivery_failed_pre_native: target is no longer loaded");
 			return;
 		}
 		if (stopping || generation !== endpointGeneration) return;
@@ -592,33 +507,13 @@ export function apply(ctx) {
 
 	// ── Catalog + socket ──────────────────────────────────────────────────────
 
-	async function catalog() {
-		const live = agents.list().map((agent) => String(agent.id));
-		const sessions = new Map();
-		for (const id of live) sessions.set(id, { sessionId: id, title: titleOf(agents.get(id)) });
-		const query = config.backend === "standalone" ? sessionQuery() : undefined;
-		if (query?.listSessions) {
-			try {
-				for (const record of await query.listSessions()) {
-					const id = String(record.header?.id ?? "");
-					if (!id || sessions.has(id)) continue;
-					if (record.header?.origin === "subagent") continue;
-					sessions.set(id, { sessionId: id, title: "", cwd: record.header?.cwd ?? "" });
-				}
-			} catch {
-				/* the live set is still a valid catalog */
-			}
-		}
-		return [...sessions.values()];
-	}
-
-	async function sendHello() {
+	function sendHello() {
 		const ws = socket;
 		if (ws?.readyState !== 1) return;
-		const entries = await catalog();
-		if (ws !== socket || ws.readyState !== 1) return;
-		const sessions = entries.filter((e) => agents.get(e.sessionId)).map((e) => e.sessionId);
-		if (config.backend === "v2" && !hub.offer(ws, sessions, agents)) return;
+		// Only loaded sessions are ever advertised; history is not enumerated.
+		const loaded = agents.list();
+		const sessions = loaded.map((agent) => String(agent.id));
+		if (!hub.offer(ws, sessions, agents)) return;
 		if (hub.v4 && !welcomeTimer) {
 			welcomeTimer = setTimeout(() => {
 				welcomeTimer = null;
@@ -634,9 +529,9 @@ export function apply(ctx) {
 				identity: config.identity,
 				processName: `dsh-${process.pid}`,
 				sessions,
-				catalog: entries.map((e) => e.sessionId),
-				names: Object.fromEntries(entries.filter((e) => e.title).map((e) => [e.sessionId, e.title])),
-				projects: Object.fromEntries(entries.map((e) => [e.sessionId, e.cwd ?? ""])),
+				catalog: sessions,
+				names: Object.fromEntries(loaded.map((agent) => [String(agent.id), titleOf(agent)]).filter(([, title]) => title)),
+				projects: Object.fromEntries(sessions.map((id) => [id, ""])),
 			}),
 		);
 	}
@@ -645,7 +540,7 @@ export function apply(ctx) {
 		if (catalogTimer) return;
 		catalogTimer = setTimeout(() => {
 			catalogTimer = null;
-			void sendHello();
+			sendHello();
 		}, 100);
 		catalogTimer.unref?.();
 	}
@@ -671,7 +566,7 @@ export function apply(ctx) {
 			if (ws !== socket || stopping) return;
 			reconnectDelay = 1_000;
 			recoveryDelay = 1_000;
-			void sendHello();
+			sendHello();
 			void flushAcks();
 		});
 		ws.addEventListener("message", (event) => {
@@ -682,7 +577,7 @@ export function apply(ctx) {
 			} catch {
 				return;
 			}
-			if (frame.type === "snapshot" && frame.protocolVersion === 4 && config.backend === "v2") {
+			if (frame.type === "snapshot" && frame.protocolVersion === 4) {
 				try {
 					hub.snapshot(frame, config);
 				} catch { ws.close(); }
@@ -693,7 +588,7 @@ export function apply(ctx) {
 				try { dirty = hub.welcome(ws, frame, config, agents); } catch { ws.close(); return; }
 				clearTimeout(welcomeTimer);
 				welcomeTimer = null;
-				if (dirty) void sendHello();
+				if (dirty) sendHello();
 				void flushAcks();
 			} else if (frame.type === "error" && hub.v4) {
 				ws.close();
@@ -764,7 +659,8 @@ export function apply(ctx) {
 		} catch (error) {
 			if (stopped()) return;
 			ctx.logger?.warn?.(`[open-agent-bridge] daemon unavailable: ${String(error?.message ?? error)}`);
-			scheduleRecovery();
+			// Only a settings change can fix this, and that runs recovery again.
+			if (error?.code !== "UNSUPPORTED_BACKEND") scheduleRecovery();
 		} finally {
 			recovering = false;
 		}
@@ -791,17 +687,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
-				if (config.backend === "v2") return v2.list(me, agents, args?.includeOffline !== false);
-				const rows = await call(`/agents?identity=${encodeURIComponent(config.identity)}&includeOffline=${args?.includeOffline === false ? "false" : "true"}`);
-				return rows.map((row) => ({
-					agentId: row.agentId,
-					title: row.name,
-					project: row.project,
-					identity: row.identity,
-					kind: row.kind,
-					status: agents.get(row.agentId)?.status ?? (row.online ? "online" : "offline"),
-					self: row.agentId === me,
-				}));
+				return v2.list(me, agents, args?.includeOffline !== false);
 			},
 		}),
 	);
@@ -811,38 +697,18 @@ export function apply(ctx) {
 			name: "bridge_send_agent_message",
 			description:
 				"Send a message to another session through the bridge. Default is followup (a new turn); " +
-				"steer/inject apply to running DSH targets. V2 requires an online bridge connection.",
+				"steer/inject apply to running DSH targets. The target needs an online bridge connection.",
 			parameters: {
 				to: { type: "string", required: true, description: "Target session id (from bridge_list_agents)." },
 				content: { type: "string", required: true, description: "Message text." },
 				mode: { type: "string", enum: ["followup", "inject", "steer"], description: "Default followup." },
-				expectsResponse: { type: "boolean", description: "Request a reply (V2 defaults to true)." },
+				expectsResponse: { type: "boolean", description: "Request a reply (default true)." },
 			},
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
 				if (!args?.to || String(args.to) === me) throw new Error("pick a different target session");
-				if (config.backend === "v2") return v2.send(me, titleOf(exec.agent), args, exec.callId);
-				const body = await call("/channel/messages", {
-					method: "POST",
-					body: JSON.stringify({
-						fromAgentId: me,
-						fromAgentName: titleOf(exec.agent),
-						toAgentId: String(args.to),
-						content: String(args.content ?? ""),
-						mode: args.mode ?? "followup",
-						identity: config.identity,
-						expectsResponse: args.expectsResponse ?? false,
-						requiresAck: true,
-					}),
-				});
-				return {
-					messageId: body.message.messageId,
-					conversationId: body.message.conversationId,
-					state: body.message.state,
-					delivered: body.delivered,
-					text: body.delivered ? "Queued at the target session (transport evidence only)." : "Stored; the target is offline and will be delivered when it connects.",
-				};
+				return v2.send(me, titleOf(exec.agent), args, exec.callId);
 			},
 		}),
 	);
@@ -858,10 +724,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
-				if (config.backend === "v2") return v2.inbox(me, args);
-				return call(
-					`/channel/conversations?agentId=${encodeURIComponent(me)}&identity=${encodeURIComponent(config.identity)}&pendingOnly=${args?.pendingOnly === false ? "false" : "true"}&limit=${Number(args?.limit ?? 25)}`,
-				);
+				return v2.inbox(me, args);
 			},
 		}),
 	);
@@ -877,22 +740,7 @@ export function apply(ctx) {
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
-				if (config.backend === "v2") return v2.reply(me, titleOf(exec.agent), args, exec.callId);
-				const original = await call(`/channel/messages/${encodeURIComponent(args.messageId)}`);
-				const body = await call("/channel/messages", {
-					method: "POST",
-					body: JSON.stringify({
-						fromAgentId: me,
-						fromAgentName: titleOf(exec.agent),
-						toAgentId: original.fromAgentId,
-						conversationId: original.conversationId,
-						replyTo: original.messageId,
-						content: String(args.content ?? ""),
-						identity: config.identity,
-						requiresAck: true,
-					}),
-				});
-				return { messageId: body.message.messageId, conversationId: body.message.conversationId, state: body.message.state };
+				return v2.reply(me, titleOf(exec.agent), args, exec.callId);
 			},
 		}),
 	);
@@ -900,12 +748,11 @@ export function apply(ctx) {
 	ctx.tools.register(
 		defineTool({
 			name: "bridge_receipts",
-			description: "Receipt trail for one message. V2 records native acceptance, replies and failures.",
+			description: "Receipt trail for one message: native acceptance, replies and failures.",
 			parameters: { messageId: { type: "string", required: true, description: "Message id." } },
 			output: jsonOutput,
 			async execute(args) {
-				if (config.backend === "v2") return v2.receipts(args.messageId);
-				return call(`/channel/messages/${encodeURIComponent(args.messageId)}/receipts`);
+				return v2.receipts(args.messageId);
 			},
 		}),
 	);
@@ -913,20 +760,15 @@ export function apply(ctx) {
 	ctx.tools.register(
 		defineTool({
 			name: "bridge_clear",
-			description: "Mark displayed messages read by ID on V2; omit IDs to mark the conversation or whole inbox read.",
+			description: "Mark displayed messages read by ID; omit IDs to mark the conversation or whole inbox read.",
 			parameters: {
 				conversationId: { type: "string" },
-				messageIds: { type: "array", items: { type: "string" }, description: "IDs from the displayed inbox; V2 only." },
+				messageIds: { type: "array", items: { type: "string" }, description: "IDs from the displayed inbox." },
 			},
 			output: jsonOutput,
 			async execute(args, exec) {
 				const me = callerId(exec);
-				if (config.backend === "v2") return v2.clear(me, args?.conversationId, args?.messageIds);
-				if (args?.messageIds !== undefined) throw new Error("Precise mark-read requires the V2 Hub.");
-				return call("/channel/read", {
-					method: "POST",
-					body: JSON.stringify({ agentId: me, identity: config.identity, conversationId: args?.conversationId }),
-				});
+				return v2.clear(me, args?.conversationId, args?.messageIds);
 			},
 		}),
 	);
@@ -969,14 +811,6 @@ export function apply(ctx) {
 				/* ignore */
 			}
 			socket = null;
-			const handles = [...resumed.values()];
-			resumed.clear();
-			await Promise.allSettled(
-				handles.map(async (pending) => {
-					const handle = await pending;
-					await (handle?.dispose?.() ?? handle?.agent?.dispose?.());
-				}),
-			);
 		})();
 		return stopPromise;
 	}
@@ -985,6 +819,6 @@ export function apply(ctx) {
 		() => async () => {
 			await stopLifecycle();
 		},
-		"dsh-open-agent-bridge: socket, receipts and resumed sessions",
+		"dsh-open-agent-bridge: socket and receipts",
 	);
 }
