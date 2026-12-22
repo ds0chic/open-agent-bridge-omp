@@ -787,11 +787,11 @@ async fn a_limit_pause_allows_a_resend_and_ends_with_a_broadcast() {
         drain(&mut seen);
         assert_eq!(std::mem::take(&mut seen), [format!("channel.conversation.{event}")]);
     }
-    // A conversation that nobody paused or limited has no control row.
+    // Without a control row the Hub still answers, or a client would take it for an old Hub.
     let (_, plain) = send(json!({"target": b, "conversationId": "conv-l-plain"})).await;
     assert_eq!(plain["message"]["conversationId"], "conv-l-plain");
     let detail = state.store.get_conversation("conv-l-plain").unwrap().unwrap();
-    assert!(serde_json::to_value(&detail).unwrap().get("control").is_none());
+    assert_eq!(detail.control, Some(Default::default()));
 }
 
 /// People and agents act at the same moment: once a pause is confirmed, no

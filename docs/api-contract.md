@@ -134,7 +134,7 @@ oab conversations resume <conversationId>
 - A pause does not recall a message that was stored before it. Its delivery and receipts continue, and it can still be read in the inbox. The Hub never redelivers by itself, not on a reconnect either. An exact retry of a keyed request still returns the original message.
 - A pause belongs to one Hub. A peer Hub learns of it from the 409.
 
-`GET /api/v1/conversations`, `/api/v1/conversations/{id}` and their `/channel` counterparts carry `control` with `paused`, `pauseReason` (`person` or `limit`), `multiTurn`, `maxTurns` and `turnCount`. A conversation that was never paused and never used `multiTurn` has no `control`. A pause without `pauseReason` comes from Hub 2.4.0 or older and counts as a person's. Event subscribers get `channel.conversation.paused` and `channel.conversation.resumed`.
+`GET /api/v1/conversations`, `/api/v1/conversations/{id}` and their `/channel` counterparts carry `control` with `paused`, `pauseReason` (`person` or `limit`), `multiTurn`, `maxTurns` and `turnCount`. Only Hubs before 2.5.0 leave `control` out. A pause without `pauseReason` comes from Hub 2.4.0 or older and counts as a person's. Event subscribers get `channel.conversation.paused` and `channel.conversation.resumed`.
 
 ## DSH delivery
 

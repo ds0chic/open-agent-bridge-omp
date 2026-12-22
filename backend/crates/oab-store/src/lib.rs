@@ -377,7 +377,7 @@ impl BridgeStore {
                 conversation_id: conversation_id.to_string(),
                 messages,
                 acknowledgements,
-                control,
+                control: Some(control.unwrap_or_default()),
             }))
         })
     }
@@ -426,7 +426,7 @@ impl BridgeStore {
                 entries.push(ChannelConversationListEntry { conversation_id: last.conversation_id.clone(), last_message: last,
                     pending_reply, expired, last_ack_state, pending_count: Some(pending_ids.len()),
                     pending_message_ids: Some(pending_ids), status: Some(status.state), suppressed: archived.then_some(true),
-                    control: controls::read_control(row, 3)? });
+                    control: Some(controls::read_control(row, 3)?.unwrap_or_default()) });
             }
             Ok(entries)
         })

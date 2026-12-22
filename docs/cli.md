@@ -38,7 +38,15 @@ Most read commands take `--json`. `send` and `wake` print JSON when input or out
 
 ## Conversations
 
-Agents read their threads with `channel_inbox`. The panel shows and archives all of them. [Message delivery](delivery.md) explains the states. A paused conversation refuses new messages until a person resumes it.
+Agents read their threads with `channel_inbox`. The panel shows and archives all of them. [Message delivery](delivery.md) explains the states. A paused conversation refuses new messages until a person resumes it, in the panel or here:
+
+```powershell
+oab conversations list --paused
+oab conversations pause <conversation-id>
+oab conversations resume <conversation-id>
+```
+
+Give the exact ID, and `--identity` if the agents use one. [Turn limit, pause and resume](api-contract.md#turn-limit-pause-and-resume) has the rules.
 
 ## Connect a client
 
