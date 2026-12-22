@@ -120,3 +120,36 @@ test("autoStart:false never spawns an owned hub and disposes cleanly", async () 
 		await disposePlugin(ctx);
 	}
 });
+
+test("a Hub that cannot start is explained at once, and only once", async () => {
+	const start = globalThis.__oabTestSpawn;
+	let command = [process.execPath, ["-e", "console.error('Error: ' + process.env.RUST_LOG + ' migrate me first ' + 'x'.repeat(9000)); process.exit(1)"]];
+	globalThis.__oabTestSpawn = (_command, args, options) => {
+		const child = spawn(...command, options);
+		spawned.push({ args, child });
+		return child;
+	};
+	const port = await freePort();
+	const ctx = mount(port);
+	let hub;
+	try {
+		// Three attempts, the waits between them included, take less than one full wait for a Hub.
+		await waitFor(() => spawned.length === 3, { label: "retries", timeout: 9_000 });
+		assert.equal(ctx.__warnings.length, 1);
+		assert.match(ctx.__warnings[0], /daemon unavailable: the bridge daemon did not start: Error: off migrate me first x+$/);
+		assert.ok(ctx.__warnings[0].length < 2_200);
+		const list = () => ctx.__tools.find((tool) => tool.name === "bridge_list_agents").execute({}, { agent: ctx.agents.get("sess-daemon") });
+		await assert.rejects(list(), /migrate me first/);
+
+		command = ["/no/such/oab-server", []];
+		await assert.rejects(list(), /did not start: spawn .*ENOENT/);
+
+		// Once a person has started the Hub, the plugin finds it.
+		hub = await startRustHub({ port });
+		await waitFor(hub.ready, { label: "plugin handshake", timeout: 20_000 });
+	} finally {
+		globalThis.__oabTestSpawn = start;
+		await disposePlugin(ctx);
+		await hub?.close();
+	}
+});

@@ -116,6 +116,7 @@ export function apply(ctx) {
 	let recoveryTimer = null;
 	let recoveryDelay = 1_000;
 	let recovering = false;
+	let unavailable;
 	let ackTimer = null;
 	let ackDelay = 1_000;
 	let flushingAcks = false;
@@ -230,13 +231,23 @@ export function apply(ctx) {
 			if (stopped()) throw stoppedError();
 			const args = ["--headless"];
 			if (profileOf(config) !== "default") args.push("--profile", profileOf(config));
-			const child = spawn(process.env.OAB_SERVER_BIN ?? "oab-server", [...args, "--host", host, "--port", port], { stdio: "ignore" });
+			// With its log off, the Hub writes to stderr only why it gives up. So the
+			// pipe stays silent while it runs, also when this process dies first.
+			const child = spawn(process.env.OAB_SERVER_BIN ?? "oab-server", [...args, "--host", host, "--port", port], {
+				stdio: ["ignore", "ignore", "pipe"],
+				env: { ...process.env, RUST_LOG: "off", RUST_BACKTRACE: "0", RUST_LIB_BACKTRACE: "0" },
+			});
 			ownedDaemon = child;
-			const clearOwned = () => {
+			let stderr = "";
+			let failure;
+			child.stderr.setEncoding("utf8").on("data", (text) => { stderr = (stderr + text).slice(0, 2_000); });
+			const ended = (reason) => {
 				if (ownedDaemon === child) ownedDaemon = null;
+				failure ??= reason;
 			};
-			child.once("exit", clearOwned);
-			child.once("error", clearOwned);
+			// "close" comes after the last of stderr, "exit" may not.
+			child.once("close", (code, signal) => ended(stderr.trim() || `it exited with ${signal ?? code}`));
+			child.once("error", (error) => ended(error.message));
 			starting = (async () => {
 				const deadline = Date.now() + 10_000;
 				try {
@@ -246,6 +257,7 @@ export function apply(ctx) {
 							if (stopped()) throw stoppedError();
 							return;
 						}
+						if (failure) throw new Error(`the bridge daemon did not start: ${failure}`);
 						await new Promise((r) => setTimeout(r, 200));
 					}
 					throw new Error(`could not start the bridge daemon at ${base()}`);
@@ -654,12 +666,16 @@ export function apply(ctx) {
 		recovering = true;
 		try {
 			await ensureDaemon();
+			unavailable = undefined;
 			if (stopped()) return;
 			if (!socket || socket.readyState > 1) connect();
 			if (socket?.readyState === 1) void flushAcks();
 		} catch (error) {
 			if (stopped()) return;
-			ctx.logger?.warn?.(`[open-agent-bridge] daemon unavailable: ${String(error?.message ?? error)}`);
+			// Retries go on, but the same reason is news only once.
+			const reason = String(error?.message ?? error);
+			if (reason !== unavailable) ctx.logger?.warn?.(`[open-agent-bridge] daemon unavailable: ${reason}`);
+			unavailable = reason;
 			// Only a settings change can fix this, and that runs recovery again.
 			if (error?.code !== "UNSUPPORTED_BACKEND") scheduleRecovery();
 		} finally {

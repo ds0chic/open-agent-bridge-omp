@@ -1,6 +1,8 @@
 // The real plugin against the real `oab-server`. Only the DSH host is a fake.
 import { databasePath, healthOf, needsServer, PROFILE, serverBinary, startOabServer } from "../test-support/oab-server.js";
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { apply, configFor, disposePlugin, fakeAgent, fakeCtx, freePort, waitFor } from "../test-support/host-harness.js";
@@ -189,5 +191,31 @@ test("receipts, ownership and dormancy across a Hub that crashes and returns", n
 		await dsh.stop();
 		await rival?.stop();
 		await hub.close();
+	}
+});
+
+test("an auto-started Hub never migrates an older database and says what to do", needsServer, async () => {
+	await (await startOabServer()).close();
+	const database = new DatabaseSync(databasePath());
+	database.exec("ALTER TABLE oab_conversation_controls DROP COLUMN pause_reason; PRAGMA user_version = 5;");
+	database.close();
+	const backups = () => readdirSync(dirname(databasePath())).filter((name) => /backup|\.v5\./.test(name));
+	process.env.OAB_SERVER_BIN = serverBinary;
+	const me = fakeAgent("sess-me");
+	const port = await freePort();
+	const dsh = mount(port, [me], { autoStart: true });
+	try {
+		await waitFor(() => dsh.ctx.__warnings.length, { label: "the reason", timeout: 9_000 });
+		const [warning] = dsh.ctx.__warnings;
+		assert.match(warning, /this database uses schema 5 and this Hub \d+; only an explicit `oab up` migrates it/);
+		assert.match(warning, new RegExp(`up --profile=${PROFILE} --port ${port} --binary .*oab-server.* --sha256 [0-9a-f]{64}$`));
+		await assert.rejects(dsh.list(me), /only an explicit `oab up` migrates it/);
+		assert.deepEqual(backups(), []);
+		const untouched = new DatabaseSync(databasePath(), { readOnly: true });
+		assert.equal(untouched.prepare("PRAGMA user_version").get().user_version, 5);
+		untouched.close();
+	} finally {
+		delete process.env.OAB_SERVER_BIN;
+		await dsh.stop();
 	}
 });

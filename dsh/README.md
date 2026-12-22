@@ -13,7 +13,7 @@ dsh plugin --profile web add /path/to/open-agent-bridge/dsh
 # or: dsh plugin --profile web add github:<owner>/open-agent-bridge#dsh  (after publishing)
 ```
 
-The plugin self-registers through `cordis.patch.yml`. Restart the profile after installing. With `autoStart` enabled, a missing local backend starts on first use. The plugin launches `OAB_SERVER_BIN` or `oab-server` from PATH. The profile reaps the child it started when it exits.
+The plugin self-registers through `cordis.patch.yml`. Restart the profile after installing. With `autoStart` enabled, a missing local backend starts on first use. The plugin launches `OAB_SERVER_BIN` or `oab-server` from PATH. That never migrates a database of an older release: the Hub refuses, and the plugin logs its reason with the `oab up` command to run once. The plugin connects as soon as that Hub runs. The profile reaps the child it started when it exits.
 
 Settings (`Settings → Plugin configuration`) or environment variables:
 
