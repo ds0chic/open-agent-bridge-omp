@@ -15,6 +15,17 @@ pub struct ConversationControl {
     pub updated_at: i64,
 }
 
+impl ConversationControl {
+    /// The turn limit paused this conversation, not a person: a manual pause
+    /// clears the count.
+    pub fn at_limit(&self) -> bool {
+        self.multi_turn && self.turn_count >= self.max_turns
+    }
+}
+
+/// `paused` after a write that ends a limit pause. A manual pause has no turns on it.
+const LIFT_LIMIT_PAUSE: &str = "CASE WHEN turn_count >= max_turns THEN 0 ELSE paused END";
+
 fn read_control_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationControl> {
     Ok(ConversationControl {
         conversation_id: row.get(0)?,
@@ -90,9 +101,11 @@ impl BridgeStore {
                     .into());
                 }
                 tx.execute(
-                    "UPDATE oab_conversation_controls
-                     SET multi_turn = ?3, max_turns = ?4, updated_at = ?5
-                     WHERE conversation_id = ?1 AND identity = ?2",
+                    &format!(
+                        "UPDATE oab_conversation_controls
+                         SET multi_turn = ?3, max_turns = ?4, updated_at = ?5, paused = {LIFT_LIMIT_PAUSE}
+                         WHERE conversation_id = ?1 AND identity = ?2"
+                    ),
                     params![
                         conversation_id,
                         identity,
@@ -139,6 +152,8 @@ impl BridgeStore {
         })
     }
 
+    /// A person pauses or resumes. Either way the next exchange has its full
+    /// number of turns, or a resumed conversation would stop at its next message.
     pub fn set_conversation_paused(
         &self,
         conversation_id: &str,
@@ -150,7 +165,7 @@ impl BridgeStore {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let rows = tx.execute(
                 "UPDATE oab_conversation_controls
-                 SET paused = ?3, updated_at = ?4
+                 SET paused = ?3, turn_count = 0, updated_at = ?4
                  WHERE conversation_id = ?1 AND identity = ?2",
                 params![conversation_id, identity, i64::from(paused), now],
             )?;
@@ -177,6 +192,41 @@ impl BridgeStore {
             )?;
             tx.commit()?;
             Ok(true)
+        })
+    }
+
+    /// The turn limit pauses the conversation. The spent turns stay on record.
+    pub fn pause_conversation_at_limit(
+        &self,
+        conversation_id: &str,
+        identity: &str,
+        max_turns: u32,
+    ) -> Result<()> {
+        let now = now_ms();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE oab_conversation_controls
+                 SET paused = 1, max_turns = ?3, updated_at = ?4
+                 WHERE conversation_id = ?1 AND identity = ?2 AND turn_count >= ?3",
+                params![conversation_id, identity, i64::from(max_turns), now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A new task starts: earlier turns no longer count, and a limit pause ends.
+    pub fn restart_conversation_turns(&self, conversation_id: &str, identity: &str) -> Result<()> {
+        let now = now_ms();
+        self.with_conn(|conn| {
+            conn.execute(
+                &format!(
+                    "UPDATE oab_conversation_controls
+                     SET turn_count = 0, updated_at = ?3, paused = {LIFT_LIMIT_PAUSE}
+                     WHERE conversation_id = ?1 AND identity = ?2"
+                ),
+                params![conversation_id, identity, now],
+            )?;
+            Ok(())
         })
     }
 
@@ -238,6 +288,28 @@ mod tests {
 
         assert!(store.set_conversation_paused("c1", "ns1", false).unwrap());
         assert!(!store.get_conversation_control("c1", "ns1").unwrap().unwrap().paused);
+
+        // A person's pause or resume starts a fresh count, and no new task lifts the pause.
+        assert_eq!(store.get_conversation_control("c1", "ns1").unwrap().unwrap().turn_count, 0);
+        store.set_conversation_paused("c1", "ns1", true).unwrap();
+        store.restart_conversation_turns("c1", "ns1").unwrap();
+        assert!(store.upsert_conversation_control("c1", "ns1", true, 1).unwrap().paused);
+        store.set_conversation_paused("c1", "ns1", false).unwrap();
+
+        // A limit pause keeps its count, and a new task or a higher limit lifts it.
+        for lift in [true, false] {
+            store.increment_conversation_turn("c1", "ns1").unwrap();
+            store.pause_conversation_at_limit("c1", "ns1", 1).unwrap();
+            let limited = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
+            assert!(limited.paused && limited.at_limit());
+            if lift {
+                store.restart_conversation_turns("c1", "ns1").unwrap();
+            } else {
+                store.upsert_conversation_control("c1", "ns1", true, 2).unwrap();
+            }
+            let lifted = store.get_conversation_control("c1", "ns1").unwrap().unwrap();
+            assert!(!lifted.paused && !lifted.at_limit());
+        }
 
         // Existing message conversation without control row can be paused in its own identity
         store

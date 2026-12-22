@@ -423,7 +423,7 @@ async fn multi_turn_guardrails_pause_resume_and_rate_limit() {
     assert_eq!(r2_body["message"]["expectsResponse"], true);
     let mt2_id = r2_body["message"]["messageId"].as_str().unwrap();
 
-    // 3rd turn exceeds maxTurns=2 -> 409 Conflict and conversation marked paused.
+    // A 3rd question exceeds maxTurns=2 -> 409 Conflict and conversation marked paused.
     let r3 = c
         .post(format!("{base}/api/v1/reply"))
         .json(&json!({
@@ -431,6 +431,7 @@ async fn multi_turn_guardrails_pause_resume_and_rate_limit() {
             "fromAgentId": a,
             "conversationId": conv_mt,
             "replyTo": mt2_id,
+            "expectsResponse": true,
             "message": "mt turn 3 blocked"
         }))
         .send()
@@ -527,6 +528,66 @@ async fn multi_turn_guardrails_pause_resume_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(rl_hit.status().as_u16(), 429);
+}
+
+/// B-2: the default conversation ID is the same for every task between two
+/// sessions, so a turn limit must end one exchange and never lock the pair.
+#[tokio::test]
+async fn turn_limit_ends_one_exchange_and_never_locks_the_default_conversation() {
+    let (base, state, _dir) = server().await;
+    let c = reqwest::Client::new();
+    let (a, b) = ("client-claude-b2-a", "client-codex-b2-b");
+    register_client(&c, &base, a, "claude", "sid-b2-a", ID).await;
+    register_client(&c, &base, b, "codex", "sid-b2-b", ID).await;
+    let _ws = connect_stdio_ws(&base, &[a, b], ID).await;
+    let post = async |path: &str, from: &str, extra: Value| -> (u16, Value) {
+        let mut body = json!({"identity": ID, "fromAgentId": from, "message": "m"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let res = c.post(format!("{base}/api/v1/{path}")).json(&body).send().await.unwrap();
+        (res.status().as_u16(), res.json().await.unwrap_or(Value::Null))
+    };
+    let id = |body: &Value| body["message"]["messageId"].as_str().unwrap().to_owned();
+    let control = |conv: &str| state.store.get_conversation_control(conv, ID).unwrap().unwrap();
+
+    // No conversationId anywhere: this is the pair's permanent thread.
+    let (code, q1) = post("send", a, json!({"target": b, "multiTurn": true, "maxTurns": 2})).await;
+    assert_eq!(code, 201);
+    let conv = q1["message"]["conversationId"].as_str().unwrap().to_owned();
+    let (code, q2) = post("reply", b, json!({"replyTo": id(&q1), "conversationId": conv, "expectsResponse": true})).await;
+    assert_eq!(code, 201);
+    let (code, refused) = post("reply", a, json!({"replyTo": id(&q2), "conversationId": conv, "expectsResponse": true})).await;
+    assert_eq!(code, 409);
+    assert!(refused.to_string().contains("maxTurns limit (2)"), "{refused}");
+    assert!(control(&conv).paused);
+    // More automatic questions stay blocked, but the open one can be answered.
+    assert_eq!(post("send", a, json!({"target": b, "multiTurn": true})).await.0, 409);
+    assert_eq!(post("reply", a, json!({"replyTo": id(&q2), "conversationId": conv})).await.0, 201);
+
+    // Ordinary messages afterwards are neither blocked nor counted.
+    for _ in 0..3 {
+        let (code, q) = post("send", a, json!({"target": b})).await;
+        assert_eq!(code, 201, "{q}");
+        assert_eq!(q["message"]["conversationId"], conv.as_str());
+        assert_eq!(post("reply", b, json!({"replyTo": id(&q), "conversationId": conv})).await.0, 201);
+    }
+    let after = control(&conv);
+    assert!(!after.paused);
+    assert_eq!(after.turn_count, 1);
+
+    // Resume after a limit pause gives the exchange its turns back.
+    let other = "conv-b2-resume";
+    let start = json!({"target": b, "conversationId": other, "multiTurn": true, "maxTurns": 1});
+    assert_eq!(post("send", a, start.clone()).await.0, 201);
+    assert_eq!(post("send", a, start.clone()).await.0, 409);
+    let resumed = c.post(format!("{base}/api/v1/conversations/{other}/resume?identity={ID}")).send().await.unwrap();
+    assert_eq!(resumed.status().as_u16(), 200);
+    assert_eq!(post("send", a, start).await.0, 201);
+
+    // A person's pause also stops ordinary messages, even at the limit.
+    assert!(control(other).at_limit());
+    c.post(format!("{base}/api/v1/conversations/{other}/pause?identity={ID}")).send().await.unwrap();
+    assert_eq!(post("send", a, json!({"target": b, "conversationId": other})).await.0, 409);
+    assert!(control(other).paused);
 }
 
 #[tokio::test]

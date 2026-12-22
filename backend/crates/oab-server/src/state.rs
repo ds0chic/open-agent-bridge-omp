@@ -112,6 +112,23 @@ pub struct DshConnState {
 // appearing or disappearing later cannot reclassify that attempt.
 pub(crate) use oab_store::ReceiptRoute as Route;
 
+/// What a message does to the turn limit of a multi-turn conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// `send`. Without `multiTurn` or `maxTurns` it starts a new task.
+    Send,
+    /// A reply that asks back, so the chain goes on.
+    Question,
+    /// A reply that ends the chain.
+    Answer,
+}
+
+impl Turn {
+    fn reply(expects_response: bool) -> Self {
+        if expects_response { Turn::Question } else { Turn::Answer }
+    }
+}
+
 /// A successful write is not proof of native delivery. Preserve the original
 /// JSON by default and expose the immediate dispatch result only on request.
 pub(crate) enum Submission {
@@ -1697,49 +1714,62 @@ impl AppState {
         Ok(())
     }
 
+    /// Returns whether this message is one turn of a multi-turn exchange.
+    ///
+    /// The limit stops a chain of automatic questions. It must not lock the
+    /// conversation, whose ID is the same for every task between two sessions:
+    /// a new task starts the count again, and a last answer is always let through.
     async fn enforce_conversation_guardrails(
         &self,
         conv_id: &str,
         identity: &str,
+        turn: Turn,
         req_multi_turn: Option<bool>,
         req_max_turns: Option<u32>,
     ) -> Result<bool, (StatusCode, String)> {
-        let cid = conv_id.to_string();
-        let ident = identity.to_string();
+        let key = || (conv_id.to_string(), identity.to_string());
+        let (cid, ident) = key();
         let ctrl = self
             .db(move |db| db.get_conversation_control(&cid, &ident))
             .await
             .map_err(internal_error)?;
-        if ctrl.as_ref().is_some_and(|c| c.paused) {
+        if ctrl.as_ref().is_some_and(|c| c.paused && !c.at_limit()) {
             return Err((
                 StatusCode::CONFLICT,
                 "Conversation is paused; resume it before sending.".into(),
             ));
         }
-        let is_multi_turn = req_multi_turn == Some(true) || ctrl.as_ref().is_some_and(|c| c.multi_turn);
-        if !is_multi_turn {
+        if req_multi_turn != Some(true) && !ctrl.as_ref().is_some_and(|c| c.multi_turn) {
+            return Ok(false);
+        }
+        let explicit = req_multi_turn == Some(true) || req_max_turns.is_some();
+        if turn == Turn::Send && !explicit {
+            self.check_conv_rate_limit(identity, conv_id)?;
+            let (cid, ident) = key();
+            self.db(move |db| db.restart_conversation_turns(&cid, &ident))
+                .await
+                .map_err(store_write_error)?;
             return Ok(false);
         }
         let effective_max = req_max_turns
-            .map(|m| m.clamp(1, 200))
-            .unwrap_or_else(|| {
-                ctrl.as_ref()
-                    .map(|c| c.max_turns)
-                    .unwrap_or_else(Self::default_max_turns)
-                    .clamp(1, 200)
-            });
-        if ctrl.as_ref().is_some_and(|c| c.turn_count >= effective_max) {
-            let cid = conv_id.to_string();
-            let ident = identity.to_string();
-            let _ = self.db(move |db| db.set_conversation_paused(&cid, &ident, true)).await;
+            .or(ctrl.as_ref().map(|c| c.max_turns))
+            .unwrap_or_else(Self::default_max_turns)
+            .clamp(1, 200);
+        if turn != Turn::Answer && ctrl.as_ref().is_some_and(|c| c.turn_count >= effective_max) {
+            let (cid, ident) = key();
+            if let Err(e) = self
+                .db(move |db| db.pause_conversation_at_limit(&cid, &ident, effective_max))
+                .await
+            {
+                tracing::warn!("failed to pause conversation {conv_id} at its turn limit: {e}");
+            }
             return Err((
                 StatusCode::CONFLICT,
-                "Conversation reached maxTurns limit; paused.".into(),
+                format!("Conversation reached maxTurns limit ({effective_max}); paused. Give the last answer with `reply` and no `expectsResponse`. A person can resume the conversation; do not work around the limit."),
             ));
         }
-        if ctrl.is_none() || req_multi_turn == Some(true) || req_max_turns.is_some() {
-            let cid = conv_id.to_string();
-            let ident = identity.to_string();
+        if ctrl.is_none() || explicit {
+            let (cid, ident) = key();
             self.db(move |db| db.upsert_conversation_control(&cid, &ident, true, effective_max))
                 .await
                 .map_err(store_write_error)?;
@@ -1947,7 +1977,7 @@ impl AppState {
             .conversation_id
             .unwrap_or_else(|| deterministic_conv_id(&from_agent_id, &to_agent_id));
         let multi_turn = self
-            .enforce_conversation_guardrails(&conv_id, identity, req.multi_turn, req.max_turns)
+            .enforce_conversation_guardrails(&conv_id, identity, Turn::Send, req.multi_turn, req.max_turns)
             .await?;
 
         let msg = ChannelMessage {
@@ -2330,7 +2360,13 @@ impl AppState {
         let original =
             self.check_reply_binding(&orig_id, &final_conv, &sender_id, req.from_agent_id.is_some(), identity).await?;
         let multi_turn = self
-            .enforce_conversation_guardrails(&final_conv, identity, req.multi_turn, req.max_turns)
+            .enforce_conversation_guardrails(
+                &final_conv,
+                identity,
+                Turn::reply(req.expects_response == Some(true)),
+                req.multi_turn,
+                req.max_turns,
+            )
             .await?;
         if req.expects_response == Some(true) && !multi_turn {
             return Err((
@@ -2826,7 +2862,7 @@ impl AppState {
             .conversation_id
             .unwrap_or_else(|| deterministic_conv_id(&qualified_from, &provisional_to));
         let multi_turn = self
-            .enforce_conversation_guardrails(&conv_id, identity, req.multi_turn, req.max_turns)
+            .enforce_conversation_guardrails(&conv_id, identity, Turn::Send, req.multi_turn, req.max_turns)
             .await?;
         let msg_id = submissions::peer_message_id(&self_pid, request.as_ref());
         let from_name = req.from_agent_name.or_else(|| Some("oab".into()));
@@ -3310,8 +3346,9 @@ impl AppState {
         }
 
         let mut ev_rx = self.event_tx.subscribe();
+        let peer_turn = if req.is_reply { Turn::reply(req.expects_response) } else { Turn::Send };
         let multi_turn = self
-            .enforce_conversation_guardrails(&req.conversation_id, identity, None, None)
+            .enforce_conversation_guardrails(&req.conversation_id, identity, peer_turn, None, None)
             .await?;
         if !req.is_reply {
             let (resolved_to, target_sid, route, _) = self

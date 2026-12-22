@@ -117,7 +117,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "autoHeal": { "type": "boolean", "description": "Opt-in: recover a dropped session with this exact id before sending (default false)" },
                     "expectsResponse": { "type": "boolean" },
                     "multiTurn": { "type": "boolean", "description": "Opt-in to multi-turn replies on this conversation (default false)" },
-                    "maxTurns": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum turns allowed when multiTurn=true (default 20)" },
+                    "maxTurns": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum turns allowed when multiTurn=true (default 20). A send without multiTurn starts a new task and a new count." },
                     "conversationId": { "type": "string" },
                     "identity": { "type": "string" }
                 }
