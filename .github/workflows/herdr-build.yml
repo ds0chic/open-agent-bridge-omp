@@ -7,7 +7,21 @@ permissions:
   contents: read
   actions: read
 jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with: { toolchain: 1.95.0 }
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with: { version: 0.16.0 }
+      - run: |
+          git clone -q --depth 1 --branch v0.1.23 --recurse-submodules --shallow-submodules https://github.com/herdrdev/herdr-core core
+          cd core && cargo build --locked && ls target/debug && mkdir ../out && cp target/debug/herdr-core ../out/hc && ../out/hc --version
+      - uses: actions/upload-artifact@v4
+        with: { name: core, path: out/hc, retention-days: 3 }
   live:
+    needs: core
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     strategy:
@@ -25,16 +39,18 @@ jobs:
         with: { repository: herdrdev/herdr-app, ref: 4e6c8b3b3a146925aeae9069d4c06d328c2c44a1, path: app-src, persist-credentials: false }
       - uses: actions/download-artifact@v4
         with: { name: linux-bins, path: bins, run-id: 51033960922, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: core, path: core }
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy weston xwayland x11-utils mesa-vulkan-drivers libxkbcommon-x11-0 imagemagick python3-xlib fonts-dejavu fonts-noto-cjk jq
-          find bins -type f -exec chmod +x {} +; find bins -type f
+          chmod +x core/hc; find bins -type f -exec chmod +x {} +; find bins core -type f
           mkdir old && git archive a70f37a integrations/herdr | tar x -C old
       - run: |
           B=$PWD/bins; I=$PWD/app-src/scripts/sandbox-input.py
           set -- ${{ matrix.run }}
           echo "NAME=$1" >> "$GITHUB_ENV"
-          timeout 150 bash .github/live/live.sh "$1" "$B/$2" "$B/core/target/debug/hc" "$PWD/$3/integrations/herdr" "$I" || { echo "[$1] ended with $?"; tail -20 /tmp/h-$1/app.log; }
+          timeout 150 bash .github/live/live.sh "$1" "$B/$2" "$PWD/core/hc" "$PWD/$3/integrations/herdr" "$I" || { echo "[$1] ended with $?"; tail -20 /tmp/h-$1/app.log; }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "shots-${{ env.NAME }}", path: shots, retention-days: 7 }
