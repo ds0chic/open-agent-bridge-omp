@@ -9,7 +9,15 @@ permissions:
 jobs:
   live:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - old-official bin/official-herdr-app old
+          - new-official bin/official-herdr-app .
+          - old-patched app/target/debug/herdr-app old
+          - new-patched app/target/debug/herdr-app .
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false, fetch-depth: 0 }
@@ -19,15 +27,14 @@ jobs:
         with: { name: linux-bins, path: bins, run-id: 51033960922, github-token: "${{ github.token }}" }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy xvfb x11-utils mesa-vulkan-drivers libxkbcommon-x11-0 imagemagick python3-xlib fonts-dejavu fonts-noto-cjk jq
+          sudo apt-get install -qy weston xwayland x11-utils mesa-vulkan-drivers libxkbcommon-x11-0 imagemagick python3-xlib fonts-dejavu fonts-noto-cjk jq
           find bins -type f -exec chmod +x {} +; find bins -type f
           mkdir old && git archive a70f37a integrations/herdr | tar x -C old
       - run: |
           B=$PWD/bins; I=$PWD/app-src/scripts/sandbox-input.py
-          for c in "old-official bin/official-herdr-app old" "new-official bin/official-herdr-app ." "old-patched app/target/debug/herdr-app old" "new-patched app/target/debug/herdr-app ."; do
-            set -- $c
-            timeout 150 xvfb-run -a -s "-screen 0 1400x900x24" bash .github/live/live.sh "$1" "$B/$2" "$B/core/target/debug/hc" "$PWD/$3/integrations/herdr" "$I" || { echo "$1 ended with $?"; tail -20 /tmp/h-$1/app.log; }
-          done
+          set -- ${{ matrix.run }}
+          echo "NAME=$1" >> "$GITHUB_ENV"
+          timeout 150 bash .github/live/live.sh "$1" "$B/$2" "$B/core/target/debug/hc" "$PWD/$3/integrations/herdr" "$I" || { echo "[$1] ended with $?"; tail -20 /tmp/h-$1/app.log; }
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: live-shots, path: shots, retention-days: 7 }
+        with: { name: "shots-${{ env.NAME }}", path: shots, retention-days: 7 }
