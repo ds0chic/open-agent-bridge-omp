@@ -11,9 +11,9 @@
 
 ## Schema 5 → 6（2.3.0 / 2.4.0 之后的版本）
 
-`oab_conversation_controls` 新增 `pause_reason`：`person`（人暂停）、`limit`（轮次上限）或 `NULL`（未暂停，或旧版没有记录原因）。迁移只加这一列，并把旧库中 `paused=1`、`multi_turn=1` 且 `turn_count>=max_turns` 的行标为 `limit`，新任务可以解开；其他已暂停的行保持 `NULL`，按人的暂停处理，要由人恢复。
+`oab_conversation_controls` 新增 `pause_reason`：`person`（人暂停）、`limit`（轮次上限）或 `NULL`（未暂停，或旧版没有记录原因）。迁移只加这一列，并把旧库中 `paused=1`、`multi_turn=1` 且 `turn_count>=max_turns` 的行标为 `limit`，新任务可以解开（人恰好在用满轮次时手动暂停的会话无法区分，也会这样处理）；其他已暂停的行保持 `NULL`，按人的暂停处理，要由人恢复。
 
-过程与首次迁移相同：持有写锁，先写出并核对 `<db>.v5.bak`（已有有效备份时另写 `<db>.v5.<时间戳>.bak`），再在一个事务内改表并提交 `user_version=6`。`--no-migrate` 和客户端自动启动不会迁移，`oab upgrade-hub` 也不能跨 schema 切换。命令见 [Hub 升级说明](../../../docs/hub-upgrade.md#from-230-or-240-database-schema-5--6)。
+过程与首次迁移相同：持有写锁，先写出并核对 `<db>.v5.bak`（已有有效备份时另写 `<db>.v5.<时间戳>.bak`），再在一个事务内改表并提交 `user_version=6`。只有手动执行的 `oab up` 会迁移：`--no-migrate`、客户端自动启动，以及直接启动 `oab-server`（DSH 插件即如此）都会拒绝旧库、不作改动，并给出要执行的命令；`oab upgrade-hub` 也不能跨 schema 切换。更早的库会先补齐到 schema 5 并重建索引；schema 5 的库只做这一步。备份中途被强行终止时，原库不变，留下的临时文件 `.oab-backup-<db>.*` 由下一次迁移在持有写锁后清除。命令见 [Hub 升级说明](../../../docs/hub-upgrade.md#from-230-or-240-database-schema-5--6)。
 
 ## 明确要返回旧版时
 

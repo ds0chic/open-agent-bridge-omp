@@ -186,13 +186,8 @@ fn verify_drain(body: &Value, r: &Runtime, before: &PriorBackups) -> Result<Path
     Ok(path.to_owned())
 }
 
-/// The schema of `what` differs from the one that this CLI's release uses.
-fn schema_mismatch(what: &str, schema: &Value) -> String {
-    format!(
-        "{what} uses database schema {schema}, this oab uses {SCHEMA_VERSION}. A running Hub cannot be switched across schemas: \
-         stop it with `oab down`, then run `oab up --binary <oab-server of the same release as this oab> --sha256 <its SHA-256>`. \
-         That backs up the database and migrates it"
-    )
+fn own_server() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(format!("oab-server{}", std::env::consts::EXE_SUFFIX)))
 }
 
 fn rollback_compatible(previous: u32, current: u32) -> bool {
@@ -216,7 +211,7 @@ async fn finish_failed_start(
     }
     if !existing_no_migrate {
         return Ok(
-            "database creation or migration may be in progress; exit unconfirmed, no forced stop",
+            "The Hub was not stopped, because it may still be creating or migrating the database. A large one takes minutes. Wait, then run the same command again",
         );
     }
     // Kill and reap only the Child returned by this spawn, never a listener
@@ -241,6 +236,27 @@ impl Target {
         })
     }
 
+    /// The command that starts the Hub of this CLI's own release.
+    fn up_command(&self, server: &Path) -> String {
+        let sha256 = hub::hash_file(server).unwrap_or_else(|_| "<its SHA-256>".into());
+        hub::up_command(server, &sha256, self.port, &self.db)
+    }
+
+    /// The schema of `what` differs from the one that this CLI's release uses.
+    fn schema_mismatch(&self, what: &str, schema: &Value) -> String {
+        let differs = format!("{what} uses database schema {schema}, this oab uses {SCHEMA_VERSION}.");
+        if schema.as_u64().is_some_and(|v| v > SCHEMA_VERSION.into()) {
+            return format!("{differs} Use the `oab` of that newer release");
+        }
+        let Ok(server) = own_server() else { return differs };
+        format!(
+            "{differs} A running Hub cannot be switched across schemas. Stop it, then start this release once, \
+             which backs up the database and migrates it:\n{}\n{}",
+            hub::oab_command(&server, &["down", "--port", &self.port.to_string()]),
+            self.up_command(&server)
+        )
+    }
+
     async fn health(&self) -> Result<Option<Value>> {
         let response = match self
             .client
@@ -251,6 +267,12 @@ impl Target {
         {
             Ok(response) => response,
             Err(e) if e.is_connect() && !e.is_timeout() => return Ok(None),
+            // The port is reserved before the database is opened.
+            Err(e) if e.is_timeout() => {
+                return Err(e).context(
+                    "the local Hub does not answer. It may be migrating its database: wait, then run the same command again",
+                )
+            }
             Err(e) => return Err(e).context("could not verify local Hub endpoint"),
         };
         let status = response.status();
@@ -323,10 +345,9 @@ impl Target {
         if let Some(exp) = expected {
             ensure!(
                 exp.eq_ignore_ascii_case(&sha256),
-                "Hub SHA-256 mismatch for {}: expected {exp}, got {sha256}.\nIf you intentionally replaced the Hub binary, run `oab up --binary {} --sha256 {sha256}` or `oab upgrade-hub --binary {} --sha256 {sha256}`.",
+                "Hub SHA-256 mismatch for {}: expected {exp}, got {sha256}.\nIf you intentionally replaced the Hub binary, run this, or the same with `upgrade-hub` instead of `up` while a Hub runs:\n{}",
                 path.display(),
-                path.display(),
-                path.display(),
+                hub::up_command(&path, &sha256, self.port, &self.db),
             );
         }
         let run = |arg: &str| -> Result<Command> {
@@ -352,7 +373,7 @@ impl Target {
         let effective: Settings = serde_json::from_value(body["settings"].clone())?;
         ensure!(
             body["schema"] == SCHEMA_VERSION,
-            schema_mismatch(&path.display().to_string(), &body["schema"])
+            self.schema_mismatch(&path.display().to_string(), &body["schema"])
         );
         ensure!(
             String::from_utf8(version.stdout)?.trim() == format!("oab-server {v}")
@@ -621,7 +642,7 @@ pub(super) async fn run(
             target.verify(&body, current)?;
             ensure!(
                 current.schema == SCHEMA_VERSION || matches!(action, Action::Down),
-                schema_mismatch("the running Hub", &current.schema.into())
+                target.schema_mismatch("the running Hub", &current.schema.into())
             );
             match action {
                 Action::Up { package: None, .. } => {}
@@ -664,11 +685,7 @@ pub(super) async fn run(
                 Some((path, hash)) => (path, Some(hash)),
                 None => match prior {
                     Some(r) => (r.binary.clone(), Some(r.sha256.clone())),
-                    None => (
-                        std::env::current_exe()?
-                            .with_file_name(format!("oab-server{}", std::env::consts::EXE_SUFFIX)),
-                        None,
-                    ),
+                    None => (own_server()?, None),
                 },
             };
             let before = if target.db.is_file() {
@@ -676,8 +693,13 @@ pub(super) async fn run(
             } else {
                 None
             };
-            ensure!(!no_migrate || before.is_none_or(|v| v == SCHEMA_VERSION),
-                "automatic startup cannot migrate this database; run `oab up` yourself while the old Hub is stopped, which backs it up first");
+            if let Some(v) = before.filter(|v| no_migrate && *v < SCHEMA_VERSION) {
+                bail!(
+                    "automatic startup cannot migrate this database from schema {v} to {SCHEMA_VERSION}. \
+                     A person has to run this once; it backs the database up first:\n{}",
+                    target.up_command(&own_server()?)
+                );
+            }
             let pkg = target
                 .preflight(&path, digest.as_deref(), prior.map(|r| &r.settings))
                 .await?;

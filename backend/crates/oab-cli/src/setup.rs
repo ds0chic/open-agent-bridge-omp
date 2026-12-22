@@ -224,7 +224,7 @@ pub async fn cmd_doctor(backend_url: &str, identity: &str) -> Result<()> {
             anyhow::bail!("Backend status unavailable at {base} (HTTP {status})");
         }
         Err(_) => {
-            println!("✗ Backend offline at {base} (start headless with `oab up` or `oab-server`)");
+            println!("✗ Backend offline at {base} (start it with `oab up`)");
             false
         }
     };

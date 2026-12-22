@@ -324,6 +324,59 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
+/// One word of a command as a person must type it, in PowerShell or a POSIX shell.
+fn shell_word(word: &str, powershell: bool) -> String {
+    // `fs::canonicalize` returns \\?\C:\..., which PowerShell 5.1 cannot run.
+    let word = word
+        .strip_prefix(r"\\?\")
+        .filter(|rest| powershell && rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(word);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-:=".contains(c) || (powershell && c == '\\');
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_owned();
+    }
+    let mut quoted = String::from("'");
+    for c in word.chars() {
+        match c {
+            '\'' if !powershell => quoted.push_str(r"'\'"),
+            // PowerShell ends the string at typographic quotes as well.
+            '\'' | '\u{2018}'..='\u{201b}' if powershell => quoted.push(c),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    quoted + "'"
+}
+
+/// An `oab` command for this profile, with the `oab` of the same package as `server`.
+pub fn oab_command(server: &Path, args: &[&str]) -> String {
+    let cli = server.with_file_name(format!("oab{}", std::env::consts::EXE_SUFFIX));
+    let cli = if cli.is_file() { cli.display().to_string() } else { "oab".into() };
+    let mut command = shell_word(&cli, cfg!(windows));
+    if cfg!(windows) && command.starts_with('\'') {
+        command.insert_str(0, "& ");
+    }
+    let profile = format!("--profile={}", profile_name());
+    for (i, arg) in args.iter().enumerate() {
+        command = command + " " + &shell_word(arg, cfg!(windows));
+        if i == 0 {
+            command = command + " " + &profile;
+        }
+    }
+    command
+}
+
+/// The command by which a person starts `server`, and migrates `db` if it is older.
+pub fn up_command(server: &Path, sha256: &str, port: u16, db: &Path) -> String {
+    let (port, path, db_path) = (port.to_string(), server.display().to_string(), db.display().to_string());
+    let mut args = vec!["up", "--port", &port, "--binary", &path, "--sha256", sha256];
+    let previous = read_runtime().ok().flatten();
+    if !database(configured_db(None).as_deref(), previous.as_ref()).is_ok_and(|known| known == db) {
+        args.extend(["--db", &db_path]);
+    }
+    oab_command(server, &args)
+}
+
 pub fn path_id(path: &Path) -> Result<String> {
     let path = path.to_str().context("Hub database path must be UTF-8")?;
     Ok(format!("{:x}", Sha256::digest(path.as_bytes())))
@@ -600,6 +653,30 @@ mod tests {
         assert!(database_switch_lease(&a).is_ok());
         assert!(!a.exists());
         assert!(!b.exists());
+    }
+
+    #[test]
+    fn printed_commands_survive_the_shell_they_are_typed_in() {
+        for (word, posix, powershell) in [
+            ("/opt/oab-2.5/oab-server", "/opt/oab-2.5/oab-server", "/opt/oab-2.5/oab-server"),
+            (r"C:\OAB\oab.exe", r"'C:\OAB\oab.exe'", r"C:\OAB\oab.exe"),
+            (r"\\?\C:\My OAB\oab.exe", r"'\\?\C:\My OAB\oab.exe'", r"'C:\My OAB\oab.exe'"),
+            (r"\\?\UNC\nas\oab", r"'\\?\UNC\nas\oab'", r"'\\?\UNC\nas\oab'"),
+            ("it's $HOME", r"'it'\''s $HOME'", "'it''s $HOME'"),
+            ("a’b", "'a’b'", "'a’’b'"),
+            ("a;b`c", "'a;b`c'", "'a;b`c'"),
+            ("", "''", "''"),
+        ] {
+            assert_eq!(shell_word(word, false), posix);
+            assert_eq!(shell_word(word, true), powershell);
+        }
+        #[cfg(unix)]
+        {
+            let word = "a 'quoted' $PATH `id` \\ \"x\" 目录\n";
+            let out = std::process::Command::new("sh").arg("-c")
+                .arg(format!("printf %s {}", shell_word(word, false))).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), word);
+        }
     }
 
     #[test]

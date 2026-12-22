@@ -1219,12 +1219,21 @@ fn v5_pauses_get_their_reason_and_implicit_start_leaves_them_alone() {
         }
         put(&store.conn.lock().unwrap(), &message("limit", "old".into()));
     }
+    // Leftovers of a killed backup, and files that only look like one.
+    let stale = [".oab-backup-hub.sqlite.aB3dE6", ".oab-backup-hub.sqlite.aB3dE6-journal"];
+    let kept = [".oab-backup-other.sqlite.aB3dE6", ".oab-backup-hub.sqlite.aB3dE67", ".oab-backup-hub.sqlite.aB-dE6", ".oab-backup-aB3dE6"];
+    for name in stale.iter().chain(&kept) {
+        std::fs::write(dir.path().join(name), b"x").unwrap();
+    }
     let backup = dir.path().join("hub.sqlite.v5.bak");
-    assert!(BridgeStore::open_current(&path).is_err());
+    let refused = BridgeStore::open_current(&path).err().unwrap();
+    assert_eq!(refused.downcast_ref(), Some(&crate::MigrationRequired(5)));
     assert_eq!(schema_version(&path).unwrap(), 5);
-    assert!(!backup.exists());
+    assert!(!backup.exists() && dir.path().join(stale[0]).exists());
 
     let store = BridgeStore::open(&path).unwrap();
+    assert!(stale.iter().all(|name| !dir.path().join(name).exists()));
+    assert!(kept.iter().all(|name| dir.path().join(name).exists()));
     assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION);
     assert_eq!(schema_version(&backup).unwrap(), 5);
     let old = Connection::open(&backup).unwrap();

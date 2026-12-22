@@ -22,7 +22,7 @@ For OMP, install in the intended scope, e.g. `oab setup omp --project . --profil
 ## First V2/V3 → V4 enrollment (maintenance window)
 
 1. Pause automatic starters. Stop the legacy Hub using its own controls. Verify the exact owner exited, the endpoint is free and there are no other writers. Preserve its package and configuration separately. Legacy Hubs cannot perform the V4 drain handshake.
-2. From a trusted V4 package, run `oab up --profile default --port <original-port>` for the original default installation, substituting its actual port. **Only do this for the installation you intend to migrate.** Implicit startup uses `--no-migrate`: it can initialize a new database but will not convert an existing legacy database.
+2. From a trusted V4 package, run `oab up --profile default --port <original-port>` for the original default installation, substituting its actual port. **Only do this for the installation you intend to migrate.** Only an explicit `oab up` converts an existing database. A client that starts the Hub by itself, `oab up --no-migrate` and an `oab-server` started directly (the DSH plugin does that) can initialize a new database, but refuse an older one and print the command to run.
 3. The server reserves the endpoint and obtains the database writer lease before migration. SQLite Backup includes committed WAL pages in `<db>.v2.bak` or `<db>.v3.bak`. Migration rebuilds pending and deduplication indexes without discarding historical ACK conflicts or treating expiry markers as delivery. `PRAGMA user_version=4` commits in that transaction.
 4. Verify the selected profile, actual database, port, Hub version and recent messages before resuming clients. Reconfigure changed connectors separately. An old control directory is not an enrollment record.
 
@@ -30,7 +30,7 @@ For OMP, install in the intended scope, e.g. `oab setup omp --project . --profil
 
 ## From 2.3.0 or 2.4.0 (database schema 5 → 6)
 
-This release stores who paused a conversation, so it changes the database. `upgrade-hub` cannot cross a schema change: it refuses and leaves the old Hub running. Neither can a client that starts the Hub by itself. Take a short offline step instead. Use the `oab` of the new package for all of it, and your own profile and port:
+This release stores who paused a conversation, so it changes the database. `upgrade-hub` cannot cross a schema change: it refuses and leaves the old Hub running. Neither can a client that starts the Hub by itself, nor `oab-server` started directly. They refuse, change nothing and print the `oab up` command with its path, digest, profile and port. Take a short offline step instead. Use the `oab` of the new package for all of it, and your own profile and port:
 
 ```powershell
 # Close the clients first, or one of them may start the old Hub again in between.
@@ -42,7 +42,9 @@ oab conversations list --paused
 
 - `--binary` and `--sha256` are needed once. Without them `oab up` starts the package that this profile used last, which is the old one, and refuses. Compare the digest with the package manifest first.
 - `oab up` first writes a verified copy, `<db>.v5.bak`. `oab down` already wrote one, so expect a second, `<db>.v5.<timestamp>.bak`. Messages, receipts and turn counts do not change.
+- `oab up` waits 20 seconds for the Hub. A very large database can take longer. The migration then goes on in the background: wait, and run the same command again. A migration that was killed changes nothing; the next one removes the partial copy it left (`.oab-backup-<db>.*`).
 - A pair of agents that 2.4.0 locked at its turn limit opens with the next plain message. Every other paused conversation stays paused until you resume it, because 2.4.0 did not record who paused it. That includes a limit that a request had set lower than the stored one.
+- For the same reason, a pause that a person set in 2.4.0 when the conversation had already used all its turns looks like a limit pause. It also opens with the next plain message. If it must stay closed, run `oab conversations pause <id>` before the clients come back.
 - To go back, stop the new Hub, restore the newest `.v5` backup as described in [offline restore](../backend/crates/oab-store/MIGRATION.md), then run `oab up` of the old package with its own `--binary` and `--sha256`. 2.4.0 refuses a schema 6 file and does not damage it. Messages sent since the upgrade are not in the backup.
 
 ## Compatible V4 replacement

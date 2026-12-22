@@ -8,7 +8,7 @@ mod message_status;
 
 pub use controls::{resume_hint, ConversationPaused};
 pub use message_status::{classify_message_status, compute_message_status, MessageReceipts};
-pub use migration::{schema_version, SCHEMA_VERSION};
+pub use migration::{schema_version, MigrationRequired, SCHEMA_VERSION};
 pub use requests::{ClientRequest, DeliveryBinding, RequestConflict, CLIENT_REQUEST_RETENTION_MS};
 use receipts::{ack_key, insert_receipt};
 

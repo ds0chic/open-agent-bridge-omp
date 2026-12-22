@@ -1,7 +1,7 @@
 // Black-box lifecycle smoke. Run with Node 24+ and a directory containing the
 // two built OAB executables. Only a new isolated loopback Hub and mock WS run.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -21,13 +21,15 @@ const port = listener.address().port;
 await new Promise(resolveClose => listener.close(resolveClose));
 assert.notEqual(port, 4999);
 const url = "http://127.0.0.1:" + port;
+const profile = "smoke";
 const env = {
   PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
   TEMP: root, TMP: root, TMPDIR: root, HOME: root, USERPROFILE: root,
   APPDATA: root, LOCALAPPDATA: root, AGENT_BRIDGE_STATE_DIR: root,
-  OAB_BACKEND_URL: url, AGENT_BRIDGE_IDENTITY: "smoke", NO_PROXY: "*",
+  OAB_PROFILE: profile, OAB_BACKEND_URL: url, AGENT_BRIDGE_IDENTITY: "smoke", NO_PROXY: "*",
 };
-// Seed a private V2 fixture before the sole Hub writer opens the database.
+// Seed a private V2 fixture before the sole Hub writer opens the database. Only
+// `oab up` migrates it. A named profile does not look at the host's own sessions.
 const clock = new DatabaseSync(db);
 try {
   clock.exec("CREATE TABLE channel_messages(message_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL);" +
@@ -38,16 +40,12 @@ try {
   seed.run("smoke", "claude", "sid-a", Date.now() - 181 * 60000);
   seed.run("smoke", "codex", "sid-b", Date.now() - 8 * 86400000);
 } finally { clock.close(); }
-const hub = spawn(exe("oab-server"), [
-  "--headless", "--host", "127.0.0.1", "--port", String(port),
-  "--isolated-root", root, "--db", db, "--no-tailscale",
-], { env, cwd: root, stdio: "ignore" });
-const exited = once(hub, "exit").catch(() => []);
-const cli = (...args) => {
-  const res = spawnSync(exe("oab"), args, { env, cwd: root, timeout: 10000, encoding: "utf8" });
+const run = (...args) => {
+  const res = spawnSync(exe("oab"), args, { env, cwd: root, timeout: 40000, encoding: "utf8" });
   assert.equal(res.status, 0, args[0] + ": " + (res.error || res.stderr));
-  return JSON.parse(res.stdout);
+  return res.stdout;
 };
+const cli = (...args) => JSON.parse(run(...args));
 async function until(fn) {
   const max = Date.now() + 10000;
   while (Date.now() < max) {
@@ -58,7 +56,7 @@ async function until(fn) {
 }
 const req = (path, data) => fetch(url + path, {
   method: data ? "POST" : "GET",
-  headers: { "Content-Type":"application/json" }, body: data && JSON.stringify(data),
+  headers: { "Content-Type":"application/json", "X-OAB-Profile":profile }, body: data && JSON.stringify(data),
   signal: AbortSignal.timeout(2500), redirect: "error",
 });
 const rpc = async (name, args) => {
@@ -70,14 +68,11 @@ const rpc = async (name, args) => {
 };
 let ws;
 try {
-  await until(async () => {
-    if (hub.exitCode !== null || !hub.pid) throw new Error("Isolated Hub did not start");
-    const res = await req("/api/v1/status").catch(() => null);
-    if (!res?.ok) return false;
-    // Verify ownership before the first write. Never use a pre-existing Hub.
-    assert.equal((await res.json()).dbPath, db);
-    return true;
-  });
+  const direct = spawnSync(exe("oab-server"), ["--headless", "--port", String(port), "--db", db], { env, cwd: root, timeout: 40000, encoding: "utf8" });
+  assert(direct.status !== 0 && /only an explicit `oab up` migrates it/.test(direct.stderr), direct.stderr);
+  run("up", "--port", String(port), "--db", db);
+  // Verify ownership before the first write. Never use a pre-existing Hub.
+  assert.equal((await (await req("/api/v1/status")).json()).dbPath, db);
   const ids = ["client-smoke-a", "client-smoke-b"];
   assert.deepEqual(cli("discover", "--json"), []);
   for (const [i, agentId] of ids.entries()) {
@@ -117,7 +112,6 @@ try {
   console.log("PASS: isolated oab-server + real oab CLI + MCP + synthetic multi-session WS; no native client");
 } finally {
   ws?.close();
-  if (hub.exitCode === null && hub.pid) hub.kill();
-  await exited;
+  spawnSync(exe("oab"), ["down"], { env, cwd: root, timeout: 40000 });
   await rm(root, { recursive:true, force:true, maxRetries:3 });
 }

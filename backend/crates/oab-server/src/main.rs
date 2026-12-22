@@ -1,9 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use clap::Parser;
 use oab_server::{admin, state::AppState, tailscale::TailscaleConfig};
-use oab_store::{BridgeStore, SCHEMA_VERSION};
+use oab_store::{BridgeStore, MigrationRequired, SCHEMA_VERSION};
 use oab_sys::{
     hub::{self, Runtime, Settings, DEFAULT_PROFILE, PROTOCOL},
     proc_tree::ProcessOwner,
@@ -53,7 +53,8 @@ struct Cli {
     tailscale_allow_tailnet: bool,
     #[arg(long, env = "OAB_TAILSCALE_BIN")]
     tailscale_bin: Option<PathBuf>,
-    /// Refuse migration when launched by a client or a compatible hot switch.
+    /// Refuse migration also when `oab up` starts this Hub. Without `oab up` an
+    /// existing older database is always refused.
     #[arg(long)]
     no_migrate: bool,
     /// Verify a candidate's configuration without opening SQLite or listening.
@@ -194,9 +195,17 @@ fn main() -> Result<()> {
         .build()?;
     let listener = runtime.block_on(bind(port))?;
     // BridgeStore holds the canonical writer lease through final runtime drop.
+    // Only the coordinator behind an explicit `oab up` may migrate. Whatever else
+    // starts this executable may do so unasked, and may kill it halfway.
     let store = Arc::new(
-        (if cli.no_migrate {
-            BridgeStore::open_current(&instance.database)
+        (if cli.no_migrate || cli.launch_id.is_none() {
+            BridgeStore::open_current(&instance.database).map_err(|error| {
+                if !error.is::<MigrationRequired>() {
+                    return error;
+                }
+                let command = hub::up_command(&instance.binary, &instance.sha256, port, &instance.database);
+                anyhow!("{error}. A person has to run this once; it backs the database up first:\n{command}")
+            })
         } else {
             BridgeStore::open(&instance.database)
         })

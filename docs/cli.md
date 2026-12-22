@@ -12,7 +12,7 @@
 
 | Command | Use |
 | :--- | :--- |
-| `oab up` | Start the Hub in the background, or confirm that it runs. Migrates an old database unless you pass `--no-migrate`. |
+| `oab up` | Start the Hub in the background, or confirm that it runs. Migrates an old database unless you pass `--no-migrate`. Nothing else does: not a client that starts the Hub, and not `oab-server` started directly. |
 | `oab down` | Drain and stop this profile's Hub. |
 | `oab upgrade-hub --binary <path> --sha256 <hash>` | Replace the running Hub with a compatible build. |
 | `oab status` | Hub version, endpoint and counts. |
@@ -46,7 +46,7 @@ oab conversations pause <conversation-id>
 oab conversations resume <conversation-id>
 ```
 
-Give the exact ID, and `--identity` if the agents use one. [Turn limit, pause and resume](api-contract.md#turn-limit-pause-and-resume) has the rules.
+Give the exact ID, and `--identity` if the agents use one. A Hub older than 2.5.0 does not report pauses: the list then says `pause state unknown`, and `--paused` fails. [Turn limit, pause and resume](api-contract.md#turn-limit-pause-and-resume) has the rules.
 
 ## Connect a client
 

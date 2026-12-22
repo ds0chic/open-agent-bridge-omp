@@ -6,9 +6,10 @@ use oab_protocol::compat::ChannelAck;
 use oab_sys::hub_owner::{beside_db, canonical_db, writer_lease};
 use rusqlite::{
     backup::{Backup, StepResult},
-    params, Connection, OpenFlags, TransactionBehavior,
+    params, Connection, OpenFlags, Transaction, TransactionBehavior,
 };
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -27,6 +28,22 @@ pub fn schema_version(path: &Path) -> Result<u32> {
     conn.busy_timeout(Duration::from_secs(2))?;
     version(&conn)
 }
+
+/// `open_current` found an existing database that only an explicit start may migrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationRequired(pub u32);
+
+impl fmt::Display for MigrationRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "this database uses schema {} and this Hub {SCHEMA_VERSION}; only an explicit `oab up` migrates it. Nothing was changed",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for MigrationRequired {}
 
 impl BridgeStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -82,6 +99,33 @@ fn is_valid_standalone_backup(path: &Path, expected_version: u32) -> bool {
         == Some("ok")
 }
 
+const TEMPORARY_SUFFIX: usize = 6;
+
+/// Names the database, because another Hub may keep its own in the same directory.
+fn temporary_backup_prefix(db: &Path) -> Result<String> {
+    let name = db.file_name().and_then(|n| n.to_str()).context("Hub database name must be UTF-8")?;
+    Ok(format!(".oab-backup-{name}."))
+}
+
+/// Remove what a killed backup of this database left. The caller holds the
+/// writer lease, so none of these files is in use.
+fn remove_stale_backups(db: &Path) -> Result<()> {
+    let prefix = temporary_backup_prefix(db)?;
+    for entry in std::fs::read_dir(db.parent().context("Missing database directory")?)?.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        let random = ["-journal", "-wal", "-shm"].iter().find_map(|s| rest.strip_suffix(s)).unwrap_or(rest);
+        if random.len() == TEMPORARY_SUFFIX
+            && random.bytes().all(|c| c.is_ascii_alphanumeric())
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            // A leftover that cannot go wastes space. It is no reason to stop here.
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 fn online_backup(conn: &Connection, path: &Path, old: u32) -> Result<PathBuf> {
     let mut destination = beside_db(path, &format!(".v{old}.bak"))?;
     let parent = path.parent().context("Missing database directory")?;
@@ -105,7 +149,8 @@ fn online_backup(conn: &Connection, path: &Path, old: u32) -> Result<PathBuf> {
         );
     }
     let temp = tempfile::Builder::new()
-        .prefix(".oab-backup-")
+        .prefix(&temporary_backup_prefix(path)?)
+        .rand_bytes(TEMPORARY_SUFFIX)
         .tempfile_in(parent)?;
     {
         let mut dest = Connection::open_with_flags(temp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -172,10 +217,7 @@ fn open_owned(path: &Path, migrate: bool, fresh: bool) -> Result<Connection> {
         [],
         |r| r.get(0),
     )?;
-    ensure!(
-        migrate || (fresh && old == 0 && !populated),
-        "Existing database needs maintenance enrollment; stop the old Hub and run oab up explicitly"
-    );
+    ensure!(migrate || (fresh && old == 0 && !populated), MigrationRequired(old));
     if old != 0 || populated {
         conn.prepare("SELECT message_id, conversation_id, created_at, payload_json FROM channel_messages LIMIT 0")
             .context("Not a supported OAB database: missing messages")?;
@@ -187,6 +229,7 @@ fn open_owned(path: &Path, migrate: bool, fresh: bool) -> Result<Connection> {
     conn.execute_batch("PRAGMA journal_mode=WAL")?;
     let before = data_version(&conn)?;
     if old != 0 || populated {
+        remove_stale_backups(path)?;
         online_backup(&conn, path, old)
             .context("Pre-migration SQLite backup failed; schema unchanged")?;
     }
@@ -195,36 +238,46 @@ fn open_owned(path: &Path, migrate: bool, fresh: bool) -> Result<Connection> {
         version(&tx)? == old && data_version(&tx)? == before,
         "Database changed during backup; stop the old Hub before migrating"
     );
+    if old < 5 {
+        upgrade_to_v5(&tx)?;
+    }
+    if !has_column(&tx, "oab_conversation_controls", "pause_reason")? {
+        tx.execute_batch(include_str!("schema_v6.sql"))?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    validate_current(&tx)?;
+    tx.commit()?;
+    Ok(conn)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        [table, column],
+        |r| r.get(0),
+    )?)
+}
+
+/// Everything a new or an older database needs, up to schema 5. From there on
+/// every Hub keeps the pending table and the ACK index current by itself, so
+/// later steps need no rebuild.
+fn upgrade_to_v5(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(ACTIVITY_DDL)?;
-    let has_column = |table: &str, column: &str| {
-        tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            [table, column],
-            |r| r.get::<_, bool>(0),
-        )
-    };
-    if !has_column("oab_activity", "idle_floor_ms")? {
+    if !has_column(tx, "oab_activity", "idle_floor_ms")? {
         tx.execute_batch(
             "ALTER TABLE oab_activity ADD COLUMN idle_floor_ms INTEGER NOT NULL DEFAULT 0",
         )?;
     }
-    initialize_base_schema(&tx)?;
+    initialize_base_schema(tx)?;
     tx.execute_batch(include_str!("schema_v2.sql"))?;
     tx.execute_batch(include_str!("schema_v4.sql"))?;
-    if !has_column("oab_client_requests", "created_at")? {
+    if !has_column(tx, "oab_client_requests", "created_at")? {
         tx.execute_batch(
             "ALTER TABLE oab_client_requests ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
         )?;
     }
     tx.execute_batch(include_str!("schema_v5.sql"))?;
-    if !has_column("oab_conversation_controls", "pause_reason")? {
-        tx.execute_batch(include_str!("schema_v6.sql"))?;
-    }
-    rebuild_ack_index(&tx)?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    validate_current(&tx)?;
-    tx.commit()?;
-    Ok(conn)
+    rebuild_ack_index(tx)
 }
 
 fn rebuild_ack_index(conn: &Connection) -> Result<()> {
